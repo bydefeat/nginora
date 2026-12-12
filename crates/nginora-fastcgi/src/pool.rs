@@ -1,0 +1,394 @@
+//! Cross-thread FastCGI keepalive connection pool (`FCGI_KEEP_CONN`).
+//!
+//! Uses `tokio::sync::Mutex` strictly around O(1) idle deque pop/push operations (never held
+//! across socket I/O `.await` points) and atomic counters for lock-free observability.
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+use tokio::sync::Mutex;
+
+use crate::error::FastCgiError;
+use crate::params::DEFAULT_CONNECT_TIMEOUT;
+use crate::transport::{FastCgiEndpoint, FastCgiStream};
+
+/// Configuration for [`FastCgiPool`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FastCgiPoolConfig {
+    /// Maximum idle keepalive connections retained per FastCGI endpoint (default `64`).
+    pub max_idle_per_endpoint: usize,
+    /// Maximum idle duration before an unused connection is evicted (default `60s`).
+    pub idle_timeout: Duration,
+    /// Default connect timeout for new connections (default `10s`).
+    pub connect_timeout: Duration,
+    /// Maximum FastCGI requests served on a single keepalive connection before recycling
+    /// (`0` = unlimited, default `1000`).
+    pub max_requests_per_conn: u64,
+}
+
+impl Default for FastCgiPoolConfig {
+    fn default() -> Self {
+        Self {
+            max_idle_per_endpoint: 64,
+            idle_timeout: Duration::from_secs(60),
+            connect_timeout: DEFAULT_CONNECT_TIMEOUT,
+            max_requests_per_conn: 1000,
+        }
+    }
+}
+
+/// Point-in-time snapshot of [`FastCgiPool`] telemetry counters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct FastCgiPoolStats {
+    /// Total requests that reused a warm pooled connection.
+    pub pool_hits: u64,
+    /// Total requests that opened a fresh backend connection.
+    pub pool_misses: u64,
+    /// Total connections created.
+    pub connections_created: u64,
+    /// Total connections returned cleanly to the idle pool.
+    pub connections_returned: u64,
+    /// Total stale, expired, or overflow idle connections evicted.
+    pub connections_evicted: u64,
+    /// Currently checked-out active connections.
+    pub active_connections: usize,
+}
+
+#[derive(Debug)]
+struct PoolMetrics {
+    pool_hits: AtomicU64,
+    pool_misses: AtomicU64,
+    connections_created: AtomicU64,
+    connections_returned: AtomicU64,
+    connections_evicted: AtomicU64,
+    active_connections: AtomicUsize,
+}
+
+impl Default for PoolMetrics {
+    fn default() -> Self {
+        Self {
+            pool_hits: AtomicU64::new(0),
+            pool_misses: AtomicU64::new(0),
+            connections_created: AtomicU64::new(0),
+            connections_returned: AtomicU64::new(0),
+            connections_evicted: AtomicU64::new(0),
+            active_connections: AtomicUsize::new(0),
+        }
+    }
+}
+
+impl PoolMetrics {
+    fn snapshot(&self) -> FastCgiPoolStats {
+        FastCgiPoolStats {
+            pool_hits: self.pool_hits.load(Ordering::Relaxed),
+            pool_misses: self.pool_misses.load(Ordering::Relaxed),
+            connections_created: self.connections_created.load(Ordering::Relaxed),
+            connections_returned: self.connections_returned.load(Ordering::Relaxed),
+            connections_evicted: self.connections_evicted.load(Ordering::Relaxed),
+            active_connections: self.active_connections.load(Ordering::Relaxed),
+        }
+    }
+}
+
+#[derive(Debug)]
+struct IdleConn {
+    stream: FastCgiStream,
+    last_used: Instant,
+    requests_served: u64,
+}
+
+#[derive(Debug, Default)]
+struct EndpointPool {
+    idle: Mutex<VecDeque<IdleConn>>,
+}
+
+#[derive(Debug)]
+struct FastCgiPoolInner {
+    config: FastCgiPoolConfig,
+    endpoints: Mutex<HashMap<FastCgiEndpoint, Arc<EndpointPool>>>,
+    metrics: PoolMetrics,
+}
+
+/// RAII token tracking an in-flight active connection so `active_connections` is always
+/// decremented even if a request future is cancelled or a response stream is dropped early.
+#[derive(Debug)]
+struct ActiveConnGuard {
+    inner: Arc<FastCgiPoolInner>,
+}
+
+impl Drop for ActiveConnGuard {
+    fn drop(&mut self) {
+        self.inner
+            .metrics
+            .active_connections
+            .fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// A checked-out FastCGI connection obtained from [`FastCgiPool`].
+#[derive(Debug)]
+pub struct PooledConnection {
+    stream: Option<FastCgiStream>,
+    endpoint: FastCgiEndpoint,
+    endpoint_pool: Option<Arc<EndpointPool>>,
+    reused: bool,
+    requests_served: u64,
+    _active_guard: ActiveConnGuard,
+}
+
+impl PooledConnection {
+    /// Returns a mutable reference to the underlying TCP or UDS transport.
+    pub fn stream_mut(&mut self) -> Result<&mut FastCgiStream, FastCgiError> {
+        self.stream.as_mut().ok_or_else(|| {
+            FastCgiError::Protocol("pooled FastCGI stream already consumed".to_owned())
+        })
+    }
+
+    /// Returns `true` if this connection was reused from the idle keepalive pool.
+    #[must_use]
+    pub const fn is_reused(&self) -> bool {
+        self.reused
+    }
+
+    /// Returns the number of completed requests previously served by this connection.
+    #[must_use]
+    pub const fn requests_served(&self) -> u64 {
+        self.requests_served
+    }
+
+    /// Returns the endpoint this connection is attached to.
+    #[must_use]
+    pub fn endpoint(&self) -> &FastCgiEndpoint {
+        &self.endpoint
+    }
+
+    /// Returns this connection to its [`FastCgiPool`] if `reusable` is `true` and pool limits
+    /// permit; otherwise drops the socket cleanly.
+    pub async fn release(mut self, reusable: bool) {
+        let Some(stream) = self.stream.take() else {
+            return;
+        };
+        let pool_inner = Arc::clone(&self._active_guard.inner);
+
+        if !reusable || pool_inner.config.max_idle_per_endpoint == 0 {
+            return;
+        }
+
+        let next_count = self.requests_served.saturating_add(1);
+        let max_reqs = pool_inner.config.max_requests_per_conn;
+        if max_reqs > 0 && next_count >= max_reqs {
+            pool_inner
+                .metrics
+                .connections_evicted
+                .fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+
+        if !stream.is_idle_healthy() {
+            pool_inner
+                .metrics
+                .connections_evicted
+                .fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+
+        let Some(ep_pool) = self.endpoint_pool.take() else {
+            return;
+        };
+
+        let mut deque = ep_pool.idle.lock().await;
+        while deque.len() >= pool_inner.config.max_idle_per_endpoint {
+            if deque.pop_front().is_some() {
+                pool_inner
+                    .metrics
+                    .connections_evicted
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        deque.push_back(IdleConn {
+            stream,
+            last_used: Instant::now(),
+            requests_served: next_count,
+        });
+        drop(deque);
+
+        pool_inner
+            .metrics
+            .connections_returned
+            .fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Shared cross-thread FastCGI keepalive connection pool supporting both TCP and Unix Domain
+/// Sockets.
+///
+/// Cheap to clone (`Arc`-backed) and safe to share across all Pingora Tokio worker threads.
+#[derive(Debug, Clone)]
+pub struct FastCgiPool {
+    inner: Arc<FastCgiPoolInner>,
+}
+
+impl Default for FastCgiPool {
+    fn default() -> Self {
+        Self::new(FastCgiPoolConfig::default())
+    }
+}
+
+impl FastCgiPool {
+    /// Creates a new cross-thread [`FastCgiPool`] with the supplied configuration.
+    #[must_use]
+    pub fn new(config: FastCgiPoolConfig) -> Self {
+        Self {
+            inner: Arc::new(FastCgiPoolInner {
+                config,
+                endpoints: Mutex::new(HashMap::new()),
+                metrics: PoolMetrics::default(),
+            }),
+        }
+    }
+
+    /// Returns the pool configuration.
+    #[must_use]
+    pub fn config(&self) -> &FastCgiPoolConfig {
+        &self.inner.config
+    }
+
+    /// Returns a point-in-time snapshot of pool hit/miss/eviction metrics.
+    #[must_use]
+    pub fn stats(&self) -> FastCgiPoolStats {
+        self.inner.metrics.snapshot()
+    }
+
+    /// Returns the current number of idle pooled connections for `endpoint`.
+    pub async fn idle_count(&self, endpoint: &FastCgiEndpoint) -> usize {
+        let ep_pool = {
+            let map = self.inner.endpoints.lock().await;
+            map.get(endpoint).cloned()
+        };
+        match ep_pool {
+            Some(pool) => pool.idle.lock().await.len(),
+            None => 0,
+        }
+    }
+
+    /// Acquires a connection for `endpoint`, preferring a warm idle keepalive socket when
+    /// `allow_reuse` is `true` and falling back to opening a new TCP/UDS connection.
+    pub async fn acquire(
+        &self,
+        endpoint: &FastCgiEndpoint,
+        connect_timeout: Duration,
+        allow_reuse: bool,
+    ) -> Result<PooledConnection, FastCgiError> {
+        let ep_pool = self.get_or_create_endpoint_pool(endpoint).await;
+
+        if allow_reuse && self.inner.config.max_idle_per_endpoint > 0 {
+            let now = Instant::now();
+            let idle_timeout = self.inner.config.idle_timeout;
+
+            let maybe_warm = {
+                let mut deque = ep_pool.idle.lock().await;
+                let mut found = None;
+                // LIFO pop keeps the warmest socket active and lets older sockets expire cleanly.
+                while let Some(candidate) = deque.pop_back() {
+                    let expired =
+                        now.saturating_duration_since(candidate.last_used) >= idle_timeout;
+                    if expired || !candidate.stream.is_idle_healthy() {
+                        self.inner
+                            .metrics
+                            .connections_evicted
+                            .fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    }
+                    found = Some(candidate);
+                    break;
+                }
+                found
+            };
+
+            if let Some(warm) = maybe_warm {
+                self.inner.metrics.pool_hits.fetch_add(1, Ordering::Relaxed);
+                self.inner
+                    .metrics
+                    .active_connections
+                    .fetch_add(1, Ordering::Relaxed);
+                return Ok(PooledConnection {
+                    stream: Some(warm.stream),
+                    endpoint: endpoint.clone(),
+                    endpoint_pool: Some(ep_pool),
+                    reused: true,
+                    requests_served: warm.requests_served,
+                    _active_guard: ActiveConnGuard {
+                        inner: Arc::clone(&self.inner),
+                    },
+                });
+            }
+        }
+
+        // Open a fresh connection outside any pool lock.
+        self.inner
+            .metrics
+            .pool_misses
+            .fetch_add(1, Ordering::Relaxed);
+        let stream = FastCgiStream::connect(endpoint, connect_timeout).await?;
+        self.inner
+            .metrics
+            .connections_created
+            .fetch_add(1, Ordering::Relaxed);
+        self.inner
+            .metrics
+            .active_connections
+            .fetch_add(1, Ordering::Relaxed);
+
+        Ok(PooledConnection {
+            stream: Some(stream),
+            endpoint: endpoint.clone(),
+            endpoint_pool: Some(ep_pool),
+            reused: false,
+            requests_served: 0,
+            _active_guard: ActiveConnGuard {
+                inner: Arc::clone(&self.inner),
+            },
+        })
+    }
+
+    /// Removes all expired idle connections across every endpoint.
+    pub async fn prune_expired(&self) -> usize {
+        let pools: Vec<Arc<EndpointPool>> = {
+            let map = self.inner.endpoints.lock().await;
+            map.values().cloned().collect()
+        };
+        let now = Instant::now();
+        let idle_timeout = self.inner.config.idle_timeout;
+        let mut evicted = 0usize;
+
+        for ep_pool in pools {
+            let mut deque = ep_pool.idle.lock().await;
+            let before = deque.len();
+            deque.retain(|conn| {
+                now.saturating_duration_since(conn.last_used) < idle_timeout
+                    && conn.stream.is_idle_healthy()
+            });
+            evicted = evicted.saturating_add(before.saturating_sub(deque.len()));
+        }
+
+        if evicted > 0 {
+            self.inner
+                .metrics
+                .connections_evicted
+                .fetch_add(evicted as u64, Ordering::Relaxed);
+        }
+        evicted
+    }
+
+    async fn get_or_create_endpoint_pool(&self, endpoint: &FastCgiEndpoint) -> Arc<EndpointPool> {
+        let mut map = self.inner.endpoints.lock().await;
+        if let Some(existing) = map.get(endpoint) {
+            return Arc::clone(existing);
+        }
+        let created = Arc::new(EndpointPool::default());
+        map.insert(endpoint.clone(), Arc::clone(&created));
+        created
+    }
+}

@@ -1,0 +1,981 @@
+//! Unit and integration tests for `nginora-fastcgi` covering protocol framing, parameter
+//! resolution, CGI header parsing, mock TCP/UDS FastCGI responders, streaming, and cross-thread
+//! keepalive pooling (`FCGI_KEEP_CONN`).
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use bytes::{Bytes, BytesMut};
+use nginora_config::{DurationSpec, FastCgiConfig};
+use nginora_fastcgi::{
+    BeginRequestBody, CgiHeaderParser, CompiledFastCgiConfig, DEFAULT_REQUEST_ID, EndRequestBody,
+    FCGI_KEEP_CONN, FCGI_MAX_CONTENT_LEN, FastCgiClient, FastCgiEndpoint, FastCgiError,
+    FastCgiPool, FastCgiPoolConfig, FastCgiRequestMeta, FastCgiRequestOptions, HeaderParseStep,
+    ProtocolStatus, RecordHeader, RecordType, Role, decode_name_value_pairs, encode_name_value,
+    parse_cgi_headers, read_record, write_begin_request, write_empty_record, write_params_records,
+    write_record, write_stream_records,
+};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+use tokio::net::TcpListener;
+#[cfg(unix)]
+use tokio::net::UnixListener;
+
+type TestResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
+
+// ============================================================================
+// Mock FastCGI Responder Helpers (TCP & UDS)
+// ============================================================================
+
+#[derive(Debug, Clone)]
+struct CapturedRequest {
+    request_id: u16,
+    role: Role,
+    keep_conn: bool,
+    params: HashMap<String, String>,
+    stdin: Bytes,
+}
+
+#[derive(Debug, Clone)]
+struct MockReply {
+    stdout_chunks: Vec<Bytes>,
+    stderr: Bytes,
+    app_status: u32,
+    protocol_status: ProtocolStatus,
+    delay_before_reply: Option<Duration>,
+    close_after_reply: bool,
+}
+
+impl MockReply {
+    fn ok_text(body: impl Into<String>) -> Self {
+        let payload = format!("Content-Type: text/plain\r\n\r\n{}", body.into());
+        Self {
+            stdout_chunks: vec![Bytes::from(payload)],
+            stderr: Bytes::new(),
+            app_status: 0,
+            protocol_status: ProtocolStatus::RequestComplete,
+            delay_before_reply: None,
+            close_after_reply: false,
+        }
+    }
+}
+
+async fn read_fcgi_request<S>(stream: &mut S) -> Result<Option<CapturedRequest>, FastCgiError>
+where
+    S: AsyncRead + Unpin,
+{
+    let first = match read_record(stream).await {
+        Ok(rec) => rec,
+        Err(FastCgiError::Protocol(msg)) if msg.contains("unexpected EOF") => return Ok(None),
+        Err(FastCgiError::Io(err))
+            if matches!(
+                err.kind(),
+                std::io::ErrorKind::UnexpectedEof
+                    | std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::BrokenPipe
+            ) =>
+        {
+            return Ok(None);
+        }
+        Err(err) => return Err(err),
+    };
+
+    if first.header.record_type != RecordType::BeginRequest {
+        return Err(FastCgiError::Protocol(format!(
+            "mock server expected BeginRequest, got {:?}",
+            first.header.record_type
+        )));
+    }
+    let begin = BeginRequestBody::decode(&first.content)?;
+    let request_id = first.header.request_id;
+    let keep_conn = (begin.flags & FCGI_KEEP_CONN) != 0;
+
+    let mut params_raw = BytesMut::new();
+    let mut stdin_raw = BytesMut::new();
+    let mut params_done = false;
+    let mut stdin_done = false;
+
+    while !(params_done && stdin_done) {
+        let rec = read_record(stream).await?;
+        match rec.header.record_type {
+            RecordType::Params => {
+                if rec.content.is_empty() {
+                    params_done = true;
+                } else {
+                    params_raw.extend_from_slice(&rec.content);
+                }
+            }
+            RecordType::Stdin => {
+                if rec.content.is_empty() {
+                    stdin_done = true;
+                } else {
+                    stdin_raw.extend_from_slice(&rec.content);
+                }
+            }
+            other => {
+                return Err(FastCgiError::Protocol(format!(
+                    "mock server unexpected record {other:?}"
+                )));
+            }
+        }
+    }
+
+    let pairs = decode_name_value_pairs(&params_raw)?;
+    let mut params = HashMap::with_capacity(pairs.len());
+    for (k, v) in pairs {
+        params.insert(
+            String::from_utf8_lossy(&k).into_owned(),
+            String::from_utf8_lossy(&v).into_owned(),
+        );
+    }
+
+    Ok(Some(CapturedRequest {
+        request_id,
+        role: begin.role,
+        keep_conn,
+        params,
+        stdin: stdin_raw.freeze(),
+    }))
+}
+
+async fn write_fcgi_reply<S>(stream: &mut S, request_id: u16, reply: &MockReply) -> TestResult
+where
+    S: AsyncWrite + Unpin,
+{
+    if let Some(delay) = reply.delay_before_reply {
+        tokio::time::sleep(delay).await;
+    }
+
+    let mut out = BytesMut::new();
+    if !reply.stderr.is_empty() {
+        write_stream_records(
+            &mut out,
+            RecordType::Stderr,
+            request_id,
+            &reply.stderr,
+            true,
+        );
+    }
+    for chunk in &reply.stdout_chunks {
+        write_stream_records(&mut out, RecordType::Stdout, request_id, chunk, false);
+    }
+    if !reply.stdout_chunks.is_empty() {
+        write_empty_record(&mut out, RecordType::Stdout, request_id);
+    }
+    let end = EndRequestBody {
+        app_status: reply.app_status,
+        protocol_status: reply.protocol_status,
+    };
+    write_record(&mut out, RecordType::EndRequest, request_id, &end.encode())?;
+    stream.write_all(&out).await?;
+    stream.flush().await?;
+    Ok(())
+}
+
+async fn spawn_tcp_mock<F>(
+    handler: F,
+) -> Result<
+    (String, Arc<AtomicUsize>, tokio::task::JoinHandle<()>),
+    Box<dyn std::error::Error + Send + Sync>,
+>
+where
+    F: Fn(CapturedRequest) -> MockReply + Send + Sync + 'static,
+{
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?.to_string();
+    let accepts = Arc::new(AtomicUsize::new(0));
+    let accepts_bg = Arc::clone(&accepts);
+    let handler = Arc::new(handler);
+
+    let task = tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            accepts_bg.fetch_add(1, Ordering::SeqCst);
+            let handler = Arc::clone(&handler);
+            tokio::spawn(async move {
+                loop {
+                    let req = match read_fcgi_request(&mut socket).await {
+                        Ok(Some(r)) => r,
+                        Ok(None) | Err(_) => break,
+                    };
+                    let req_id = req.request_id;
+                    let keep_conn = req.keep_conn;
+                    let reply = handler(req);
+                    if write_fcgi_reply(&mut socket, req_id, &reply).await.is_err() {
+                        break;
+                    }
+                    if !keep_conn || reply.close_after_reply {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+
+    Ok((addr, accepts, task))
+}
+
+#[cfg(unix)]
+async fn spawn_uds_mock<F>(
+    handler: F,
+) -> Result<
+    (
+        std::path::PathBuf,
+        Arc<AtomicUsize>,
+        tokio::task::JoinHandle<()>,
+    ),
+    Box<dyn std::error::Error + Send + Sync>,
+>
+where
+    F: Fn(CapturedRequest) -> MockReply + Send + Sync + 'static,
+{
+    static COUNTER: AtomicUsize = AtomicUsize::new(0);
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let sock_path = std::path::PathBuf::from(format!(
+        "/tmp/nginora-fcgi-{}-{nonce}-{id}.sock",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&sock_path);
+
+    let listener = UnixListener::bind(&sock_path)?;
+    let accepts = Arc::new(AtomicUsize::new(0));
+    let accepts_bg = Arc::clone(&accepts);
+    let handler = Arc::new(handler);
+
+    let task = tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            accepts_bg.fetch_add(1, Ordering::SeqCst);
+            let handler = Arc::clone(&handler);
+            tokio::spawn(async move {
+                loop {
+                    let req = match read_fcgi_request(&mut socket).await {
+                        Ok(Some(r)) => r,
+                        Ok(None) | Err(_) => break,
+                    };
+                    let req_id = req.request_id;
+                    let keep_conn = req.keep_conn;
+                    let reply = handler(req);
+                    if write_fcgi_reply(&mut socket, req_id, &reply).await.is_err() {
+                        break;
+                    }
+                    if !keep_conn || reply.close_after_reply {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+
+    Ok((sock_path, accepts, task))
+}
+
+// ============================================================================
+// 1. Protocol Framing & Name-Value Codec Tests
+// ============================================================================
+
+#[test]
+fn protocol_header_begin_end_and_nv_roundtrip() -> TestResult {
+    let mut buf = BytesMut::new();
+    write_begin_request(&mut buf, 42, Role::Responder, true);
+    let header = RecordHeader::decode(&buf)?;
+    assert_eq!(header.version, 1);
+    assert_eq!(header.record_type, RecordType::BeginRequest);
+    assert_eq!(header.request_id, 42);
+    assert_eq!(header.content_length, 8);
+
+    let body_slice = buf.get(8..16).ok_or("missing begin body")?;
+    let begin = BeginRequestBody::decode(body_slice)?;
+    assert_eq!(begin.role, Role::Responder);
+    assert_eq!(begin.flags, FCGI_KEEP_CONN);
+
+    let end = EndRequestBody {
+        app_status: 127,
+        protocol_status: ProtocolStatus::RequestComplete,
+    };
+    let decoded_end = EndRequestBody::decode(&end.encode())?;
+    assert_eq!(decoded_end, end);
+
+    // Name-value encoding: test both 1-byte (<128) and 4-byte (>=128) lengths.
+    let long_key = "X_LONG_KEY_".repeat(20); // 220 bytes (>= 128)
+    let long_val = "v".repeat(300); // 300 bytes (>= 128)
+    let mut nv = BytesMut::new();
+    encode_name_value(b"REQUEST_METHOD", b"POST", &mut nv)?;
+    encode_name_value(long_key.as_bytes(), long_val.as_bytes(), &mut nv)?;
+    encode_name_value(b"EMPTY_VAL", b"", &mut nv)?;
+
+    let decoded = decode_name_value_pairs(&nv)?;
+    assert_eq!(decoded.len(), 3);
+    assert_eq!(
+        decoded.first(),
+        Some(&(
+            Bytes::from_static(b"REQUEST_METHOD"),
+            Bytes::from_static(b"POST")
+        ))
+    );
+    assert_eq!(
+        decoded.get(1),
+        Some(&(Bytes::from(long_key), Bytes::from(long_val)))
+    );
+    assert_eq!(
+        decoded.get(2),
+        Some(&(Bytes::from_static(b"EMPTY_VAL"), Bytes::new()))
+    );
+    Ok(())
+}
+
+#[test]
+fn protocol_rejects_malformed_inputs_without_panicking() {
+    // Truncated header
+    assert!(matches!(
+        RecordHeader::decode(&[1, 1, 0]),
+        Err(FastCgiError::Protocol(_))
+    ));
+    // Unsupported protocol version
+    assert!(matches!(
+        RecordHeader::decode(&[2, 1, 0, 1, 0, 0, 0, 0]),
+        Err(FastCgiError::Protocol(_))
+    ));
+    // Unknown record type
+    assert!(matches!(
+        RecordHeader::decode(&[1, 99, 0, 1, 0, 0, 0, 0]),
+        Err(FastCgiError::Protocol(_))
+    ));
+    // Truncated BeginRequest / EndRequest bodies
+    assert!(matches!(
+        BeginRequestBody::decode(&[0, 1, 0]),
+        Err(FastCgiError::Protocol(_))
+    ));
+    assert!(matches!(
+        EndRequestBody::decode(&[0, 0, 0, 0]),
+        Err(FastCgiError::Protocol(_))
+    ));
+    // Truncated 4-byte NV length
+    assert!(matches!(
+        decode_name_value_pairs(&[0x80, 0x00]),
+        Err(FastCgiError::Protocol(_))
+    ));
+    // Truncated NV payload
+    assert!(matches!(
+        decode_name_value_pairs(&[5, 5, b'a', b'b']),
+        Err(FastCgiError::Protocol(_))
+    ));
+}
+
+#[test]
+fn protocol_params_large_chunking_splits_at_65535() -> TestResult {
+    let huge_val = "x".repeat(FCGI_MAX_CONTENT_LEN + 2048);
+    let mut wire = BytesMut::new();
+    write_params_records(
+        &mut wire,
+        DEFAULT_REQUEST_ID,
+        [(b"BIG_PARAM".as_slice(), huge_val.as_bytes())],
+    )?;
+
+    // Decode back via cursor to verify chunked records + trailing empty terminator.
+    let mut cursor = wire.as_ref();
+    let mut record_count = 0usize;
+    let mut reassembled = BytesMut::new();
+    let mut saw_terminator = false;
+
+    while !cursor.is_empty() {
+        let hdr = RecordHeader::decode(cursor)?;
+        assert_eq!(hdr.record_type, RecordType::Params);
+        let payload_start = 8usize;
+        let payload_end = payload_start + usize::from(hdr.content_length);
+        let frame_end = payload_end + usize::from(hdr.padding_length);
+        let payload = cursor
+            .get(payload_start..payload_end)
+            .ok_or("truncated frame payload")?;
+        if payload.is_empty() {
+            saw_terminator = true;
+        } else {
+            reassembled.extend_from_slice(payload);
+        }
+        cursor = cursor.get(frame_end..).ok_or("truncated frame padding")?;
+        record_count += 1;
+    }
+
+    assert!(record_count >= 3);
+    assert!(saw_terminator);
+    let decoded = decode_name_value_pairs(&reassembled)?;
+    assert_eq!(decoded.len(), 1);
+    assert_eq!(decoded.first().map(|(_, v)| v.len()), Some(huge_val.len()));
+    Ok(())
+}
+
+// ============================================================================
+// 2. Parameter Resolution (`fastcgi_param`, `fastcgi_index`, `fastcgi_split_path_info`)
+// ============================================================================
+
+#[test]
+fn params_resolution_index_split_path_and_headers() -> TestResult {
+    let cfg = FastCgiConfig {
+        pass: "127.0.0.1:9000".to_owned(),
+        params: vec![
+            (
+                "SCRIPT_FILENAME".to_owned(),
+                "$document_root$fastcgi_script_name".to_owned(),
+            ),
+            ("PATH_INFO".to_owned(), "$fastcgi_path_info".to_owned()),
+            ("QUERY_STRING".to_owned(), "$query_string".to_owned()),
+            (
+                "CUSTOM_ESC".to_owned(),
+                r"price=\$10-${custom_var}".to_owned(),
+            ),
+        ],
+        index: Some("index.php".to_owned()),
+        split_path_info: Some(r"^(.+?\.php)(/.*)$".to_owned()),
+        read_timeout: Some(DurationSpec::from_secs(15)),
+        send_timeout: Some(DurationSpec::from_secs(10)),
+        keep_conn: true,
+    };
+    let compiled = CompiledFastCgiConfig::compile(&cfg)?;
+
+    // Case A: URI with PATH_INFO matching split_path_info
+    let mut extra = HashMap::new();
+    extra.insert("custom_var".to_owned(), "ok".to_owned());
+
+    let meta = FastCgiRequestMeta {
+        method: "POST".to_owned(),
+        uri: "/app/index.php/users/42".to_owned(),
+        request_uri: "/app/index.php/users/42?page=2".to_owned(),
+        query_string: "page=2".to_owned(),
+        document_root: "/var/www/html".to_owned(),
+        scheme: "https".to_owned(),
+        server_name: "shop.example.com".to_owned(),
+        server_port: 443,
+        content_type: Some("application/json".to_owned()),
+        content_length: Some(18),
+        headers: vec![
+            ("Host".to_owned(), "shop.example.com".to_owned()),
+            ("X-Forwarded-For".to_owned(), "203.0.113.10".to_owned()),
+            ("Cookie".to_owned(), "a=1".to_owned()),
+            ("Cookie".to_owned(), "b=2".to_owned()),
+        ],
+        ..FastCgiRequestMeta::default()
+    };
+
+    let params: HashMap<String, String> = compiled
+        .build_params(&meta, Some(&extra))
+        .into_iter()
+        .collect();
+
+    assert_eq!(
+        params.get("SCRIPT_FILENAME").map(String::as_str),
+        Some("/var/www/html/app/index.php")
+    );
+    assert_eq!(
+        params.get("PATH_INFO").map(String::as_str),
+        Some("/users/42")
+    );
+    assert_eq!(
+        params.get("QUERY_STRING").map(String::as_str),
+        Some("page=2")
+    );
+    assert_eq!(
+        params.get("REQUEST_METHOD").map(String::as_str),
+        Some("POST")
+    );
+    assert_eq!(
+        params.get("CONTENT_TYPE").map(String::as_str),
+        Some("application/json")
+    );
+    assert_eq!(params.get("CONTENT_LENGTH").map(String::as_str), Some("18"));
+    assert_eq!(params.get("HTTPS").map(String::as_str), Some("on"));
+    assert_eq!(
+        params.get("HTTP_HOST").map(String::as_str),
+        Some("shop.example.com")
+    );
+    assert_eq!(
+        params.get("HTTP_X_FORWARDED_FOR").map(String::as_str),
+        Some("203.0.113.10")
+    );
+    assert_eq!(
+        params.get("HTTP_COOKIE").map(String::as_str),
+        Some("a=1; b=2")
+    );
+    assert_eq!(
+        params.get("CUSTOM_ESC").map(String::as_str),
+        Some("price=$10-ok")
+    );
+
+    // Case B: Trailing slash appends `fastcgi_index`
+    let dir_split = compiled.resolve_script_and_path_info("/blog/");
+    assert_eq!(dir_split.script_name, "/blog/index.php");
+    assert_eq!(dir_split.path_info, "");
+
+    Ok(())
+}
+
+#[test]
+fn endpoint_and_regex_validation() -> TestResult {
+    assert_eq!(
+        FastCgiEndpoint::parse("127.0.0.1:9000")?,
+        FastCgiEndpoint::Tcp("127.0.0.1:9000".to_owned())
+    );
+    assert_eq!(
+        FastCgiEndpoint::parse("fastcgi://php-fpm:9000")?,
+        FastCgiEndpoint::Tcp("php-fpm:9000".to_owned())
+    );
+    assert_eq!(
+        FastCgiEndpoint::parse("unix:/run/php/php8.3-fpm.sock")?,
+        FastCgiEndpoint::Unix(std::path::PathBuf::from("/run/php/php8.3-fpm.sock"))
+    );
+    assert_eq!(
+        FastCgiEndpoint::parse("unix:///run/php/php8.3-fpm.sock")?,
+        FastCgiEndpoint::Unix(std::path::PathBuf::from("/run/php/php8.3-fpm.sock"))
+    );
+    assert!(matches!(
+        FastCgiEndpoint::parse(""),
+        Err(FastCgiError::InvalidEndpoint(_))
+    ));
+    assert!(matches!(
+        FastCgiEndpoint::parse("127.0.0.1"),
+        Err(FastCgiError::InvalidEndpoint(_))
+    ));
+
+    let bad_cfg = FastCgiConfig {
+        pass: "127.0.0.1:9000".to_owned(),
+        split_path_info: Some("[unclosed".to_owned()),
+        ..FastCgiConfig::default()
+    };
+    assert!(matches!(
+        CompiledFastCgiConfig::compile(&bad_cfg),
+        Err(FastCgiError::InvalidSplitPathInfo { .. })
+    ));
+    Ok(())
+}
+
+// ============================================================================
+// 3. CGI Response Header & `Status:` Parser Tests
+// ============================================================================
+
+#[test]
+fn cgi_header_parser_handles_status_location_multicookie_and_splits() -> TestResult {
+    // Explicit Status + multiple Set-Cookie headers
+    let head = parse_cgi_headers(
+        b"Status: 404 Not Found\r\nContent-Type: text/html; charset=utf-8\r\nSet-Cookie: a=1\r\nSet-Cookie: b=2",
+    )?;
+    assert_eq!(head.status, 404);
+    assert_eq!(head.reason.as_deref(), Some("Not Found"));
+    assert_eq!(head.headers.len(), 3);
+    assert!(
+        !head
+            .headers
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("status"))
+    );
+
+    // Implicit 302 redirect when Location is present without Status
+    let redirect = parse_cgi_headers(b"Location: /login\r\nX-App: wp")?;
+    assert_eq!(redirect.status, 302);
+
+    // Incremental feeding split byte-by-byte across `\r\n\r\n`
+    let raw = b"Status: 201 Created\r\nX-Test: ok\r\n\r\nhello-body";
+    let mut parser = CgiHeaderParser::new(4096);
+    let mut result = None;
+    for chunk in raw.chunks(3) {
+        match parser.feed(chunk)? {
+            HeaderParseStep::Incomplete => {}
+            HeaderParseStep::Complete { head, body_prefix } => {
+                result = Some((head, body_prefix));
+                break;
+            }
+        }
+    }
+    let (parsed_head, prefix) = result.ok_or("header parser did not complete")?;
+    assert_eq!(parsed_head.status, 201);
+    assert_eq!(parsed_head.reason.as_deref(), Some("Created"));
+    assert!(!prefix.is_empty());
+
+    // Invalid status rejected cleanly
+    assert!(matches!(
+        parse_cgi_headers(b"Status: 999 Bogus\r\nContent-Type: text/plain"),
+        Err(FastCgiError::HeaderParse(_))
+    ));
+    // NUL byte rejected
+    assert!(matches!(
+        parse_cgi_headers(b"X-Bad: a\0b"),
+        Err(FastCgiError::HeaderParse(_))
+    ));
+    // Oversized headers rejected
+    let mut tiny_parser = CgiHeaderParser::new(16);
+    assert!(matches!(
+        tiny_parser.feed(b"X-Very-Long-Header: 1234567890"),
+        Err(FastCgiError::HeaderParse(_))
+    ));
+    Ok(())
+}
+
+// ============================================================================
+// 4. Mock TCP FastCGI Responder Tests (Buffered, Streaming, Large Payloads, Errors)
+// ============================================================================
+
+#[tokio::test]
+async fn tcp_mock_roundtrip_large_stdin_stdout_stderr_and_status() -> TestResult {
+    let (addr, accepts, server_task) = spawn_tcp_mock(|req| {
+        assert_eq!(req.role, Role::Responder);
+        let method = req.params.get("REQUEST_METHOD").cloned().unwrap_or_default();
+        let script = req
+            .params
+            .get("SCRIPT_FILENAME")
+            .cloned()
+            .unwrap_or_default();
+        let query = req.params.get("QUERY_STRING").cloned().unwrap_or_default();
+
+        // Echo metadata + full STDIN payload back in two chunks (> 65535 bytes total).
+        let header_part = format!(
+            "Status: 201 Created\r\nContent-Type: application/octet-stream\r\nX-Script: {script}\r\nX-Method: {method}\r\nX-Query: {query}\r\n\r\n"
+        );
+        MockReply {
+            stdout_chunks: vec![Bytes::from(header_part), req.stdin],
+            stderr: Bytes::from_static(b"PHP Notice: test stderr line"),
+            app_status: 0,
+            protocol_status: ProtocolStatus::RequestComplete,
+            delay_before_reply: None,
+            close_after_reply: false,
+        }
+    })
+    .await?;
+
+    let cfg = CompiledFastCgiConfig::compile(&FastCgiConfig {
+        pass: addr,
+        params: vec![
+            (
+                "SCRIPT_FILENAME".to_owned(),
+                "$document_root$fastcgi_script_name".to_owned(),
+            ),
+            ("QUERY_STRING".to_owned(), "$query_string".to_owned()),
+            ("REQUEST_METHOD".to_owned(), "$request_method".to_owned()),
+        ],
+        index: Some("index.php".to_owned()),
+        split_path_info: None,
+        read_timeout: Some(DurationSpec::from_secs(5)),
+        send_timeout: Some(DurationSpec::from_secs(5)),
+        keep_conn: false,
+    })?;
+
+    // 100 KiB POST body exercises multi-record FCGI_STDIN and FCGI_STDOUT chunking (> 65535).
+    let large_body: Vec<u8> = (0..100_000usize).map(|i| (i % 251) as u8).collect();
+    let meta = FastCgiRequestMeta {
+        method: "POST".to_owned(),
+        uri: "/api/".to_owned(),
+        request_uri: "/api/?debug=1".to_owned(),
+        query_string: "debug=1".to_owned(),
+        document_root: "/srv/www".to_owned(),
+        content_type: Some("application/octet-stream".to_owned()),
+        content_length: Some(large_body.len() as u64),
+        ..FastCgiRequestMeta::default()
+    };
+
+    let client = FastCgiClient::default();
+    let resp = client.execute(&cfg, &meta, None, &large_body).await?;
+
+    assert_eq!(resp.status, 201);
+    assert_eq!(resp.reason.as_deref(), Some("Created"));
+    assert_eq!(resp.body.as_ref(), large_body.as_slice());
+    assert_eq!(resp.stderr.as_ref(), b"PHP Notice: test stderr line");
+    assert_eq!(resp.app_status, 0);
+    assert_eq!(resp.protocol_status, ProtocolStatus::RequestComplete);
+    assert!(
+        resp.headers
+            .iter()
+            .any(|(k, v)| k == "X-Script" && v == "/srv/www/api/index.php")
+    );
+    assert!(
+        resp.headers
+            .iter()
+            .any(|(k, v)| k == "X-Query" && v == "debug=1")
+    );
+    assert_eq!(accepts.load(Ordering::SeqCst), 1);
+    // keep_conn = false => connection was not pooled
+    assert_eq!(client.pool().idle_count(&cfg.endpoint).await, 0);
+    assert_eq!(client.pool().stats().active_connections, 0);
+
+    server_task.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn tcp_mock_streaming_chunks_and_protocol_errors() -> TestResult {
+    let (addr, _accepts, server_task) = spawn_tcp_mock(|req| {
+        if req.params.get("QUERY_STRING").map(String::as_str) == Some("overload") {
+            return MockReply {
+                stdout_chunks: Vec::new(),
+                stderr: Bytes::new(),
+                app_status: 1,
+                protocol_status: ProtocolStatus::Overloaded,
+                delay_before_reply: None,
+                close_after_reply: true,
+            };
+        }
+        if req.params.get("QUERY_STRING").map(String::as_str) == Some("slow") {
+            return MockReply {
+                stdout_chunks: vec![Bytes::from_static(b"Content-Type: text/plain\r\n\r\nlate")],
+                stderr: Bytes::new(),
+                app_status: 0,
+                protocol_status: ProtocolStatus::RequestComplete,
+                delay_before_reply: Some(Duration::from_millis(250)),
+                close_after_reply: true,
+            };
+        }
+        MockReply {
+            stdout_chunks: vec![
+                Bytes::from_static(
+                    b"Status: 200 OK\r\nContent-Type: text/event-stream\r\n\r\nchunk-1;",
+                ),
+                Bytes::from_static(b"chunk-2;"),
+                Bytes::from_static(b"chunk-3"),
+            ],
+            stderr: Bytes::new(),
+            app_status: 0,
+            protocol_status: ProtocolStatus::RequestComplete,
+            delay_before_reply: None,
+            close_after_reply: false,
+        }
+    })
+    .await?;
+
+    let client = FastCgiClient::default();
+    let endpoint = FastCgiEndpoint::parse(&addr)?;
+
+    // 1. Streaming response chunks
+    let mut stream = client
+        .execute_streaming_with_params(
+            &endpoint,
+            &[("QUERY_STRING".to_owned(), "stream".to_owned())],
+            b"",
+            FastCgiRequestOptions {
+                keep_conn: true,
+                ..FastCgiRequestOptions::default()
+            },
+        )
+        .await?;
+    assert_eq!(stream.head().status, 200);
+    let mut collected = Vec::new();
+    let mut chunks_seen = 0usize;
+    while let Some(chunk) = stream.next_body_chunk().await? {
+        collected.extend_from_slice(&chunk);
+        chunks_seen += 1;
+    }
+    assert_eq!(chunks_seen, 3);
+    assert_eq!(collected, b"chunk-1;chunk-2;chunk-3");
+    assert_eq!(client.pool().idle_count(&endpoint).await, 1);
+
+    // 2. Backend overloaded -> 503 mapping
+    let err = client
+        .execute_with_params(
+            &endpoint,
+            &[("QUERY_STRING".to_owned(), "overload".to_owned())],
+            b"",
+            FastCgiRequestOptions::default(),
+        )
+        .await;
+    assert!(matches!(err, Err(FastCgiError::BackendOverloaded)));
+    if let Err(e) = err {
+        assert_eq!(e.to_http_status(), 503);
+    }
+
+    // 3. Read timeout -> 504 mapping
+    let timeout_err = client
+        .execute_with_params(
+            &endpoint,
+            &[("QUERY_STRING".to_owned(), "slow".to_owned())],
+            b"",
+            FastCgiRequestOptions {
+                read_timeout: Duration::from_millis(50),
+                ..FastCgiRequestOptions::default()
+            },
+        )
+        .await;
+    assert!(matches!(timeout_err, Err(FastCgiError::ReadTimeout(_))));
+    if let Err(e) = timeout_err {
+        assert_eq!(e.to_http_status(), 504);
+    }
+
+    server_task.abort();
+    Ok(())
+}
+
+// ============================================================================
+// 5. Mock Unix Domain Socket (UDS) FastCGI Responder Test
+// ============================================================================
+
+#[cfg(unix)]
+#[tokio::test]
+async fn uds_mock_php_fpm_roundtrip_with_keepalive() -> TestResult {
+    let (sock_path, accepts, server_task) = spawn_uds_mock(|req| {
+        let script = req
+            .params
+            .get("SCRIPT_FILENAME")
+            .cloned()
+            .unwrap_or_default();
+        let path_info = req.params.get("PATH_INFO").cloned().unwrap_or_default();
+        MockReply::ok_text(format!("uds:{script}|{path_info}"))
+    })
+    .await?;
+
+    let pass = format!("unix:{}", sock_path.display());
+    let cfg = CompiledFastCgiConfig::compile(&FastCgiConfig {
+        pass,
+        params: vec![
+            (
+                "SCRIPT_FILENAME".to_owned(),
+                "$document_root$fastcgi_script_name".to_owned(),
+            ),
+            ("PATH_INFO".to_owned(), "$fastcgi_path_info".to_owned()),
+        ],
+        index: Some("index.php".to_owned()),
+        split_path_info: Some(r"^(.+?\.php)(/.*)$".to_owned()),
+        read_timeout: Some(DurationSpec::from_secs(5)),
+        send_timeout: Some(DurationSpec::from_secs(5)),
+        keep_conn: true,
+    })?;
+
+    let client = FastCgiClient::default();
+    let meta = FastCgiRequestMeta {
+        method: "GET".to_owned(),
+        uri: "/index.php/hello/world".to_owned(),
+        request_uri: "/index.php/hello/world".to_owned(),
+        document_root: "/var/www/site".to_owned(),
+        ..FastCgiRequestMeta::default()
+    };
+
+    for _ in 0..3 {
+        let resp = client.execute(&cfg, &meta, None, b"").await?;
+        assert_eq!(resp.status, 200);
+        assert_eq!(
+            resp.body.as_ref(),
+            b"uds:/var/www/site/index.php|/hello/world"
+        );
+    }
+
+    // All 3 UDS requests reused a single persistent socket via FCGI_KEEP_CONN!
+    assert_eq!(accepts.load(Ordering::SeqCst), 1);
+    let stats = client.pool().stats();
+    assert_eq!(stats.connections_created, 1);
+    assert_eq!(stats.pool_hits, 2);
+    assert_eq!(stats.active_connections, 0);
+    assert_eq!(client.pool().idle_count(&cfg.endpoint).await, 1);
+
+    server_task.abort();
+    let _ = std::fs::remove_file(&sock_path);
+    Ok(())
+}
+
+// ============================================================================
+// 6. Cross-Thread Keepalive Pool & Stale Socket Recovery Tests
+// ============================================================================
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cross_thread_keepalive_pool_and_stale_connection_retry() -> TestResult {
+    // Part A: Cross-thread concurrent reuse with bounded max_idle_per_endpoint
+    let req_counter = Arc::new(AtomicUsize::new(0));
+    let req_counter_srv = Arc::clone(&req_counter);
+    let (addr, accepts, server_task) = spawn_tcp_mock(move |req| {
+        let n = req_counter_srv.fetch_add(1, Ordering::SeqCst);
+        let id = req.params.get("X_REQ_ID").cloned().unwrap_or_default();
+        MockReply::ok_text(format!("ok:{id}:{n}"))
+    })
+    .await?;
+
+    let pool = FastCgiPool::new(FastCgiPoolConfig {
+        max_idle_per_endpoint: 4,
+        idle_timeout: Duration::from_secs(30),
+        connect_timeout: Duration::from_secs(5),
+        max_requests_per_conn: 100,
+    });
+    let client = FastCgiClient::new(pool);
+    let endpoint = FastCgiEndpoint::parse(&addr)?;
+
+    let mut handles = Vec::new();
+    for i in 0..24usize {
+        let c = client.clone();
+        let ep = endpoint.clone();
+        handles.push(tokio::spawn(async move {
+            let resp = c
+                .execute_with_params(
+                    &ep,
+                    &[("X_REQ_ID".to_owned(), i.to_string())],
+                    b"",
+                    FastCgiRequestOptions {
+                        keep_conn: true,
+                        ..FastCgiRequestOptions::default()
+                    },
+                )
+                .await?;
+            assert_eq!(resp.status, 200);
+            let body_str = std::str::from_utf8(&resp.body)?;
+            assert!(body_str.starts_with(&format!("ok:{i}:")));
+            Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
+        }));
+    }
+
+    for h in handles {
+        h.await??;
+    }
+
+    let stats = client.pool().stats();
+    assert_eq!(stats.active_connections, 0);
+    assert!(client.pool().idle_count(&endpoint).await <= 4);
+    // Subsequent sequential requests reuse pooled connections with 0 new accepts.
+    let accepts_before = accepts.load(Ordering::SeqCst);
+    for _ in 0..5 {
+        let resp = client
+            .execute_with_params(
+                &endpoint,
+                &[("X_REQ_ID".to_owned(), "seq".to_owned())],
+                b"",
+                FastCgiRequestOptions {
+                    keep_conn: true,
+                    ..FastCgiRequestOptions::default()
+                },
+            )
+            .await?;
+        assert_eq!(resp.status, 200);
+    }
+    assert_eq!(accepts.load(Ordering::SeqCst), accepts_before);
+    server_task.abort();
+
+    // Part B: Stale keepalive connection recovery (server closes connection after reply #1
+    // despite FCGI_KEEP_CONN). Client transparently retries on a fresh socket!
+    let (stale_addr, stale_accepts, stale_task) = spawn_tcp_mock(|_req| MockReply {
+        stdout_chunks: vec![Bytes::from_static(
+            b"Content-Type: text/plain\r\n\r\nrecovered",
+        )],
+        stderr: Bytes::new(),
+        app_status: 0,
+        protocol_status: ProtocolStatus::RequestComplete,
+        delay_before_reply: None,
+        close_after_reply: true,
+    })
+    .await?;
+
+    let stale_client = FastCgiClient::default();
+    let stale_ep = FastCgiEndpoint::parse(&stale_addr)?;
+    let opts = FastCgiRequestOptions {
+        keep_conn: true,
+        ..FastCgiRequestOptions::default()
+    };
+
+    let r1 = stale_client
+        .execute_with_params(&stale_ep, &[], b"", opts)
+        .await?;
+    assert_eq!(r1.body.as_ref(), b"recovered");
+
+    // Yield briefly so the server's FIN reaches the client socket (or races with request #2).
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    let r2 = stale_client
+        .execute_with_params(&stale_ep, &[], b"", opts)
+        .await?;
+    assert_eq!(r2.body.as_ref(), b"recovered");
+    assert_eq!(stale_accepts.load(Ordering::SeqCst), 2);
+    assert_eq!(stale_client.pool().stats().active_connections, 0);
+
+    stale_task.abort();
+    Ok(())
+}
