@@ -2163,6 +2163,7 @@ dependencies = [
  "openssl",
  "pingora-core",
  "pingora-http",
+ "pingora-proxy",
  "rcgen 0.13.2",
  "reqwest",
  "serde",
