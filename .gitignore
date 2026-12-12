@@ -1,0 +1,28 @@
+# Rust / Cargo
+/target/
+**/*.rs.bk
+*.pdb
+Cargo.lock.bak
+
+# Fuzzing & Benchmarks
+/fuzz/artifacts/
+/fuzz/corpus/
+/benches/results/
+
+# OS & Editor
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*~
+.idea/
+.vscode/
+
+# Runtime / Local Test State
+*.pid
+*.sock
+*.jsonl
+*.pem
+*.key
+!examples/**/*.pem
+!examples/**/*.key
