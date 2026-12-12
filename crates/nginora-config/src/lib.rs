@@ -1,10 +1,29 @@
 #![forbid(unsafe_code)]
+#![deny(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing
+)]
 
 //! Configuration IR, include/glob resolver, semantic validator, Nginx compatibility linter,
 //! `ConfigDiff`, and `RuntimeOverlay` for Nginora.
 //!
 //! Layer 1 crate: strictly pure IR, validation, linting, and diffing with zero Pingora or
 //! Layer-2 crate coupling.
+
+pub mod diagnostics;
+pub mod include;
+pub mod lower;
+pub mod overlay;
+pub mod units;
+mod validate;
+
+pub use diagnostics::{
+    LoadedSource, MietteDiagnostic, SourceMap, format_expanded_conf_redacted, render_diagnostics,
+};
+pub use include::{IncludeResolver, MAX_INCLUDE_DEPTH, ResolvedAst};
+pub use lower::CompileOptions;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -1679,6 +1698,12 @@ impl ConfigDiff {
         if old.main.upgrade_sock != new.main.upgrade_sock {
             tier2_reasons.push("upgrade_sock path changed".to_owned());
         }
+        if old.main.daemon != new.main.daemon {
+            tier2_reasons.push("daemon mode changed".to_owned());
+        }
+        if old.main.pid != new.main.pid {
+            tier2_reasons.push("pid file path changed".to_owned());
+        }
 
         let old_listeners = collect_listener_set(old);
         let new_listeners = collect_listener_set(new);
@@ -1811,8 +1836,22 @@ impl RuntimeOverlay {
 }
 
 // ============================================================================
-// Compilation & Validation Entrypoints (Stage-0 Stubs)
+// IR Export, Compilation, Validation & Auditing Entrypoints
 // ============================================================================
+
+impl NginoraConfig {
+    /// Serializes this [`NginoraConfig`] IR as pretty-printed JSON with all [`SecretString`]
+    /// fields automatically redacted as `"[REDACTED]"`.
+    pub fn to_json_pretty(&self) -> Result<String, serde_json::Error> {
+        serde_json::to_string_pretty(self)
+    }
+
+    /// Serializes this [`NginoraConfig`] IR as YAML with all [`SecretString`] fields
+    /// automatically redacted as `"[REDACTED]"`.
+    pub fn to_yaml(&self) -> Result<String, serde_yaml::Error> {
+        serde_yaml::to_string(self)
+    }
+}
 
 /// Result of compiling and validating a configuration file or source string.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1823,39 +1862,162 @@ pub struct CompileOutput {
     pub diagnostics: Vec<Diagnostic>,
 }
 
-/// Compiles and validates an Nginx/Nginora `.conf` source string into [`CompileOutput`].
-///
-/// Stage-0 bootstrap stub; full lowering, inheritance, validation, and linting are implemented in
-/// `config-compiler`.
-pub fn compile_from_str(src: &str) -> Result<CompileOutput, Vec<Diagnostic>> {
-    match nginora_ast::parse_str(nginora_ast::FileId(0), src) {
-        Ok(_ast) => Ok(CompileOutput {
-            config: NginoraConfig::default(),
-            diagnostics: Vec::new(),
-        }),
-        Err(err) => Err(vec![Diagnostic::error(
-            DiagnosticCode::E0002,
-            err.to_string(),
-            Some(err.span()),
-            None,
-        )]),
+/// Full compilation report bundling [`CompileOutput`], loaded [`SourceMap`], and `-T` redacted
+/// expanded `.conf` output.
+#[derive(Debug, Clone)]
+pub struct CompileReport {
+    /// Validated IR and non-fatal diagnostics.
+    pub output: CompileOutput,
+    /// All loaded source files (`FileId -> LoadedSource`) for `miette` rendering.
+    pub sources: SourceMap,
+    /// Fully expanded `.conf` dump (`# configuration file <path>:`) with secrets redacted.
+    pub expanded_conf: String,
+}
+
+impl CompileReport {
+    /// Renders non-fatal warnings and notices using `miette`'s graphical report handler.
+    #[must_use]
+    pub fn render_warnings(&self) -> String {
+        render_diagnostics(&self.output.diagnostics, &self.sources)
     }
 }
 
-/// Reads, resolves includes, compiles, and validates a `.conf` file on disk.
-///
-/// Stage-0 bootstrap stub; full include/glob resolution is implemented in `config-compiler`.
+/// Error bundle returned when compilation or `--strict` validation fails, pairing all diagnostics
+/// with the [`SourceMap`] so callers can render rich `miette` graphical caret snippets.
+#[derive(Debug, Clone)]
+pub struct CompileFailure {
+    /// Fatal errors (and any accompanying warnings/notices).
+    pub diagnostics: Vec<Diagnostic>,
+    /// Source map of files loaded prior to failure.
+    pub sources: SourceMap,
+}
+
+impl CompileFailure {
+    /// Renders all diagnostics with `miette`'s Unicode graphical caret renderer.
+    #[must_use]
+    pub fn render_miette(&self) -> String {
+        render_diagnostics(&self.diagnostics, &self.sources)
+    }
+}
+
+/// Compiles and validates an Nginx/Nginora `.conf` source string into [`CompileOutput`].
+pub fn compile_from_str(src: &str) -> Result<CompileOutput, Vec<Diagnostic>> {
+    compile_from_str_with_options(src, &CompileOptions::default())
+        .map(|rep| rep.output)
+        .map_err(|fail| fail.diagnostics)
+}
+
+/// Compiles and validates an in-memory `.conf` string with explicit [`CompileOptions`], returning
+/// a full [`CompileReport`] (including `miette` [`SourceMap`] and `-T` expanded output).
+pub fn compile_from_str_with_options(
+    src: &str,
+    opts: &CompileOptions,
+) -> Result<CompileReport, CompileFailure> {
+    let resolver = IncludeResolver::new(opts.prefix_dir.as_deref());
+    let resolved = resolver
+        .resolve_str(
+            "<inline.conf>",
+            src,
+            opts.base_dir.as_deref(),
+            opts.global_directives.as_deref(),
+        )
+        .map_err(|(diagnostics, sources)| CompileFailure {
+            diagnostics,
+            sources,
+        })?;
+    compile_resolved(resolved, opts)
+}
+
+/// Reads, resolves includes/globs, compiles, and validates a `.conf` file on disk.
 pub fn validate_file(path: &Path) -> Result<CompileOutput, Vec<Diagnostic>> {
-    let src = std::fs::read_to_string(path).map_err(|err| {
-        vec![Diagnostic::error(
-            DiagnosticCode::E0004,
-            format!(
-                "failed to read configuration file '{}': {err}",
-                path.display()
-            ),
-            None,
-            Some("verify the file path and permissions".to_owned()),
-        )]
-    })?;
-    compile_from_str(&src)
+    validate_file_with_options(path, &CompileOptions::default())
+        .map(|rep| rep.output)
+        .map_err(|fail| fail.diagnostics)
+}
+
+/// Reads, resolves includes/globs, compiles, and validates a `.conf` file on disk with explicit
+/// [`CompileOptions`].
+pub fn validate_file_with_options(
+    path: &Path,
+    opts: &CompileOptions,
+) -> Result<CompileReport, CompileFailure> {
+    let resolver = IncludeResolver::new(opts.prefix_dir.as_deref());
+    let resolved = resolver
+        .resolve_file(path, opts.global_directives.as_deref())
+        .map_err(|(diagnostics, sources)| CompileFailure {
+            diagnostics,
+            sources,
+        })?;
+    compile_resolved(resolved, opts)
+}
+
+/// Runs the Nginx compatibility and security linter (`nginora audit`) on an in-memory string.
+///
+/// When `strict` is `true`, any `NGN-Wxxxx` warning promotes to an error and fails compilation.
+pub fn audit_str(src: &str, strict: bool) -> Result<CompileOutput, Vec<Diagnostic>> {
+    let opts = CompileOptions {
+        strict,
+        ..CompileOptions::default()
+    };
+    compile_from_str_with_options(src, &opts)
+        .map(|rep| rep.output)
+        .map_err(|fail| fail.diagnostics)
+}
+
+/// Runs the Nginx compatibility and security linter (`nginora audit`) on a `.conf` file on disk.
+///
+/// When `strict` is `true`, any `NGN-Wxxxx` warning promotes to an error and fails compilation.
+pub fn audit_file(path: &Path, strict: bool) -> Result<CompileOutput, Vec<Diagnostic>> {
+    let opts = CompileOptions {
+        strict,
+        ..CompileOptions::default()
+    };
+    validate_file_with_options(path, &opts)
+        .map(|rep| rep.output)
+        .map_err(|fail| fail.diagnostics)
+}
+
+fn compile_resolved(
+    resolved: ResolvedAst,
+    opts: &CompileOptions,
+) -> Result<CompileReport, CompileFailure> {
+    let mut engine = lower::LoweringEngine::new(opts);
+    engine.lower_root(&resolved.statements);
+    validate::validate_and_lint(&engine.config, &engine.meta, &mut engine.diagnostics);
+
+    if opts.strict {
+        for diag in &mut engine.diagnostics {
+            if diag.severity == Severity::Warning {
+                diag.severity = Severity::Error;
+            }
+        }
+    }
+
+    let has_errors = engine
+        .diagnostics
+        .iter()
+        .any(|d| d.severity == Severity::Error);
+
+    if has_errors {
+        let error_diags: Vec<Diagnostic> = engine
+            .diagnostics
+            .into_iter()
+            .filter(|d| d.severity != Severity::Info)
+            .collect();
+        return Err(CompileFailure {
+            diagnostics: error_diags,
+            sources: resolved.sources,
+        });
+    }
+
+    let expanded_conf = format_expanded_conf_redacted(&resolved.sources, &resolved.per_file_asts);
+
+    Ok(CompileReport {
+        output: CompileOutput {
+            config: engine.config,
+            diagnostics: engine.diagnostics,
+        },
+        sources: resolved.sources,
+        expanded_conf,
+    })
 }
