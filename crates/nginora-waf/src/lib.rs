@@ -1,9 +1,75 @@
 #![forbid(unsafe_code)]
+#![deny(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing
+)]
 
-//! Native in-process Rust WAF, IP/CIDR ban trie, fixed-capacity set-associative GCRA rate
-//! limiter, `pingora-limits` CMS flood detector, OWASP CRS engine, and stateless JS/PoW challenge.
+//! Native in-process Rust WAF, IP/CIDR/ASN radix-trie access control, trusted `real_ip` resolver,
+//! fixed-capacity sharded set-associative GCRA rate limiter, `pingora-limits` Count-Min Sketch
+//! volumetric flood detector, OWASP CRS linear-time engine, and stateless HMAC JS/PoW challenge.
 
-pub use nginora_config::{OnBodyLimit, WafConfig, WafMode, WafRuleset};
+use thiserror::Error;
+
+pub mod challenge;
+pub mod crs;
+pub mod engine;
+pub mod ip_acl;
+pub mod rate_limit;
+
+pub use nginora_config::{
+    AccessRule, IpBanEntry, JsChallengeConfig, LimitConnDirective, LimitConnZoneConfig,
+    LimitReqDirective, LimitReqZoneConfig, OnBodyLimit, SecretString, WafConfig, WafMode,
+    WafRuleset,
+};
+
+pub use challenge::{
+    CHALLENGE_TOKEN_TTL_SECS, CHALLENGE_VERIFY_PATH, CLEARANCE_COOKIE_NAME, ChallengePage,
+    JsChallengeEngine, NonceReplayCache, OwnedVerifyChallengeInput, VerifyChallengeOutcome,
+    count_leading_zero_bits, is_safe_return_to, parse_verify_form_body, solve_pow,
+};
+pub use crs::{
+    BodyGateDecision, CrsEvaluation, CrsRuleSet, CrsSeverity, CustomRuleSpec,
+    MAX_DECOMPRESSION_RATIO, MAX_INSPECT_BODY_LIMIT_BYTES, RequestInspectionInput, RuleCategory,
+    RuleMatch, RuleTargets, inspect_body_gate, normalize_payload, validate_decompressed_body,
+};
+pub use engine::{
+    CompiledServerWaf, ScopedWafPolicy, Stage1Input, Stage1Outcome, Stage1Reject, Stage2Input,
+    Stage2Outcome, WafEngine, WafStatsCounters, WafStatusReport, merge_inherited_waf_config,
+};
+pub use ip_acl::{
+    AccessControlList, AccessDecision, ActiveBanInfo, AsnAcl, AsnDecision, AsnGeoMetadata,
+    AsnRangeEntry, BanDecision, IpBanTable, IpRadixTrie, RealIpResolver, RealIpSource,
+    canonical_ip, canonical_net, current_unix_secs, parse_ip_or_cidr,
+};
+pub use rate_limit::{
+    BoxRateLimitFuture, ConnGuard, ConnLimitZoneRegistry, ConnLimiter, DistributedRateLimitClient,
+    FloodDecision, FloodDetectorConfig, FloodGuard, GcraDecision, GcraTable, REDIS_GCRA_LUA_SCRIPT,
+    RateLimitZoneRegistry, VolumetricFloodDetector,
+};
+
+/// Errors emitted while compiling WAF configurations, CIDR tables, CRS signatures, or secrets.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum WafError {
+    /// Malformed IP address or CIDR block in `allow`, `deny`, `set_real_ip_from`, or ban table.
+    #[error("invalid IP or CIDR specification: '{0}'")]
+    InvalidCidr(String),
+    /// Invalid linear-time regular expression or missing Aho-Corasick anchor in a CRS rule.
+    #[error("invalid WAF rule {rule_id}: {reason}")]
+    InvalidRule {
+        /// Offending rule ID.
+        rule_id: u32,
+        /// Explanation of failure.
+        reason: String,
+    },
+    /// Missing, empty, or unreadable HMAC secret for `js_challenge`.
+    #[error("invalid js_challenge HMAC secret: {0}")]
+    InvalidSecret(String),
+    /// Internal automaton or backend error.
+    #[error("WAF compilation or backend error: {0}")]
+    Compilation(String),
+}
 
 /// High-level enforcement decision emitted by the WAF engine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -16,6 +82,6 @@ pub enum WafAction {
     Block,
     /// Reject request with configured rate-limit status (`429` / `503`).
     RateLimit,
-    /// Serve stateless HMAC JS/PoW challenge page.
+    /// Serve stateless HMAC JS/PoW challenge page (`503`).
     Challenge,
 }
