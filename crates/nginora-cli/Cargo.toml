@@ -22,18 +22,26 @@ openssl-vendored = ["nginora-proxy/openssl-vendored"]
 cache = ["nginora-proxy/cache"]
 
 [dependencies]
+arc-swap.workspace = true
+async-trait.workspace = true
 clap.workspace = true
 miette.workspace = true
 nginora-acme.workspace = true
 nginora-admin.workspace = true
+nginora-ast.workspace = true
 nginora-config.workspace = true
 nginora-proxy.workspace = true
 nginora-router.workspace = true
 nginora-telemetry.workspace = true
 nix.workspace = true
+pingora-core.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 serde_yaml.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

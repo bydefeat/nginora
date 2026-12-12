@@ -1966,17 +1966,23 @@ dependencies = [
 name = "nginora-cli"
 version = "0.1.0"
 dependencies = [
+ "arc-swap",
+ "async-trait",
  "clap",
  "miette",
  "nginora-acme",
  "nginora-admin",
+ "nginora-ast",
  "nginora-config",
  "nginora-proxy",
  "nginora-router",
  "nginora-telemetry",
  "nix 0.29.0",
+ "pingora-core",
+ "serde",
  "serde_json",
  "serde_yaml",
+ "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
@@ -2031,6 +2037,7 @@ version = "0.1.0"
 dependencies = [
  "bytes",
  "nginora-config",
+ "regex",
  "smallvec",
  "thiserror 2.0.21",
  "tokio",
@@ -2129,6 +2136,44 @@ dependencies = [
  "subtle",
  "thiserror 2.0.21",
  "tokio",
+]
+
+[[package]]
+name = "nginora-workspace"
+version = "0.1.0"
+dependencies = [
+ "arc-swap",
+ "axum",
+ "bytes",
+ "futures",
+ "http",
+ "hyper",
+ "ipnet",
+ "nginora-acme",
+ "nginora-admin",
+ "nginora-ast",
+ "nginora-cli",
+ "nginora-config",
+ "nginora-conformance",
+ "nginora-fastcgi",
+ "nginora-proxy",
+ "nginora-router",
+ "nginora-telemetry",
+ "nginora-waf",
+ "openssl",
+ "pingora-core",
+ "pingora-http",
+ "rcgen 0.13.2",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "tempfile",
+ "time",
+ "tokio",
+ "tokio-tungstenite",
+ "tower",
+ "wiremock",
 ]
 
 [[package]]
