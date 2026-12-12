@@ -1,0 +1,162 @@
+# Declarative Nginx Behavioral Conformance Fixture
+# Category 6a: Native WAF (OWASP CRS Blocks + Pre-Upstream Body Inspection) & GCRA Rate Limiting
+
+suite: waf-ratelimit-and-crs-blocks
+description: >
+  Verifies Nginora's native WAF and exact sharded GCRA rate limiter:
+  - Blocks SQLi, XSS, and LFI in URIs, headers, and buffered request bodies BEFORE contacting upstream
+  - Allows clean JSON payloads through unmodified without hanging downstream/upstream streams
+  - `detect_only` logs without blocking (`200 OK`)
+  - `limit_req` enforces burst + rate, rejects excess traffic with configured `limit_req_status 429`,
+    and emits `always` response headers via `LocalResponseWriter`.
+requirements:
+  - FR-030
+  - FR-031
+  - FR-032
+diff_nginx: false
+
+upstreams:
+  waf_up:
+    protocol: http1
+    mode: echo_json
+
+nginx_conf: |
+  worker_processes 1;
+  events { worker_connections 1024; }
+
+  http {
+      limit_req_zone $binary_remote_addr zone=tight_rl:1m rate=1r/m;
+      limit_req_status 429;
+
+      add_header X-Security-Frame "DENY" always;
+
+      waf {
+          mode block;
+          ruleset crs_core;
+          anomaly_threshold 5;
+          inspect_body_limit 64k;
+      }
+
+      server {
+          listen {{listener.http.addr}};
+          server_name waf.example.test;
+
+          location /api/ {
+              proxy_pass http://{{upstream.waf_up.addr}};
+          }
+
+          location /audit-only/ {
+              waf {
+                  mode detect_only;
+                  ruleset crs_core;
+                  anomaly_threshold 5;
+              }
+              proxy_pass http://{{upstream.waf_up.addr}};
+          }
+
+          location = /rate-limited {
+              waf { mode off; }
+              limit_req zone=tight_rl burst=1 nodelay;
+              return 200 "allowed";
+          }
+      }
+  }
+
+cases:
+  - id: clean-json-post-passes-waf-and-reaches-upstream-intact
+    request:
+      method: POST
+      host: waf.example.test
+      raw_uri: /api/orders
+      headers:
+        Content-Type: application/json
+      body: '{"item":"select_plan_pro","quantity":2}'
+    expect:
+      status: 200
+      upstream_received:
+        upstream: waf_up
+        raw_uri: /api/orders
+        body_exact: '{"item":"select_plan_pro","quantity":2}'
+
+  - id: sqli-in-query-string-blocked-with-403-and-zero-upstream-calls
+    request:
+      method: GET
+      host: waf.example.test
+      raw_uri: "/api/users?id=1'%20OR%201=1--"
+    expect:
+      status: 403
+      headers_exact:
+        x-security-frame: "DENY"
+      upstream_not_called: true
+
+  - id: xss-payload-in-query-blocked-with-403
+    request:
+      method: GET
+      host: waf.example.test
+      raw_uri: "/api/search?q=%3Cscript%3Ealert(1)%3C/script%3E"
+    expect:
+      status: 403
+      headers_exact:
+        x-security-frame: "DENY"
+      upstream_not_called: true
+
+  - id: lfi-path-traversal-in-query-blocked-with-403
+    request:
+      method: GET
+      host: waf.example.test
+      raw_uri: "/api/download?file=../../etc/passwd"
+    expect:
+      status: 403
+      upstream_not_called: true
+
+  - id: sqli-in-json-body-blocked-pre-upstream
+    request:
+      method: POST
+      host: waf.example.test
+      raw_uri: /api/login
+      headers:
+        Content-Type: application/json
+      body: '{"user":"admin'' UNION SELECT password FROM users--"}'
+    expect:
+      status: 403
+      upstream_not_called: true
+
+  - id: detect-only-mode-allows-sqli-through-to-upstream
+    request:
+      method: GET
+      host: waf.example.test
+      raw_uri: "/audit-only/probe?id=1'%20OR%201=1--"
+    expect:
+      status: 200
+      upstream_received:
+        upstream: waf_up
+        raw_uri: "/audit-only/probe?id=1'%20OR%201=1--"
+
+  - id: rate-limit-allows-initial-request
+    request:
+      method: GET
+      host: waf.example.test
+      raw_uri: /rate-limited
+    expect:
+      status: 200
+      body_exact: "allowed"
+
+  - id: rate-limit-allows-single-burst-token
+    request:
+      method: GET
+      host: waf.example.test
+      raw_uri: /rate-limited
+    expect:
+      status: 200
+      body_exact: "allowed"
+
+  - id: rate-limit-rejects-excess-with-429-and-always-headers
+    request:
+      method: GET
+      host: waf.example.test
+      raw_uri: /rate-limited
+    expect:
+      status: 429
+      headers_exact:
+        x-security-frame: "DENY"
+      upstream_not_called: true

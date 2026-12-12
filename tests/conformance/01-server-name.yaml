@@ -1,0 +1,200 @@
+# Declarative Nginx Behavioral Conformance Fixture
+# Category 1: 5-Tier `server_name` Matching Precedence
+
+suite: server-name-5-tier-precedence
+description: >
+  Verifies exact Nginx 5-tier `server_name` virtual host precedence:
+  1. Exact match (`api.sub.example.test`)
+  2. Longest leading wildcard (`*.sub.example.test` > `*.example.test`, plus `.shorthand.test`)
+  3. Longest trailing wildcard (`www.portal.eu.*` > `www.portal.*`; leading wildcard beats trailing)
+  4. Regex `server_name ~...` in strict declaration order (with named capture variables)
+  5. Listener `default_server` fallback, case-insensitivity, and `:port` stripping.
+requirements:
+  - FR-016
+diff_nginx: true
+
+upstreams:
+  vhost_echo:
+    protocol: http1
+    mode: echo_json
+
+nginx_conf: |
+  worker_processes 1;
+  events { worker_connections 1024; }
+
+  http {
+      # Declared first, NOT default_server (proves explicit default_server wins Tier 5)
+      server {
+          listen {{listener.http.addr}};
+          server_name first-declared.example.test;
+          location / { return 200 "tier1-first-declared"; }
+      }
+
+      # Tier 5: Explicit default_server fallback
+      server {
+          listen {{listener.http.addr}} default_server;
+          server_name _;
+          location / { return 200 "tier5-default-server"; }
+      }
+
+      # Tier 2: Shorter leading wildcard
+      server {
+          listen {{listener.http.addr}};
+          server_name *.example.test;
+          location / { return 200 "tier2-short-leading-wildcard"; }
+      }
+
+      # Tier 2: Longer leading wildcard (must beat *.example.test)
+      server {
+          listen {{listener.http.addr}};
+          server_name *.sub.example.test;
+          location / { return 200 "tier2-long-leading-wildcard"; }
+      }
+
+      # Tier 1: Exact match (must beat *.sub.example.test and *.example.test)
+      server {
+          listen {{listener.http.addr}};
+          server_name api.sub.example.test;
+          location / { return 200 "tier1-exact-match"; }
+      }
+
+      # Tier 1 + Tier 2 shorthand: .shorthand.test matches both exact and *.shorthand.test
+      server {
+          listen {{listener.http.addr}};
+          server_name .shorthand.test;
+          location / { return 200 "shorthand-dot-domain"; }
+      }
+
+      # Tier 3: Trailing wildcards (longest wins; leading wildcard beats trailing wildcard)
+      server {
+          listen {{listener.http.addr}};
+          server_name www.portal.*;
+          location / { return 200 "tier3-short-trailing-wildcard"; }
+      }
+
+      server {
+          listen {{listener.http.addr}};
+          server_name www.portal.eu.*;
+          location / { return 200 "tier3-long-trailing-wildcard"; }
+      }
+
+      # Tier 4: Regex server_name in strict declaration order (first match wins)
+      server {
+          listen {{listener.http.addr}};
+          server_name ~^pr-(?<pr_num>[0-9]+)\.preview\.test$;
+          location / {
+              proxy_set_header X-PR-Num $pr_num;
+              proxy_pass http://{{upstream.vhost_echo.addr}}/regex-first;
+          }
+      }
+
+      server {
+          listen {{listener.http.addr}};
+          server_name ~^pr-[0-9]+\.preview\.test$;
+          location / { return 200 "tier4-regex-second-shadowed"; }
+      }
+  }
+
+cases:
+  - id: tier1-exact-beats-longer-leading-wildcard
+    request:
+      method: GET
+      host: api.sub.example.test
+      raw_uri: /
+    expect:
+      status: 200
+      body_exact: "tier1-exact-match"
+
+  - id: host-case-insensitive-and-strips-port
+    request:
+      method: GET
+      host: "API.SUB.EXAMPLE.TEST:8080"
+      raw_uri: /
+    expect:
+      status: 200
+      body_exact: "tier1-exact-match"
+
+  - id: tier2-longer-leading-wildcard-beats-shorter
+    request:
+      method: GET
+      host: web.sub.example.test
+      raw_uri: /
+    expect:
+      status: 200
+      body_exact: "tier2-long-leading-wildcard"
+
+  - id: tier2-multi-label-subdomain-matches-leading-wildcard
+    request:
+      method: GET
+      host: a.b.c.example.test
+      raw_uri: /
+    expect:
+      status: 200
+      body_exact: "tier2-short-leading-wildcard"
+
+  - id: tier2-leading-wildcard-beats-tier3-trailing-wildcard
+    request:
+      method: GET
+      host: www.portal.example.test
+      raw_uri: /
+    expect:
+      status: 200
+      body_exact: "tier2-short-leading-wildcard"
+
+  - id: shorthand-dot-domain-matches-exact-root
+    request:
+      method: GET
+      host: shorthand.test
+      raw_uri: /
+    expect:
+      status: 200
+      body_exact: "shorthand-dot-domain"
+
+  - id: shorthand-dot-domain-matches-subdomain
+    request:
+      method: GET
+      host: deep.sub.shorthand.test
+      raw_uri: /
+    expect:
+      status: 200
+      body_exact: "shorthand-dot-domain"
+
+  - id: tier3-longer-trailing-wildcard-beats-shorter
+    request:
+      method: GET
+      host: www.portal.eu.uk
+      raw_uri: /
+    expect:
+      status: 200
+      body_exact: "tier3-long-trailing-wildcard"
+
+  - id: tier3-shorter-trailing-wildcard-matches
+    request:
+      method: GET
+      host: www.portal.io
+      raw_uri: /
+    expect:
+      status: 200
+      body_exact: "tier3-short-trailing-wildcard"
+
+  - id: tier4-regex-declaration-order-and-named-capture
+    request:
+      method: GET
+      host: pr-42.preview.test
+      raw_uri: /check
+    expect:
+      status: 200
+      upstream_received:
+        upstream: vhost_echo
+        raw_uri: /regex-first
+        headers:
+          x-pr-num: "42"
+
+  - id: tier5-explicit-default-server-fallback
+    request:
+      method: GET
+      host: unmatched-domain.invalid
+      raw_uri: /
+    expect:
+      status: 200
+      body_exact: "tier5-default-server"

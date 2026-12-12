@@ -1,0 +1,96 @@
+# Declarative Nginx Behavioral Conformance Fixture
+# Category 6b: CIDR Access Control (`allow` / `deny` First-Match-Wins Semantics)
+
+suite: access-cidr-allow-deny
+description: >
+  Verifies Nginx `allow` and `deny` IPv4 CIDR access control directives evaluated in
+  strict declaration order (first match wins), blocking denied clients with `403 Forbidden`
+  before contacting upstream servers.
+requirements:
+  - FR-030
+diff_nginx: true
+
+upstreams:
+  acl_up:
+    protocol: http1
+    mode: echo_json
+
+nginx_conf: |
+  worker_processes 1;
+  events { worker_connections 1024; }
+
+  http {
+      server {
+          listen {{listener.http.addr}};
+          server_name acl.example.test;
+
+          # Loopback explicitly allowed before deny all
+          location /allowed-loopback/ {
+              allow 127.0.0.1/32;
+              deny all;
+              proxy_pass http://{{upstream.acl_up.addr}};
+          }
+
+          # Loopback CIDR denied before allow all -> must reject with 403
+          location /denied-loopback/ {
+              deny 127.0.0.0/8;
+              allow all;
+              proxy_pass http://{{upstream.acl_up.addr}};
+          }
+
+          # Narrow allow before broader deny -> first match wins (200 OK)
+          location /allow-before-deny/ {
+              allow 127.0.0.1;
+              deny 127.0.0.0/8;
+              deny all;
+              proxy_pass http://{{upstream.acl_up.addr}};
+          }
+
+          # Unconditional deny all
+          location /deny-all/ {
+              deny all;
+              proxy_pass http://{{upstream.acl_up.addr}};
+          }
+      }
+  }
+
+cases:
+  - id: allow-loopback-cidr-permits-local-client
+    request:
+      method: GET
+      host: acl.example.test
+      raw_uri: /allowed-loopback/ok
+    expect:
+      status: 200
+      upstream_received:
+        upstream: acl_up
+        raw_uri: /allowed-loopback/ok
+
+  - id: deny-loopback-cidr-blocks-with-403-before-upstream
+    request:
+      method: GET
+      host: acl.example.test
+      raw_uri: /denied-loopback/secret
+    expect:
+      status: 403
+      upstream_not_called: true
+
+  - id: first-match-wins-narrow-allow-beats-broader-deny
+    request:
+      method: GET
+      host: acl.example.test
+      raw_uri: /allow-before-deny/check
+    expect:
+      status: 200
+      upstream_received:
+        upstream: acl_up
+        raw_uri: /allow-before-deny/check
+
+  - id: deny-all-blocks-with-403
+    request:
+      method: GET
+      host: acl.example.test
+      raw_uri: /deny-all/anything
+    expect:
+      status: 403
+      upstream_not_called: true

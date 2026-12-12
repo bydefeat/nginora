@@ -1,0 +1,112 @@
+# Declarative Nginx Behavioral Conformance Fixture
+# Category 2b: Nginora `location ~matchit` Parameterized API Gateway Routes
+
+suite: location-matchit-params
+description: >
+  Verifies Nginora's opt-in `location ~matchit` parameterized radix routing tier:
+  - Extracts named `{param}` and catch-all `{*rest}` segments into `$route_param_<name>`
+  - Respects higher-precedence `=` exact and `^~` preferential prefix locations
+  - Falls back to standard prefix `location /` when no parameterized route matches.
+requirements:
+  - FR-017
+diff_nginx: false
+
+upstreams:
+  api_echo:
+    protocol: http1
+    mode: echo_json
+
+nginx_conf: |
+  worker_processes 1;
+  events { worker_connections 1024; }
+
+  http {
+      server {
+          listen {{listener.http.addr}};
+          server_name gateway.example.test;
+
+          # Tier 1: Exact match beats ~matchit
+          location = /v1/users/me {
+              return 200 "exact-current-user";
+          }
+
+          # Tier 2/3: Preferential prefix beats ~matchit
+          location ^~ /v1/users/static/ {
+              return 200 "pref-static-users";
+          }
+
+          # Nginora extension: parameterized matchit routes
+          location ~matchit /v1/users/{id}/orders/{*rest} {
+              proxy_set_header X-User-Id $route_param_id;
+              proxy_set_header X-Order-Rest $route_param_rest;
+              proxy_pass http://{{upstream.api_echo.addr}};
+          }
+
+          location ~matchit /v1/tenants/{tenant_id} {
+              proxy_set_header X-Tenant-Id $route_param_tenant_id;
+              proxy_pass http://{{upstream.api_echo.addr}};
+          }
+
+          location / {
+              return 200 "prefix-fallback";
+          }
+      }
+  }
+
+cases:
+  - id: matchit-extracts-named-and-catchall-params
+    request:
+      method: GET
+      host: gateway.example.test
+      raw_uri: /v1/users/u-42/orders/2026/inv-99?detail=full
+    expect:
+      status: 200
+      upstream_received:
+        upstream: api_echo
+        raw_uri: /v1/users/u-42/orders/2026/inv-99?detail=full
+        headers:
+          x-user-id: "u-42"
+          x-order-rest: "2026/inv-99"
+
+  - id: matchit-extracts-single-tenant-param
+    request:
+      method: GET
+      host: gateway.example.test
+      raw_uri: /v1/tenants/acme-corp
+    expect:
+      status: 200
+      upstream_received:
+        upstream: api_echo
+        raw_uri: /v1/tenants/acme-corp
+        headers:
+          x-tenant-id: "acme-corp"
+
+  - id: exact-match-beats-matchit-route
+    request:
+      method: GET
+      host: gateway.example.test
+      raw_uri: /v1/users/me
+    expect:
+      status: 200
+      body_exact: "exact-current-user"
+      upstream_not_called: true
+
+  - id: preferential-prefix-beats-matchit-route
+    request:
+      method: GET
+      host: gateway.example.test
+      raw_uri: /v1/users/static/avatar.png
+    expect:
+      status: 200
+      body_exact: "pref-static-users"
+      upstream_not_called: true
+
+  - id: unmatched-path-falls-back-to-prefix-root
+    request:
+      method: GET
+      host: gateway.example.test
+      raw_uri: /v2/unmatched
+    expect:
+      status: 200
+      body_exact: "prefix-fallback"
+      upstream_not_called: true

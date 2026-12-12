@@ -1,0 +1,98 @@
+# Declarative Nginx Behavioral Conformance Fixture
+# Category 4a: Standard Nginx `add_header` Array Wipe, `always` Flag, and `proxy_set_header`
+
+suite: headers-inheritance-nginx-compat
+description: >
+  Verifies exact Nginx `add_header` inheritance and replacement rules:
+  - Child location without `add_header` inherits parent `add_header` list
+  - Child location defining ANY `add_header` (without `inherit`) wipes all parent `add_header`s
+  - Non-`always` headers are omitted on 4xx/5xx responses while `always` headers are emitted
+  - `proxy_set_header Header ""` deletes client header before forwarding upstream.
+requirements:
+  - FR-022
+diff_nginx: true
+
+upstreams:
+  hdr_up:
+    protocol: http1
+    mode: echo_json
+
+nginx_conf: |
+  worker_processes 1;
+  events { worker_connections 1024; }
+
+  http {
+      server {
+          listen {{listener.http.addr}};
+          server_name hdr.example.test;
+
+          add_header X-Parent-Normal "from-server";
+          add_header X-Parent-Always "always-from-server" always;
+
+          # Inherits parent add_header directives
+          location /inherited/ {
+              proxy_set_header X-Injected "yes";
+              proxy_set_header X-Strip-Me "";
+              proxy_pass http://{{upstream.hdr_up.addr}};
+          }
+
+          # Defines child add_header -> wipes BOTH X-Parent-Normal and X-Parent-Always!
+          location /wiped/ {
+              add_header X-Child-Only "child-val";
+              proxy_pass http://{{upstream.hdr_up.addr}};
+          }
+
+          # Returns 403 without child add_header -> only `always` parent header is emitted
+          location = /err-403 {
+              return 403 "denied";
+          }
+      }
+  }
+
+cases:
+  - id: child-without-add-header-inherits-parent-headers-and-mutates-proxy-headers
+    request:
+      method: GET
+      host: hdr.example.test
+      raw_uri: /inherited/test
+      headers:
+        X-Strip-Me: "client-spoofed"
+        X-Keep-Me: "client-kept"
+    expect:
+      status: 200
+      headers_exact:
+        x-parent-normal: "from-server"
+        x-parent-always: "always-from-server"
+      upstream_received:
+        upstream: hdr_up
+        raw_uri: /inherited/test
+        headers:
+          x-injected: "yes"
+          x-keep-me: "client-kept"
+        headers_absent:
+          - x-strip-me
+
+  - id: child-add-header-wipes-parent-headers-by-default
+    request:
+      method: GET
+      host: hdr.example.test
+      raw_uri: /wiped/test
+    expect:
+      status: 200
+      headers_exact:
+        x-child-only: "child-val"
+      headers_absent:
+        - x-parent-normal
+        - x-parent-always
+
+  - id: error-status-emits-only-always-headers
+    request:
+      method: GET
+      host: hdr.example.test
+      raw_uri: /err-403
+    expect:
+      status: 403
+      headers_exact:
+        x-parent-always: "always-from-server"
+      headers_absent:
+        - x-parent-normal

@@ -1,0 +1,67 @@
+# Declarative Nginx Behavioral Conformance Fixture
+# Category 7b: ACME HTTP-01 Pre-Routing Challenge Interception (`/.well-known/acme-challenge/`)
+
+suite: acme-http01-pre-routing-mock
+description: >
+  Verifies that active ACME HTTP-01 challenge tokens (`/.well-known/acme-challenge/<token>`)
+  are intercepted in `request_filter` Sub-phase 2a BEFORE `return 301 https://...` redirects
+  and BEFORE Stage-2 WAF rules, returning `200 OK` with `text/plain` key authorization.
+requirements:
+  - FR-035
+diff_nginx: false
+
+acme_http01_challenges:
+  valid-token-abc123: "valid-token-abc123.account-thumbprint-xyz789"
+
+nginx_conf: |
+  worker_processes 1;
+  events { worker_connections 1024; }
+
+  acme {
+      email ops@example.test;
+      directory http://127.0.0.1:14000/dir;
+      storage {{tempdir}}/acme;
+      challenge http-01;
+  }
+
+  http {
+      waf {
+          mode block;
+          ruleset crs_strict;
+      }
+
+      server {
+          listen {{listener.http.addr}} default_server;
+          server_name acme.example.test;
+
+          return 301 https://$host$request_uri;
+      }
+  }
+
+cases:
+  - id: active-acme-http01-token-served-before-https-redirect
+    request:
+      method: GET
+      host: acme.example.test
+      raw_uri: /.well-known/acme-challenge/valid-token-abc123
+    expect:
+      status: 200
+      body_exact: "valid-token-abc123.account-thumbprint-xyz789"
+
+  - id: non-challenge-request-still-redirects-to-https
+    request:
+      method: GET
+      host: acme.example.test
+      raw_uri: /login?next=/home
+    expect:
+      status: 301
+      headers_exact:
+        location: "https://acme.example.test/login?next=/home"
+
+  - id: unknown-acme-token-is-not-forged
+    request:
+      method: GET
+      host: acme.example.test
+      raw_uri: /.well-known/acme-challenge/unknown-token-999
+    expect:
+      status_one_of: [301, 404]

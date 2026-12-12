@@ -1,0 +1,167 @@
+# Declarative Nginx Behavioral Conformance Fixture
+# Category 2: 5-Tier `location` Matching Precedence, `@named`, and `internal`
+
+suite: location-5-tier-precedence
+description: >
+  Verifies exact Nginx 5-tier location precedence (`=` > `^~` > regex in declaration order >
+  longest prefix), exact `= /` vs `/` handling, `internal;` 404 enforcement on external requests,
+  and `error_page` fallback to `@named` locations.
+requirements:
+  - FR-017
+diff_nginx: true
+
+upstreams:
+  loc_echo:
+    protocol: http1
+    mode: echo_json
+
+nginx_conf: |
+  worker_processes 1;
+  events { worker_connections 1024; }
+
+  http {
+      server {
+          listen {{listener.http.addr}};
+          server_name loc.example.test;
+
+          # Exact root `= /` only matches `/`, while `/index.html` falls through to `/`
+          location = / {
+              return 200 "exact-root";
+          }
+
+          location / {
+              return 200 "prefix-root";
+          }
+
+          # Preferential prefix stops regex search even for .css/.js
+          location ^~ /assets/ {
+              return 200 "preferential-assets";
+          }
+
+          # Regex 1 declared before Regex 2: declaration order beats specificity!
+          location ~ ^/files/ {
+              return 200 "regex-first-general";
+          }
+
+          location ~ ^/files/specific/[0-9]+$ {
+              return 200 "regex-second-specific-shadowed";
+          }
+
+          # Case-insensitive regex
+          location ~* \.(css|js)$ {
+              return 200 "regex-static-ext";
+          }
+
+          # Prefix hierarchy: longest prefix wins when no regex matches
+          location /app/ {
+              return 200 "prefix-app";
+          }
+
+          location /app/v2/admin/ {
+              return 200 "prefix-app-v2-admin";
+          }
+
+          location /app/v2/ {
+              return 200 "prefix-app-v2";
+          }
+
+          # Internal-only location: direct external request MUST receive 404
+          location /internal-only/ {
+              internal;
+              return 200 "should-not-be-reachable-externally";
+          }
+
+          # Named location fallback via error_page
+          location /trigger-named {
+              error_page 418 =200 @named_handler;
+              return 418;
+          }
+
+          location @named_handler {
+              proxy_pass http://{{upstream.loc_echo.addr}};
+          }
+      }
+  }
+
+cases:
+  - id: exact-root-matches-slash-only
+    request:
+      method: GET
+      host: loc.example.test
+      raw_uri: /
+    expect:
+      status: 200
+      body_exact: "exact-root"
+
+  - id: subpage-falls-through-exact-root-to-prefix-root
+    request:
+      method: GET
+      host: loc.example.test
+      raw_uri: /welcome.html
+    expect:
+      status: 200
+      body_exact: "prefix-root"
+
+  - id: preferential-prefix-stops-extension-regex
+    request:
+      method: GET
+      host: loc.example.test
+      raw_uri: /assets/bundle.JS
+    expect:
+      status: 200
+      body_exact: "preferential-assets"
+
+  - id: extension-regex-beats-normal-prefix
+    request:
+      method: GET
+      host: loc.example.test
+      raw_uri: /app/v2/theme.CSS
+    expect:
+      status: 200
+      body_exact: "regex-static-ext"
+
+  - id: regex-declaration-order-first-wins-over-more-specific-second
+    request:
+      method: GET
+      host: loc.example.test
+      raw_uri: /files/specific/999
+    expect:
+      status: 200
+      body_exact: "regex-first-general"
+
+  - id: longest-prefix-wins-regardless-of-declaration-order
+    request:
+      method: GET
+      host: loc.example.test
+      raw_uri: /app/v2/admin/users
+    expect:
+      status: 200
+      body_exact: "prefix-app-v2-admin"
+
+  - id: middle-prefix-wins-over-shorter-prefix
+    request:
+      method: GET
+      host: loc.example.test
+      raw_uri: /app/v2/dashboard
+    expect:
+      status: 200
+      body_exact: "prefix-app-v2"
+
+  - id: internal-location-returns-404-to-external-client
+    request:
+      method: GET
+      host: loc.example.test
+      raw_uri: /internal-only/secret
+    expect:
+      status: 404
+
+  - id: error-page-redirects-internally-to-named-location
+    request:
+      method: GET
+      host: loc.example.test
+      raw_uri: /trigger-named?via=error_page
+    expect:
+      status: 200
+      upstream_received:
+        upstream: loc_echo
+        raw_uri: /trigger-named?via=error_page

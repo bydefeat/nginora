@@ -1,0 +1,98 @@
+# Declarative Nginx Behavioral Conformance Fixture
+# Category 4b: Nginora `add_header ... inherit;`, `LocalResponseWriter` Parity, and Safe `if`
+# Intentional Nginx divergence (`safe-if-preserves-location-proxy-pass-and-headers`) is registered
+# in `tests/differential/allowlist.toml` (docs/TESTING_STRATEGY.md §4.1).
+
+suite: headers-safe-if-and-nginora-inherit
+description: >
+  Verifies Nginora's backward-compatible safety enhancements:
+  1. `add_header Name Value [always] inherit;` merges with parent headers instead of wiping them.
+  2. `LocalResponseWriter` applies `add_header` identically on proxied (`200`) and local (`return`) responses.
+  3. Safe `if` inside `location` adds headers without breaking `proxy_pass` ("If is Evil" fix).
+requirements:
+  - FR-021
+  - FR-022
+diff_nginx: false
+
+upstreams:
+  hdr_up:
+    protocol: http1
+    mode: echo_json
+
+nginx_conf: |
+  worker_processes 1;
+  events { worker_connections 1024; }
+
+  http {
+      add_header X-Global-Security "nosniff" always;
+
+      server {
+          listen {{listener.http.addr}};
+          server_name safe.example.test;
+
+          add_header X-Server-Policy "strict" always inherit;
+
+          # Proxied response merging http + server + location headers via `inherit`
+          location /merged-proxy/ {
+              add_header X-Location-Tag "catalog" always inherit;
+              proxy_pass http://{{upstream.hdr_up.addr}};
+          }
+
+          # Local `return` response routed through LocalResponseWriter -> preserves all inherited headers!
+          location = /merged-local {
+              add_header X-Local-Tag "short-circuit" always inherit;
+              return 200 "local-ok";
+          }
+
+          # Safe `if` inside location preserves proxy_pass and inherited headers
+          location /safe-if/ {
+              if ($http_x_canary = "1") {
+                  add_header X-Canary-Hit "true" always inherit;
+              }
+              proxy_pass http://{{upstream.hdr_up.addr}};
+          }
+      }
+  }
+
+cases:
+  - id: inherit-keyword-merges-http-server-and-location-headers-on-proxy
+    request:
+      method: GET
+      host: safe.example.test
+      raw_uri: /merged-proxy/items
+    expect:
+      status: 200
+      headers_exact:
+        x-global-security: "nosniff"
+        x-server-policy: "strict"
+        x-location-tag: "catalog"
+
+  - id: local-response-writer-applies-inherited-headers-on-return
+    request:
+      method: GET
+      host: safe.example.test
+      raw_uri: /merged-local
+    expect:
+      status: 200
+      body_exact: "local-ok"
+      headers_exact:
+        x-global-security: "nosniff"
+        x-server-policy: "strict"
+        x-local-tag: "short-circuit"
+
+  - id: safe-if-preserves-location-proxy-pass-and-headers
+    request:
+      method: GET
+      host: safe.example.test
+      raw_uri: /safe-if/check
+      headers:
+        X-Canary: "1"
+    expect:
+      status: 200
+      headers_exact:
+        x-global-security: "nosniff"
+        x-server-policy: "strict"
+        x-canary-hit: "true"
+      upstream_received:
+        upstream: hdr_up
+        raw_uri: /safe-if/check

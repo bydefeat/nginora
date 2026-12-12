@@ -1,0 +1,252 @@
+# Declarative Nginx Behavioral Conformance Fixture
+# Category 5: `return`, `rewrite` (`last`/`break`/`redirect`/`permanent`), `map`, `geo`,
+# and Built-in Request Variables (`$request_uri`, `$uri`, `$args`, `$is_args`, `$arg_*`)
+
+suite: rewrite-return-map-geo-and-vars
+description: >
+  Verifies exact Nginx semantics for:
+  - `return` (200, 204, 301 with variable interpolation)
+  - `rewrite` (`last` re-enters location router, `break` stays in location, trailing `?` strips args,
+    `permanent` 301, `redirect` 302)
+  - `map` (exact, `hostnames` wildcard, case-insensitive regex `~*`, `default`)
+  - `geo` (IPv4 CIDR longest-prefix matching)
+  - Built-in variables (`$request_uri`, `$uri`, `$args`, `$is_args`, `$arg_<name>`, `$request_method`).
+requirements:
+  - FR-020
+  - FR-021
+diff_nginx: true
+
+upstreams:
+  stay_up:
+    protocol: http1
+    mode: echo_json
+  dest_up:
+    protocol: http1
+    mode: echo_json
+
+nginx_conf: |
+  worker_processes 1;
+  events { worker_connections 1024; }
+
+  http {
+      map $http_x_tier $backend_tier {
+          default "standard";
+          "enterprise" "vip";
+          ~*^beta- "preview";
+      }
+
+      map $host $partner_route {
+          hostnames;
+          default "direct";
+          *.partner.test "partner-wildcard";
+          api.partner.test "partner-exact";
+      }
+
+      geo $geo_zone {
+          default "external";
+          127.0.0.0/8 "loopback-net";
+          127.0.0.1/32 "loopback-exact";
+      }
+
+      server {
+          listen {{listener.http.addr}} default_server;
+          server_name rw.example.test;
+
+          location = /ret-200 {
+              return 200 "literal-ok";
+          }
+
+          location = /ret-204 {
+              return 204;
+          }
+
+          location = /ret-301 {
+              return 301 https://rw.example.test/moved$request_uri;
+          }
+
+          # `last` restarts location selection -> jumps to `location /dest/`
+          location /jump/ {
+              rewrite ^/jump/([a-z0-9]+)/([0-9]+)$ /dest/$1/id-$2 last;
+              return 500 "unreachable";
+          }
+
+          # `break` stays in THIS location -> proxies `/dest/...` to `stay_up`, NOT `dest_up`!
+          location /stay/ {
+              rewrite ^/stay/([a-z0-9]+)$ /dest/$1 break;
+              proxy_pass http://{{upstream.stay_up.addr}};
+          }
+
+          # Trailing `?` on rewrite replacement strips original query arguments
+          location /strip-args/ {
+              rewrite ^/strip-args/(.*)$ /clean/$1? break;
+              proxy_pass http://{{upstream.stay_up.addr}};
+          }
+
+          location /dest/ {
+              proxy_pass http://{{upstream.dest_up.addr}};
+          }
+
+          location /old-perm/ {
+              rewrite ^/old-perm/(.*)$ https://rw.example.test/v2/$1 permanent;
+          }
+
+          location /old-temp/ {
+              rewrite ^/old-temp/(.*)$ https://rw.example.test/v2/$1 redirect;
+          }
+
+          # `map`, `geo`, and built-in request variables inspection
+          location /inspect/ {
+              proxy_set_header X-Tier-Mapped $backend_tier;
+              proxy_set_header X-Partner-Mapped $partner_route;
+              proxy_set_header X-Geo-Zone $geo_zone;
+              proxy_set_header X-Req-Uri $request_uri;
+              proxy_set_header X-Norm-Uri $uri;
+              proxy_set_header X-Args $args;
+              proxy_set_header X-Is-Args $is_args;
+              proxy_set_header X-Arg-Page $arg_page;
+              proxy_set_header X-Method $request_method;
+              proxy_pass http://{{upstream.stay_up.addr}};
+          }
+      }
+  }
+
+cases:
+  - id: return-200-literal-body
+    request:
+      method: GET
+      host: rw.example.test
+      raw_uri: /ret-200
+    expect:
+      status: 200
+      body_exact: "literal-ok"
+
+  - id: return-204-empty-body
+    request:
+      method: GET
+      host: rw.example.test
+      raw_uri: /ret-204
+    expect:
+      status: 204
+      body_exact: ""
+
+  - id: return-301-with-variables
+    request:
+      method: GET
+      host: rw.example.test
+      raw_uri: /ret-301?k=v
+    expect:
+      status: 301
+      headers_exact:
+        location: "https://rw.example.test/moved/ret-301?k=v"
+
+  - id: rewrite-last-reenters-location-router
+    request:
+      method: GET
+      host: rw.example.test
+      raw_uri: /jump/orders/77?expand=true
+    expect:
+      status: 200
+      upstream_received:
+        upstream: dest_up
+        raw_uri: /dest/orders/id-77?expand=true
+
+  - id: rewrite-break-stays-in-current-location
+    request:
+      method: GET
+      host: rw.example.test
+      raw_uri: /stay/profile?tab=1
+    expect:
+      status: 200
+      upstream_received:
+        upstream: stay_up
+        raw_uri: /dest/profile?tab=1
+
+  - id: rewrite-trailing-question-mark-strips-query-string
+    request:
+      method: GET
+      host: rw.example.test
+      raw_uri: /strip-args/item?secret=123&a=b
+    expect:
+      status: 200
+      upstream_received:
+        upstream: stay_up
+        raw_uri: /clean/item
+
+  - id: rewrite-permanent-emits-301
+    request:
+      method: GET
+      host: rw.example.test
+      raw_uri: /old-perm/docs
+    expect:
+      status: 301
+      headers_exact:
+        location: "https://rw.example.test/v2/docs"
+
+  - id: rewrite-redirect-emits-302
+    request:
+      method: GET
+      host: rw.example.test
+      raw_uri: /old-temp/docs
+    expect:
+      status: 302
+      headers_exact:
+        location: "https://rw.example.test/v2/docs"
+
+  - id: map-exact-and-geo-longest-cidr-with-query-vars
+    request:
+      method: GET
+      host: api.partner.test
+      raw_uri: /inspect/items?page=3&sort=asc
+      headers:
+        X-Tier: "enterprise"
+    expect:
+      status: 200
+      upstream_received:
+        upstream: stay_up
+        raw_uri: /inspect/items?page=3&sort=asc
+        headers:
+          x-tier-mapped: "vip"
+          x-partner-mapped: "partner-exact"
+          x-geo-zone: "loopback-exact"
+          x-req-uri: "/inspect/items?page=3&sort=asc"
+          x-norm-uri: "/inspect/items"
+          x-args: "page=3&sort=asc"
+          x-is-args: "?"
+          x-arg-page: "3"
+          x-method: "GET"
+
+  - id: map-regex-and-hostnames-wildcard-decodes-uri-vs-raw-request-uri
+    request:
+      method: POST
+      host: shop.partner.test
+      raw_uri: /inspect/a%20b
+      headers:
+        X-Tier: "BETA-2026"
+    expect:
+      status: 200
+      upstream_received:
+        upstream: stay_up
+        raw_uri: /inspect/a%20b
+        headers:
+          x-tier-mapped: "preview"
+          x-partner-mapped: "partner-wildcard"
+          x-geo-zone: "loopback-exact"
+          x-req-uri: "/inspect/a%20b"
+          x-norm-uri: "/inspect/a b"
+          x-method: "POST"
+
+  - id: map-defaults-when-unmatched
+    request:
+      method: GET
+      host: rw.example.test
+      raw_uri: /inspect/default-check?page=1
+    expect:
+      status: 200
+      upstream_received:
+        upstream: stay_up
+        raw_uri: /inspect/default-check?page=1
+        headers:
+          x-tier-mapped: "standard"
+          x-partner-mapped: "direct"
+          x-geo-zone: "loopback-exact"
+          x-arg-page: "1"

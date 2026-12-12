@@ -1,0 +1,242 @@
+# Declarative Nginx Behavioral Conformance Fixture
+# Category 3: Canonical 16-Case `proxy_pass` URI Rewriting Matrix (Runtime Cases 1-9, 12-15)
+# (Compile-error Cases 10-11 and SSRF Guard Case 16 are verified in 03b-proxy-pass-compile-and-ssrf.yaml)
+
+suite: proxy-pass-uri-rewriting-matrix
+description: >
+  Verifies all runtime cases from docs/CONFIG_SYNTAX_AND_NGINX_COMPAT.md §4.4:
+  static prefix replacement, no-URI verbatim %2F preservation, URI-present %2F decoding,
+  double-slash / missing-slash concatenation edge cases, regex location without URI,
+  `rewrite ... break` overriding `proxy_pass` URI, and variable-based `proxy_pass` semantics.
+requirements:
+  - FR-019
+diff_nginx: true
+
+upstreams:
+  up:
+    protocol: http1
+    mode: echo_json
+
+nginx_conf: |
+  worker_processes 1;
+  events { worker_connections 1024; }
+
+  http {
+      server {
+          listen {{listener.http.addr}};
+          server_name proxy.example.test;
+
+          # Case 1: No URI in proxy_pass -> forward full original raw URI + query verbatim
+          location /case1/ {
+              proxy_pass http://{{upstream.up.addr}};
+          }
+
+          # Case 2: Has URI `/` -> replace matched prefix `/case2/` with `/`
+          location /case2/ {
+              proxy_pass http://{{upstream.up.addr}}/;
+          }
+
+          # Case 3: Replace `/case3/` with `/v2/`
+          location /case3/ {
+              proxy_pass http://{{upstream.up.addr}}/v2/;
+          }
+
+          # Case 4: Prefix without trailing slash + proxy_pass with trailing slash -> `/v2//users`
+          location /case4 {
+              proxy_pass http://{{upstream.up.addr}}/v2/;
+          }
+
+          # Case 5: Prefix with trailing slash + proxy_pass without trailing slash -> `/v2users`
+          location /case5/ {
+              proxy_pass http://{{upstream.up.addr}}/v2;
+          }
+
+          # Case 6: Exact match replaced by `/status`
+          location = /case6-health {
+              proxy_pass http://{{upstream.up.addr}}/status;
+          }
+
+          # Case 7: No URI -> raw untouched `$request_uri` forwarded verbatim (`%2F` preserved)
+          location /case7/ {
+              proxy_pass http://{{upstream.up.addr}};
+          }
+
+          # Case 8: Has URI -> decodes & normalizes `$uri` (`%2F` -> `/`) before replacing prefix
+          location /case8/ {
+              proxy_pass http://{{upstream.up.addr}}/;
+          }
+
+          # Case 9: Regex location with no URI -> forwards full original raw URI
+          location ~ ^/case9/(.*)$ {
+              proxy_pass http://{{upstream.up.addr}};
+          }
+
+          # Case 12: `rewrite ... break` inside location -> proxy_pass URI component is ignored!
+          location /case12/ {
+              rewrite ^/case12/(.*)$ /$1 break;
+              proxy_pass http://{{upstream.up.addr}}/ignored/;
+          }
+
+          # Case 13: Variable host with NO URI -> forwards untouched raw `$request_uri` verbatim
+          location /case13/ {
+              set $backend "{{upstream.up.addr}}";
+              proxy_pass http://$backend;
+          }
+
+          # Case 14: Variable host WITH URI -> replaces ENTIRE request URI with `/fixed`
+          location /case14/ {
+              set $backend "{{upstream.up.addr}}";
+              proxy_pass http://$backend/fixed;
+          }
+
+          # Case 15: Regex location WITH variable proxy_pass template -> evaluates full template
+          location ~ ^/case15/(.*)$ {
+              set $backend "{{upstream.up.addr}}";
+              proxy_pass http://$backend/$1$is_args$args;
+          }
+      }
+  }
+
+cases:
+  - id: case01-no-uri-forwards-full-uri-and-query
+    request:
+      method: GET
+      host: proxy.example.test
+      raw_uri: /case1/v1/users?a=1
+    expect:
+      status: 200
+      upstream_received:
+        upstream: up
+        raw_uri: /case1/v1/users?a=1
+
+  - id: case02-root-slash-uri-strips-matched-prefix
+    request:
+      method: GET
+      host: proxy.example.test
+      raw_uri: /case2/v1/users?a=1
+    expect:
+      status: 200
+      upstream_received:
+        upstream: up
+        raw_uri: /v1/users?a=1
+
+  - id: case03-subpath-slash-replaces-prefix
+    request:
+      method: GET
+      host: proxy.example.test
+      raw_uri: /case3/users
+    expect:
+      status: 200
+      upstream_received:
+        upstream: up
+        raw_uri: /v2/users
+
+  - id: case04-missing-location-slash-produces-double-slash
+    request:
+      method: GET
+      host: proxy.example.test
+      raw_uri: /case4/users
+    expect:
+      status: 200
+      upstream_received:
+        upstream: up
+        raw_uri: /v2//users
+
+  - id: case05-missing-proxy-slash-concatenates-directly
+    request:
+      method: GET
+      host: proxy.example.test
+      raw_uri: /case5/users
+    expect:
+      status: 200
+      upstream_received:
+        upstream: up
+        raw_uri: /v2users
+
+  - id: case06-exact-location-replaces-uri
+    request:
+      method: GET
+      host: proxy.example.test
+      raw_uri: /case6-health
+    expect:
+      status: 200
+      upstream_received:
+        upstream: up
+        raw_uri: /status
+
+  - id: case07-no-uri-preserves-encoded-2f-verbatim
+    request:
+      method: GET
+      host: proxy.example.test
+      raw_uri: /case7/a%2Fb/c
+    expect:
+      status: 200
+      upstream_received:
+        upstream: up
+        raw_uri: /case7/a%2Fb/c
+
+  - id: case08-with-uri-decodes-2f-before-prefix-replacement
+    request:
+      method: GET
+      host: proxy.example.test
+      raw_uri: /case8/a%2Fb/c
+    expect:
+      status: 200
+      upstream_received:
+        upstream: up
+        raw_uri: /a/b/c
+
+  - id: case09-regex-location-no-uri-forwards-verbatim
+    request:
+      method: GET
+      host: proxy.example.test
+      raw_uri: /case9/foo?bar=baz
+    expect:
+      status: 200
+      upstream_received:
+        upstream: up
+        raw_uri: /case9/foo?bar=baz
+
+  - id: case12-rewrite-break-ignores-proxy-pass-uri
+    request:
+      method: GET
+      host: proxy.example.test
+      raw_uri: /case12/foo
+    expect:
+      status: 200
+      upstream_received:
+        upstream: up
+        raw_uri: /foo
+
+  - id: case13-variable-host-no-uri-forwards-raw-request-uri
+    request:
+      method: GET
+      host: proxy.example.test
+      raw_uri: /case13/v1/users?a=1
+    expect:
+      status: 200
+      upstream_received:
+        upstream: up
+        raw_uri: /case13/v1/users?a=1
+
+  - id: case14-variable-host-with-uri-replaces-entire-uri
+    request:
+      method: GET
+      host: proxy.example.test
+      raw_uri: /case14/v1/users?a=1
+    expect:
+      status: 200
+      upstream_received:
+        upstream: up
+        raw_uri: /fixed
+
+  - id: case15-regex-location-with-variable-template
+    request:
+      method: GET
+      host: proxy.example.test
+      raw_uri: /case15/orders?id=9
+    expect:
+      status: 200
+      upstream_received:
+        upstream: up
+        raw_uri: /orders?id=9

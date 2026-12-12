@@ -1,0 +1,159 @@
+# Declarative Nginx Behavioral Conformance Fixture
+# Category 7a: FastCGI Mock Responder (`fastcgi_pass`, `fastcgi_param`, `fastcgi_keep_conn`)
+# & `error_page` / `proxy_intercept_errors` Parity
+
+suite: fastcgi-and-error-page-misc
+description: >
+  Verifies pure-Rust FastCGI framing (`FCGI_BEGIN_REQUEST`, `FCGI_PARAMS`, `FCGI_STDIN`,
+  `FCGI_STDOUT`, `FCGI_END_REQUEST`) over TCP with `fastcgi_param` expansion, POST body forwarding,
+  `fastcgi_keep_conn` connection pooling, plus `error_page` status override (`=200`, `=503`),
+  `internal;` fallback locations, and `proxy_intercept_errors on;` — differentially verified
+  against official `nginx:stable`.
+requirements:
+  - FR-020
+  - FR-022
+  - FR-028
+diff_nginx: true
+
+upstreams:
+  php_fpm:
+    protocol: fastcgi
+    mode: echo_fastcgi
+  bad_gateway_up:
+    protocol: http1
+    mode: static_status
+    status: 502
+    body: "raw-upstream-502"
+
+nginx_conf: |
+  worker_processes 1;
+  events { worker_connections 1024; }
+
+  http {
+      server {
+          listen {{listener.http.addr}};
+          server_name fcgi.example.test;
+
+          add_header X-Edge-Gateway "nginora" always;
+
+          location ~ \.php$ {
+              fastcgi_pass {{upstream.php_fpm.addr}};
+              fastcgi_keep_conn on;
+              fastcgi_param SCRIPT_FILENAME /var/www/html$fastcgi_script_name;
+              fastcgi_param REQUEST_METHOD $request_method;
+              fastcgi_param QUERY_STRING $query_string;
+              fastcgi_param CONTENT_TYPE $content_type;
+              fastcgi_param CONTENT_LENGTH $content_length;
+              fastcgi_param REQUEST_URI $request_uri;
+              fastcgi_param HTTP_HOST $host;
+          }
+
+          # Local 404 remapped to 200 via internal fallback URI
+          location /missing {
+              error_page 404 =200 /custom-404;
+              return 404;
+          }
+
+          location = /custom-404 {
+              internal;
+              return 200 "friendly-not-found";
+          }
+
+          # Upstream 502 intercepted and remapped to 503 maintenance page
+          location /flaky-service/ {
+              proxy_intercept_errors on;
+              error_page 502 =503 /maintenance;
+              proxy_pass http://{{upstream.bad_gateway_up.addr}};
+          }
+
+          location = /maintenance {
+              internal;
+              return 503 "service-under-maintenance";
+          }
+
+          # Upstream 502 WITHOUT proxy_intercept_errors passes through verbatim
+          location /raw-service/ {
+              error_page 502 =503 /maintenance;
+              proxy_pass http://{{upstream.bad_gateway_up.addr}};
+          }
+      }
+  }
+
+cases:
+  - id: fastcgi-get-passes-cgi-params-and-renders-headers
+    request:
+      method: GET
+      host: fcgi.example.test
+      raw_uri: /index.php?page=dashboard&lang=en
+    expect:
+      status: 200
+      headers_exact:
+        x-edge-gateway: "nginora"
+        x-fastcgi-mock: "ok"
+      upstream_received:
+        upstream: php_fpm
+        raw_uri: /index.php?page=dashboard&lang=en
+        headers:
+          script_filename: "/var/www/html/index.php"
+          request_method: "GET"
+          query_string: "page=dashboard&lang=en"
+
+  - id: fastcgi-post-streams-stdin-body-and-reuses-pool
+    request:
+      method: POST
+      host: fcgi.example.test
+      raw_uri: /submit.php
+      headers:
+        Content-Type: application/json
+      body: '{"action":"save","id":99}'
+    expect:
+      status: 200
+      headers_exact:
+        x-edge-gateway: "nginora"
+        x-fastcgi-mock: "ok"
+      upstream_received:
+        upstream: php_fpm
+        raw_uri: /submit.php
+        body_exact: '{"action":"save","id":99}'
+        headers:
+          script_filename: "/var/www/html/submit.php"
+          request_method: "POST"
+
+  - id: error-page-remaps-local-404-to-200-via-internal-location
+    request:
+      method: GET
+      host: fcgi.example.test
+      raw_uri: /missing
+    expect:
+      status: 200
+      headers_exact:
+        x-edge-gateway: "nginora"
+      body_exact: "friendly-not-found"
+
+  - id: internal-error-page-target-not-directly-accessible
+    request:
+      method: GET
+      host: fcgi.example.test
+      raw_uri: /custom-404
+    expect:
+      status: 404
+
+  - id: proxy-intercept-errors-remaps-upstream-502-to-503
+    request:
+      method: GET
+      host: fcgi.example.test
+      raw_uri: /flaky-service/status
+    expect:
+      status: 503
+      headers_exact:
+        x-edge-gateway: "nginora"
+      body_exact: "service-under-maintenance"
+
+  - id: without-proxy-intercept-errors-upstream-502-passes-through
+    request:
+      method: GET
+      host: fcgi.example.test
+      raw_uri: /raw-service/status
+    expect:
+      status: 502
+      body_exact: "raw-upstream-502"
