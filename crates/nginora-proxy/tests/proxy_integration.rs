@@ -982,6 +982,14 @@ async fn conformance_parity_inherit_rewrite_last_error_page_and_pre_upstream_waf
                     return 200 "local-ok";
                 }
 
+                location = /welcome.html {
+                    return 200 "html-ok";
+                }
+
+                location = /assets/bundle.JS {
+                    return 200 "js-default-plain";
+                }
+
                 location /safe-if/ {
                     if ($http_x_canary = "1") {
                         add_header X-Canary-Hit "true" always inherit;
@@ -1200,6 +1208,41 @@ async fn conformance_parity_inherit_rewrite_last_error_page_and_pre_upstream_waf
             .get_retry_buffer()
             .ok_or("missing retry buffer for clean POST body")?;
         assert_eq!(replay.as_ref(), clean_body.as_bytes());
+    }
+
+    // 7. C Nginx `ngx_http_core_default_types` parity on `return 200 "<text>"` when `types {}` is omitted
+    {
+        let (mut h_sess, mut h_client) = create_loopback_session(
+            b"GET /welcome.html HTTP/1.1\r\nHost: parity.example.test\r\nConnection: close\r\n\r\n",
+        )
+        .await?;
+        let mut h_ctx = proxy.new_ctx();
+        proxy.early_request_filter(&mut h_sess, &mut h_ctx).await?;
+        assert!(proxy.request_filter(&mut h_sess, &mut h_ctx).await?);
+        drop(h_sess);
+        let h_wire = read_raw_response(&mut h_client).await?;
+        assert!(
+            h_wire
+                .to_ascii_lowercase()
+                .contains("content-type: text/html\r\n"),
+            "h_wire={h_wire}"
+        );
+
+        let (mut j_sess, mut j_client) = create_loopback_session(
+            b"GET /assets/bundle.JS HTTP/1.1\r\nHost: parity.example.test\r\nConnection: close\r\n\r\n",
+        )
+        .await?;
+        let mut j_ctx = proxy.new_ctx();
+        proxy.early_request_filter(&mut j_sess, &mut j_ctx).await?;
+        assert!(proxy.request_filter(&mut j_sess, &mut j_ctx).await?);
+        drop(j_sess);
+        let j_wire = read_raw_response(&mut j_client).await?;
+        assert!(
+            j_wire
+                .to_ascii_lowercase()
+                .contains("content-type: text/plain\r\n"),
+            "j_wire={j_wire}"
+        );
     }
 
     Ok(())

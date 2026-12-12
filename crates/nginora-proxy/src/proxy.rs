@@ -488,7 +488,11 @@ impl NginoraProxy {
         let content_type = if ret.location.is_some() {
             Some("text/html")
         } else if !body.is_empty() {
-            Some(snap.config.http.default_type.as_str())
+            Some(resolve_nginx_return_content_type(
+                &ctx.normalized_uri,
+                &snap.config.http.mime_types,
+                &snap.config.http.default_type,
+            ))
         } else {
             None
         };
@@ -3132,6 +3136,33 @@ const fn format_http_version(v: http::Version) -> &'static str {
     } else {
         "HTTP/1.1"
     }
+}
+
+fn resolve_nginx_return_content_type<'a>(
+    uri: &str,
+    mime_types: &'a std::collections::BTreeMap<String, String>,
+    default_type: &'a str,
+) -> &'a str {
+    let last_segment = uri.rsplit('/').next().unwrap_or(uri);
+    if let Some((_, ext)) = last_segment.rsplit_once('.')
+        && !ext.is_empty()
+    {
+        let lower = ext.to_ascii_lowercase();
+        if !mime_types.is_empty() {
+            if let Some(found) = mime_types.get(&lower) {
+                return found.as_str();
+            }
+            return default_type;
+        }
+        // Matches C Nginx `ngx_http_core_default_types` when `types {}` is omitted.
+        match lower.as_str() {
+            "html" | "htm" | "shtml" => return "text/html",
+            "gif" => return "image/gif",
+            "jpg" => return "image/jpeg",
+            _ => {}
+        }
+    }
+    default_type
 }
 
 fn format_rewritten_raw_uri(uri: &str, args: &str) -> String {
