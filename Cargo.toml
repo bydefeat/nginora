@@ -1,0 +1,135 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/nginora-ast",
+    "crates/nginora-config",
+    "crates/nginora-router",
+    "crates/nginora-waf",
+    "crates/nginora-acme",
+    "crates/nginora-fastcgi",
+    "crates/nginora-telemetry",
+    "crates/nginora-proxy",
+    "crates/nginora-admin",
+    "crates/nginora-cli",
+    "crates/nginora-conformance",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "Apache-2.0"
+repository = "https://github.com/nginora/nginora"
+homepage = "https://github.com/nginora/nginora"
+authors = ["Nginora Contributors"]
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+indexing_slicing = "deny"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"
+
+[profile.release-debug]
+inherits = "release"
+debug = true
+strip = "none"
+
+[workspace.dependencies]
+# Internal workspace crates
+nginora-ast = { path = "crates/nginora-ast" }
+nginora-config = { path = "crates/nginora-config" }
+nginora-router = { path = "crates/nginora-router" }
+nginora-waf = { path = "crates/nginora-waf" }
+nginora-acme = { path = "crates/nginora-acme" }
+nginora-fastcgi = { path = "crates/nginora-fastcgi" }
+nginora-telemetry = { path = "crates/nginora-telemetry" }
+nginora-proxy = { path = "crates/nginora-proxy" }
+nginora-admin = { path = "crates/nginora-admin" }
+nginora-cli = { path = "crates/nginora-cli" }
+
+# Cloudflare Pingora (>= 0.9.1 security floor)
+pingora-core = { version = "0.9.1", default-features = false }
+pingora-proxy = { version = "0.9.1", default-features = false }
+pingora-http = "0.9.1"
+pingora-cache = "0.9.1"
+pingora-error = "0.9.1"
+pingora-load-balancing = { version = "0.9.1", default-features = false }
+pingora-ketama = "0.9.1"
+pingora-limits = "0.9.1"
+pingora-openssl = "0.9.1"
+pingora-rustls = "0.9.1"
+openssl = "0.10"
+
+# Serialization, IR, diagnostics & config
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml = "0.9"
+miette = { version = "7", features = ["fancy"] }
+thiserror = "2"
+regex = "1.11"
+aho-corasick = "1.1"
+glob = "0.3"
+ipnet = { version = "2", features = ["serde"] }
+zeroize = { version = "1.8", features = ["derive"] }
+
+# Routing, lock-free state & performance primitives
+arc-swap = "1.9"
+matchit = "0.9"
+ahash = "0.8"
+smallvec = { version = "1.13", features = ["serde"] }
+bytes = "1"
+http = "1"
+crossbeam-utils = "0.8"
+
+# Cryptography & constant-time helpers
+hmac = "0.12"
+sha2 = "0.10"
+subtle = "2"
+hex = "0.4"
+base64 = "0.22"
+
+# ACME & TLS certificates
+instant-acme = "0.8"
+rcgen = "0.13"
+
+# Async runtime, HTTP, compression & DNS
+tokio = { version = "1", features = ["full"] }
+async-trait = "0.1"
+futures = "0.3"
+flate2 = "1"
+brotli = "7"
+zstd = "0.13"
+hickory-resolver = "0.25"
+reqwest = { version = "0.12", default-features = false, features = ["json", "http2", "rustls-tls"] }
+
+# Observability
+prometheus = "0.13"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json", "fmt"] }
+
+# Admin API & CLI
+axum = "0.8"
+hyper = { version = "1", features = ["full"] }
+hyper-util = { version = "0.1", features = ["tokio", "server-auto", "http1", "http2"] }
+tower = { version = "0.5", features = ["util"] }
+time = { version = "0.3", features = ["serde", "formatting", "parsing"] }
+clap = { version = "4.6", features = ["derive"] }
+nix = { version = "0.29", features = ["signal", "process", "user", "socket"] }
+
+# Testing & conformance
+tokio-tungstenite = "0.26"
+wiremock = "0.6"
+insta = { version = "1", features = ["yaml", "json"] }
+proptest = "1"
+tempfile = "3"
+rand = "0.9"

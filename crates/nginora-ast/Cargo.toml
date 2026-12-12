@@ -1,0 +1,20 @@
+[package]
+name = "nginora-ast"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Lossless source-spanned Nginx .conf lexer, recursive-descent parser, and formatter for Nginora"
+
+[lints]
+workspace = true
+
+[dependencies]
+miette.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+insta.workspace = true
+proptest.workspace = true

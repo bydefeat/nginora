@@ -1,0 +1,28 @@
+[package]
+name = "nginora-waf"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Native in-process Rust WAF, IP/CIDR ban trie, fixed-capacity GCRA rate limiter, OWASP CRS engine, and JS/PoW challenge"
+
+[lints]
+workspace = true
+
+[dependencies]
+ahash.workspace = true
+aho-corasick.workspace = true
+bytes.workspace = true
+crossbeam-utils.workspace = true
+hex.workspace = true
+hmac.workspace = true
+ipnet.workspace = true
+nginora-config.workspace = true
+pingora-limits.workspace = true
+regex.workspace = true
+serde.workspace = true
+sha2.workspace = true
+subtle.workspace = true
+thiserror.workspace = true
+tokio.workspace = true

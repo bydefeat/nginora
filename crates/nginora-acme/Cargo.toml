@@ -1,0 +1,23 @@
+[package]
+name = "nginora-acme"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Automated TLS (ACME HTTP-01, TLS-ALPN-01, DNS-01) certificate manager and renewal scheduler for Nginora"
+
+[lints]
+workspace = true
+
+[dependencies]
+arc-swap.workspace = true
+instant-acme.workspace = true
+nginora-config.workspace = true
+rcgen.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+time.workspace = true
+tokio.workspace = true
+tracing.workspace = true

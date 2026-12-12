@@ -1,0 +1,25 @@
+[package]
+name = "nginora-router"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "5-tier server_name matcher, hybrid Nginx/matchit location router, proxy_pass URI rewriter, and lazy variable engine"
+
+[lints]
+workspace = true
+
+[dependencies]
+ahash.workspace = true
+bytes.workspace = true
+http.workspace = true
+matchit.workspace = true
+nginora-config.workspace = true
+regex.workspace = true
+serde.workspace = true
+smallvec.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true

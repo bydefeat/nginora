@@ -1,0 +1,66 @@
+[package]
+name = "nginora-proxy"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Pingora ProxyHttp Data Plane, RuntimeSnapshot compiler, dynamic SNI CertStore, load balancing, active health checks, and caching"
+
+[lints]
+workspace = true
+
+[features]
+default = ["tls-openssl", "cache"]
+tls-openssl = [
+    "dep:pingora-openssl",
+    "dep:openssl",
+    "pingora-core/openssl",
+    "pingora-proxy/openssl",
+]
+tls-rustls = [
+    "dep:pingora-rustls",
+    "pingora-core/rustls",
+    "pingora-proxy/rustls",
+]
+openssl-vendored = ["tls-openssl", "openssl/vendored"]
+cache = ["dep:pingora-cache"]
+
+[dependencies]
+ahash.workspace = true
+arc-swap.workspace = true
+async-trait.workspace = true
+brotli.workspace = true
+bytes.workspace = true
+crossbeam-utils.workspace = true
+flate2.workspace = true
+futures.workspace = true
+hickory-resolver.workspace = true
+http.workspace = true
+ipnet.workspace = true
+nginora-acme.workspace = true
+nginora-config.workspace = true
+nginora-fastcgi.workspace = true
+nginora-router.workspace = true
+nginora-telemetry.workspace = true
+nginora-waf.workspace = true
+openssl = { workspace = true, optional = true }
+pingora-cache = { workspace = true, optional = true }
+pingora-core.workspace = true
+pingora-error.workspace = true
+pingora-http.workspace = true
+pingora-ketama.workspace = true
+pingora-limits.workspace = true
+pingora-load-balancing.workspace = true
+pingora-openssl = { workspace = true, optional = true }
+pingora-proxy.workspace = true
+pingora-rustls = { workspace = true, optional = true }
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+smallvec.workspace = true
+thiserror.workspace = true
+time.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+zstd.workspace = true

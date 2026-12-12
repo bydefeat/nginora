@@ -1,0 +1,32 @@
+[package]
+name = "nginora-admin"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Isolated Control Plane REST/JSON Admin API over UDS / mTLS with RBAC, mutation queue, and audit logging"
+
+[lints]
+workspace = true
+
+[dependencies]
+arc-swap.workspace = true
+axum.workspace = true
+http.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+ipnet.workspace = true
+nginora-acme.workspace = true
+nginora-config.workspace = true
+nginora-proxy.workspace = true
+nginora-router.workspace = true
+nginora-waf.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+subtle.workspace = true
+thiserror.workspace = true
+time.workspace = true
+tokio.workspace = true
+tower.workspace = true
+tracing.workspace = true

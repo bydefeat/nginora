@@ -1,0 +1,39 @@
+[package]
+name = "nginora-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Nginora CLI binary, Nginx-compatible flags, SignalOrchestrator, and dual-tier reload/upgrade runtime"
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "nginora"
+path = "src/main.rs"
+
+[features]
+default = ["tls-openssl", "cache"]
+tls-openssl = ["nginora-proxy/tls-openssl"]
+tls-rustls = ["nginora-proxy/tls-rustls"]
+openssl-vendored = ["nginora-proxy/openssl-vendored"]
+cache = ["nginora-proxy/cache"]
+
+[dependencies]
+clap.workspace = true
+miette.workspace = true
+nginora-acme.workspace = true
+nginora-admin.workspace = true
+nginora-config.workspace = true
+nginora-proxy.workspace = true
+nginora-router.workspace = true
+nginora-telemetry.workspace = true
+nix.workspace = true
+serde_json.workspace = true
+serde_yaml.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

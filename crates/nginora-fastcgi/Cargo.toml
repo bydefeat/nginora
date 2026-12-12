@@ -1,0 +1,19 @@
+[package]
+name = "nginora-fastcgi"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Pure-Rust async FastCGI framing client with cross-thread TCP/UDS keepalive pooling for PHP-FPM"
+
+[lints]
+workspace = true
+
+[dependencies]
+bytes.workspace = true
+nginora-config.workspace = true
+smallvec.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
