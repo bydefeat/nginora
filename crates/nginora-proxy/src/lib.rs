@@ -1,40 +1,47 @@
 #![forbid(unsafe_code)]
+#![deny(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing
+)]
 
 //! Cloudflare Pingora (`>= 0.9.1`) Data Plane integration: `RuntimeSnapshot`, `SnapshotCompiler`,
 //! `NginoraProxy` (`impl ProxyHttp`), dynamic SNI `CertStore`, load balancing, active health
 //! checks, TTL-aware DNS discovery, static file serving, compression, and HTTP caching.
 
-use std::sync::Arc;
+pub mod cache;
+pub mod proxy;
+pub mod response;
+pub mod snapshot;
+pub mod tls;
+pub mod upstream;
 
-use arc_swap::ArcSwap;
+pub use cache::{CacheManager, CacheStatus, CacheZoneRuntime, resolve_cache_ttl};
 pub use nginora_config::{ConfigDiff, NginoraConfig, ReloadTier, RuntimeOverlay};
-
-/// Dense upstream pool identifier indexing into `RuntimeSnapshot` slices.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct UpstreamId(pub u32);
-
-/// Immutable compiled Data Plane snapshot swapped atomically via [`ArcSwap`].
-#[derive(Debug, Clone)]
-pub struct RuntimeSnapshot {
-    /// Monotonic configuration epoch number.
-    pub epoch: u64,
-    /// Effective merged configuration IR for this epoch.
-    pub config: Arc<NginoraConfig>,
-}
-
-impl RuntimeSnapshot {
-    /// Constructs a minimal bootstrap [`RuntimeSnapshot`].
-    #[must_use]
-    pub fn bootstrap(epoch: u64, config: NginoraConfig) -> Self {
-        Self {
-            epoch,
-            config: Arc::new(config),
-        }
-    }
-
-    /// Creates a lock-free [`ArcSwap`] handle initialized with this snapshot.
-    #[must_use]
-    pub fn into_shared(self) -> Arc<ArcSwap<Self>> {
-        Arc::new(ArcSwap::from_pointee(self))
-    }
-}
+pub use nginora_router::{LocationId, ServerId};
+pub use proxy::{
+    DEFAULT_MIRROR_QUEUE_CAPACITY, MirrorTask, NginoraCtx, NginoraProxy, ProxyRuntimeEngine,
+};
+pub use response::{
+    CompiledExpires, CompiledHeaderTemplate, CompiledResponsePolicy, ContentEncoding,
+    LocalResponseWriter, SERVER_HEADER_FULL, SERVER_HEADER_SHORT, StaticFileHandler, StaticOutcome,
+    StaticServeParams, StreamCompressor, compress_full_body, contains_unescaped_var,
+    expand_template_into, format_http_date, resolve_inherited_headers,
+};
+pub use snapshot::{
+    CompiledRetryPolicy, CompiledRouteExt, CompiledServerExt, RuntimeSnapshot,
+    SnapshotCompileError, SnapshotCompiler, UpstreamId, merge_config_with_overlay,
+};
+#[cfg(feature = "tls-openssl")]
+pub use tls::build_tls_settings;
+pub use tls::{
+    CertSource, CertStore, CertSummary, CompiledCert, NginoraTlsAccept, TlsCertError,
+    TlsConnectionMeta, normalize_sni_host,
+};
+pub use upstream::{
+    ActiveConnGuard, ActiveHealthCheckService, AsyncDnsResolver, DnsDiscoveryService, PeerRuntime,
+    PeerSelectInput, ProbeErrorKind, UpstreamDetailView, UpstreamError, UpstreamPool,
+    UpstreamRuntimeRegistry, UpstreamServerStateView, UpstreamSummaryView, check_ssrf_cidrs,
+    compute_nginx_ip_hash, parse_peer_socket_addr, probe_peer_once,
+};
