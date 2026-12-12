@@ -1,5 +1,53 @@
+[package]
+name = "nginora-workspace"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+autobenches = false
+description = "Top-level integration test and microbenchmark harness for the Nginora workspace"
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+arc-swap.workspace = true
+axum.workspace = true
+bytes.workspace = true
+futures.workspace = true
+http.workspace = true
+hyper.workspace = true
+ipnet.workspace = true
+nginora-acme.workspace = true
+nginora-admin.workspace = true
+nginora-ast.workspace = true
+nginora-cli.workspace = true
+nginora-config.workspace = true
+nginora-conformance = { path = "crates/nginora-conformance" }
+nginora-fastcgi.workspace = true
+nginora-proxy.workspace = true
+nginora-router.workspace = true
+nginora-telemetry.workspace = true
+nginora-waf.workspace = true
+openssl.workspace = true
+pingora-core.workspace = true
+pingora-http.workspace = true
+rcgen.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml.workspace = true
+tempfile.workspace = true
+time.workspace = true
+tokio.workspace = true
+tokio-tungstenite.workspace = true
+tower.workspace = true
+wiremock.workspace = true
+
 [workspace]
 resolver = "2"
+default-members = [".", "crates/nginora-cli"]
 members = [
     "crates/nginora-ast",
     "crates/nginora-config",
