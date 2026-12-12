@@ -1,0 +1,1033 @@
+openapi: 3.1.0
+info:
+  title: Nginora Dynamic Control Plane Admin API
+  version: 1.0.0
+  summary: Local Unix-Socket / mTLS REST Control Plane for Nginora
+  description: >
+    Authoritative OpenAPI 3.1 contract for `nginora-admin` (`/v1/*`).
+    Runs on an isolated 2-thread Tokio runtime bound by default to Unix Domain Socket
+    `/run/nginora/admin.sock` (`0660`, `SO_PEERCRED` audit logging), with optional
+    mTLS or constant-time-verified Bearer token transport over HTTPS.
+    All mutating operations execute sequentially through `MutationQueue`, emit an
+    immutable JSONL audit record (`admin-audit.jsonl`), support optimistic concurrency
+    via `If-Match: "<snapshot_epoch>"`, and commit atomically via `ArcSwap::store`.
+  license:
+    name: Apache-2.0
+    identifier: Apache-2.0
+
+servers:
+  - url: http://localhost
+    description: Local Unix Domain Socket (`/run/nginora/admin.sock` via `--unix-socket`)
+  - url: https://{host}:{port}
+    description: Optional mTLS / Bearer-authenticated HTTPS Admin listener
+    variables:
+      host:
+        default: 127.0.0.1
+      port:
+        default: "9443"
+
+security:
+  - UnixPeerCred: []
+  - MutualTLS: []
+  - BearerAuth: []
+
+tags:
+  - name: System
+    description: Health, status, and Prometheus metrics
+  - name: Config
+    description: Configuration inspection, validation, Tier-1/Tier-2 reload, and IR rollback
+  - name: Upstreams
+    description: Live upstream inspection, dynamic server scaling, weights, and draining
+  - name: WAF
+    description: Live WAF status, dynamic TTL IP/CIDR bans, and custom rule reload
+  - name: Certificates
+    description: Live CertStore inspection, PEM upload, and out-of-band ACME renewal
+  - name: Cache
+    description: HTTP response cache invalidation
+  - name: Routing
+    description: Live dry-run route resolution debugger
+
+paths:
+  /v1/health:
+    get:
+      operationId: getHealth
+      tags: [System]
+      summary: Liveness and readiness check
+      responses:
+        "200":
+          description: Service healthy and serving active snapshot
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/HealthResponse"
+
+  /v1/status:
+    get:
+      operationId: getStatus
+      tags: [System]
+      summary: Process metadata, listeners, active connections, and overlay summary
+      responses:
+        "200":
+          description: Detailed runtime status
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/StatusResponse"
+
+  /v1/metrics:
+    get:
+      operationId: getMetrics
+      tags: [System]
+      summary: Prometheus text exposition metrics
+      responses:
+        "200":
+          description: Prometheus metrics text format
+          content:
+            text/plain:
+              schema:
+                type: string
+
+  /v1/config:
+    get:
+      operationId: getConfig
+      tags: [Config]
+      summary: Inspect current base, overlay, or effective configuration (secrets redacted)
+      parameters:
+        - name: format
+          in: query
+          schema:
+            type: string
+            enum: [json, conf]
+            default: json
+        - name: view
+          in: query
+          schema:
+            type: string
+            enum: [effective, base, overlay]
+            default: effective
+      responses:
+        "200":
+          description: Configuration snapshot with ETag epoch
+          headers:
+            ETag:
+              description: Current monotonic snapshot epoch (`"<epoch>"`)
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+            text/plain:
+              schema:
+                type: string
+
+  /v1/config/validate:
+    post:
+      operationId: validateConfig
+      tags: [Config]
+      summary: Validate raw `.conf` or JSON IR without applying changes
+      requestBody:
+        required: true
+        content:
+          text/plain:
+            schema:
+              type: string
+          application/json:
+            schema:
+              type: object
+              additionalProperties: true
+      responses:
+        "200":
+          description: Validation diagnostics and classified reload tier
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ValidationResponse"
+
+  /v1/config/reload:
+    post:
+      operationId: reloadConfig
+      tags: [Config]
+      summary: Validate and atomically reload configuration from disk (or pushed body if enabled)
+      parameters:
+        - $ref: "#/components/parameters/IfMatchEpoch"
+        - name: reset_overlay
+          in: query
+          description: When true, clears ephemeral runtime overlays back to pure disk config
+          schema:
+            type: boolean
+            default: false
+      requestBody:
+        required: false
+        description: Optional raw `.conf` or JSON IR body (permitted only when `allow_api_config_push on;`)
+        content:
+          text/plain:
+            schema:
+              type: string
+          application/json:
+            schema:
+              type: object
+              additionalProperties: true
+      responses:
+        "200":
+          description: Reload committed atomically
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ReloadResponse"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "409":
+          $ref: "#/components/responses/EpochConflict"
+        "422":
+          $ref: "#/components/responses/ValidationError"
+
+  /v1/config/rollback:
+    post:
+      operationId: rollbackConfig
+      tags: [Config]
+      summary: Recompile a prior compact IR snapshot from the rollback ring buffer and swap atomically (< 50 ms)
+      parameters:
+        - $ref: "#/components/parameters/IfMatchEpoch"
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RollbackRequest"
+      responses:
+        "200":
+          description: Rollback committed
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ReloadResponse"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/EpochConflict"
+
+  /v1/upstreams:
+    get:
+      operationId: listUpstreams
+      tags: [Upstreams]
+      summary: List all upstream clusters and server health states
+      responses:
+        "200":
+          description: Upstream cluster list
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [epoch, upstreams]
+                properties:
+                  epoch:
+                    type: integer
+                    format: uint64
+                  upstreams:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/UpstreamSummary"
+
+  /v1/upstreams/{name}:
+    get:
+      operationId: getUpstream
+      tags: [Upstreams]
+      summary: Detailed upstream status including active health check latency and DNS TTL
+      parameters:
+        - $ref: "#/components/parameters/UpstreamName"
+      responses:
+        "200":
+          description: Upstream detail
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/UpstreamDetail"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
+  /v1/upstreams/{name}/servers:
+    post:
+      operationId: addUpstreamServer
+      tags: [Upstreams]
+      summary: Dynamically add a backend server to the runtime overlay
+      parameters:
+        - $ref: "#/components/parameters/UpstreamName"
+        - $ref: "#/components/parameters/IfMatchEpoch"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AddUpstreamServerRequest"
+      responses:
+        "201":
+          description: Server added and snapshot swapped
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MutationAck"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/EpochConflict"
+        "422":
+          $ref: "#/components/responses/ValidationError"
+
+    patch:
+      operationId: patchUpstreamServerByQuery
+      tags: [Upstreams]
+      summary: Update server weight or state (`active|drain|down`) using canonical `?addr=` selector
+      parameters:
+        - $ref: "#/components/parameters/UpstreamName"
+        - name: addr
+          in: query
+          required: true
+          description: Server endpoint (`10.0.1.12:8080`, `[::1]:8080`, or `unix:/run/app.sock`)
+          schema:
+            type: string
+        - $ref: "#/components/parameters/IfMatchEpoch"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/PatchUpstreamServerRequest"
+      responses:
+        "200":
+          description: Server updated
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MutationAck"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/EpochConflict"
+
+    delete:
+      operationId: deleteUpstreamServerByQuery
+      tags: [Upstreams]
+      summary: Remove a dynamically added server using canonical `?addr=` selector
+      parameters:
+        - $ref: "#/components/parameters/UpstreamName"
+        - name: addr
+          in: query
+          required: true
+          schema:
+            type: string
+        - $ref: "#/components/parameters/IfMatchEpoch"
+      responses:
+        "200":
+          description: Server removed
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MutationAck"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/EpochConflict"
+
+  /v1/upstreams/{name}/servers/{addr}:
+    patch:
+      operationId: patchUpstreamServerByPath
+      tags: [Upstreams]
+      summary: Path-parameter alias for updating an upstream server (percent-encode IPv6/UDS)
+      parameters:
+        - $ref: "#/components/parameters/UpstreamName"
+        - name: addr
+          in: path
+          required: true
+          schema:
+            type: string
+        - $ref: "#/components/parameters/IfMatchEpoch"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/PatchUpstreamServerRequest"
+      responses:
+        "200":
+          description: Server updated
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MutationAck"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/EpochConflict"
+
+    delete:
+      operationId: deleteUpstreamServerByPath
+      tags: [Upstreams]
+      summary: Path-parameter alias for removing a dynamically added server
+      parameters:
+        - $ref: "#/components/parameters/UpstreamName"
+        - name: addr
+          in: path
+          required: true
+          schema:
+            type: string
+        - $ref: "#/components/parameters/IfMatchEpoch"
+      responses:
+        "200":
+          description: Server removed
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MutationAck"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/EpochConflict"
+
+  /v1/waf/status:
+    get:
+      operationId: getWafStatus
+      tags: [WAF]
+      summary: Inspect active WAF rulesets, scope modes, hit counters, and ban count
+      responses:
+        "200":
+          description: WAF status summary
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WafStatusResponse"
+
+  /v1/waf/bans:
+    get:
+      operationId: listWafBans
+      tags: [WAF]
+      summary: List active dynamic IP/CIDR bans with remaining TTL
+      responses:
+        "200":
+          description: Active IP/CIDR ban entries
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [epoch, bans]
+                properties:
+                  epoch:
+                    type: integer
+                    format: uint64
+                  bans:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/WafBanEntry"
+
+    post:
+      operationId: createWafBan
+      tags: [WAF]
+      summary: Immediately ban an IP or CIDR across all worker threads (< 5 ms)
+      parameters:
+        - $ref: "#/components/parameters/IfMatchEpoch"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateWafBanRequest"
+      responses:
+        "201":
+          description: IP/CIDR banned
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MutationAck"
+        "409":
+          $ref: "#/components/responses/EpochConflict"
+        "422":
+          $ref: "#/components/responses/ValidationError"
+
+    delete:
+      operationId: deleteWafBanByQuery
+      tags: [WAF]
+      summary: Immediately unban an IP/CIDR using canonical `?cidr=` query selector
+      parameters:
+        - name: cidr
+          in: query
+          required: true
+          description: CIDR block to remove (e.g. `203.0.113.42/32`)
+          schema:
+            type: string
+        - $ref: "#/components/parameters/IfMatchEpoch"
+      responses:
+        "200":
+          description: IP/CIDR unbanned
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MutationAck"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/EpochConflict"
+
+  /v1/waf/bans/{cidr}:
+    delete:
+      operationId: deleteWafBanByPath
+      tags: [WAF]
+      summary: Path-parameter alias for removing an IP/CIDR ban (percent-encode `/`)
+      parameters:
+        - name: cidr
+          in: path
+          required: true
+          schema:
+            type: string
+        - $ref: "#/components/parameters/IfMatchEpoch"
+      responses:
+        "200":
+          description: IP/CIDR unbanned
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MutationAck"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/EpochConflict"
+
+  /v1/waf/rules/reload:
+    post:
+      operationId: reloadWafRules
+      tags: [WAF]
+      summary: Hot-reload external custom WAF rule files without restarting
+      parameters:
+        - $ref: "#/components/parameters/IfMatchEpoch"
+      responses:
+        "200":
+          description: WAF rules reloaded
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ReloadResponse"
+        "409":
+          $ref: "#/components/responses/EpochConflict"
+        "422":
+          $ref: "#/components/responses/ValidationError"
+
+  /v1/certs:
+    get:
+      operationId: listCerts
+      tags: [Certificates]
+      summary: List loaded TLS certificates in CertStore
+      responses:
+        "200":
+          description: Loaded certificates metadata
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [certs]
+                properties:
+                  certs:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/CertSummary"
+
+  /v1/certs/upload:
+    post:
+      operationId: uploadCert
+      tags: [Certificates]
+      summary: Upload PEM fullchain and privkey and atomically hot-swap into CertStore
+      parameters:
+        - $ref: "#/components/parameters/IfMatchEpoch"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CertUploadRequest"
+      responses:
+        "201":
+          description: Certificate compiled and hot-swapped
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MutationAck"
+        "422":
+          $ref: "#/components/responses/ValidationError"
+
+  /v1/certs/{domain}/renew:
+    post:
+      operationId: renewAcmeCert
+      tags: [Certificates]
+      summary: Trigger immediate out-of-band ACME renewal for a domain
+      parameters:
+        - name: domain
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "202":
+          description: ACME renewal initiated
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [domain, status]
+                properties:
+                  domain:
+                    type: string
+                  status:
+                    type: string
+                    enum: [queued, completed]
+        "404":
+          $ref: "#/components/responses/NotFound"
+
+  /v1/cache/purge:
+    post:
+      operationId: purgeCache
+      tags: [Cache]
+      summary: Purge cached HTTP objects by exact key or prefix
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CachePurgeRequest"
+      responses:
+        "200":
+          description: Cache purge completed
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [zone, purged_entries]
+                properties:
+                  zone:
+                    type: string
+                  purged_entries:
+                    type: integer
+                    format: uint64
+        "404":
+          $ref: "#/components/responses/NotFound"
+
+  /v1/routes/explain:
+    post:
+      operationId: explainRoute
+      tags: [Routing]
+      summary: Dry-run route resolution against the live RuntimeSnapshot
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RouteExplainRequest"
+      responses:
+        "200":
+          description: Detailed match trace
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RouteExplainResponse"
+
+components:
+  securitySchemes:
+    UnixPeerCred:
+      type: apiKey
+      in: header
+      name: X-Unix-PeerCred
+      description: Local OS UID/GID verified via kernel SO_PEERCRED on `/run/nginora/admin.sock`
+    MutualTLS:
+      type: mutualTLS
+      description: Client certificate verified against `ssl_client_certificate`
+    BearerAuth:
+      type: http
+      scheme: bearer
+      description: Constant-time-verified Bearer API token over HTTPS
+
+  parameters:
+    IfMatchEpoch:
+      name: If-Match
+      in: header
+      required: false
+      description: Optimistic concurrency guard matching current `ETag` snapshot epoch
+      schema:
+        type: string
+        example: '"14"'
+    UpstreamName:
+      name: name
+      in: path
+      required: true
+      schema:
+        type: string
+
+  responses:
+    Forbidden:
+      description: Operation not permitted by configuration or caller scope
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorEnvelope"
+    NotFound:
+      description: Target resource not found
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorEnvelope"
+    EpochConflict:
+      description: Optimistic concurrency `If-Match` epoch mismatch
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorEnvelope"
+    ValidationError:
+      description: Configuration or payload validation failed (active snapshot untouched)
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorEnvelope"
+
+  schemas:
+    ErrorEnvelope:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [code, message]
+          properties:
+            code:
+              type: string
+              example: NGN-E0120
+            message:
+              type: string
+            current_epoch:
+              type: integer
+              format: uint64
+            diagnostics:
+              type: array
+              items:
+                $ref: "#/components/schemas/DiagnosticItem"
+
+    DiagnosticItem:
+      type: object
+      required: [code, severity, message]
+      properties:
+        code:
+          type: string
+          example: NGN-W0201
+        severity:
+          type: string
+          enum: [error, warning, info]
+        message:
+          type: string
+        file:
+          type: string
+        line:
+          type: integer
+        column:
+          type: integer
+        hint:
+          type: string
+
+    HealthResponse:
+      type: object
+      required: [status, epoch, uptime_secs]
+      properties:
+        status:
+          type: string
+          enum: [ok, degraded]
+        epoch:
+          type: integer
+          format: uint64
+        uptime_secs:
+          type: integer
+          format: uint64
+
+    StatusResponse:
+      type: object
+      required: [pid, version, pingora_version, tls_backend, epoch, active_connections, listeners, loaded_certs]
+      properties:
+        pid:
+          type: integer
+        version:
+          type: string
+        pingora_version:
+          type: string
+        tls_backend:
+          type: string
+          enum: [openssl, boringssl, rustls]
+        epoch:
+          type: integer
+          format: uint64
+        active_connections:
+          type: integer
+          format: uint64
+        listeners:
+          type: array
+          items:
+            type: string
+        loaded_certs:
+          type: integer
+        overlay_bans:
+          type: integer
+        overlay_upstream_overrides:
+          type: integer
+
+    ValidationResponse:
+      type: object
+      required: [valid, errors, warnings, reload_tier]
+      properties:
+        valid:
+          type: boolean
+        errors:
+          type: array
+          items:
+            $ref: "#/components/schemas/DiagnosticItem"
+        warnings:
+          type: array
+          items:
+            $ref: "#/components/schemas/DiagnosticItem"
+        reload_tier:
+          type: string
+          enum: [tier1_soft, tier2_upgrade]
+
+    ReloadResponse:
+      type: object
+      required: [epoch, tier, duration_ms]
+      properties:
+        epoch:
+          type: integer
+          format: uint64
+        tier:
+          type: string
+          enum: [tier1_soft, tier2_upgrade]
+        duration_ms:
+          type: number
+          format: double
+
+    RollbackRequest:
+      type: object
+      properties:
+        target_epoch:
+          type: integer
+          format: uint64
+          description: Omit to roll back to immediate previous epoch
+
+    MutationAck:
+      type: object
+      required: [epoch, message]
+      properties:
+        epoch:
+          type: integer
+          format: uint64
+        message:
+          type: string
+
+    UpstreamServerState:
+      type: object
+      required: [addr, weight, state, health, active_connections, backup]
+      properties:
+        addr:
+          type: string
+        weight:
+          type: integer
+        state:
+          type: string
+          enum: [active, drain, down]
+        health:
+          type: string
+          enum: [healthy, unhealthy, unknown]
+        active_connections:
+          type: integer
+          format: uint64
+        backup:
+          type: boolean
+        last_check_latency_ms:
+          type: number
+          format: double
+        last_error:
+          type: [string, "null"]
+
+    UpstreamSummary:
+      type: object
+      required: [name, algorithm, servers]
+      properties:
+        name:
+          type: string
+        algorithm:
+          type: string
+        servers:
+          type: array
+          items:
+            $ref: "#/components/schemas/UpstreamServerState"
+
+    UpstreamDetail:
+      allOf:
+        - $ref: "#/components/schemas/UpstreamSummary"
+        - type: object
+          properties:
+            dns_ttl_remaining_secs:
+              type: [integer, "null"]
+            active_health_check_enabled:
+              type: boolean
+
+    AddUpstreamServerRequest:
+      type: object
+      required: [addr]
+      properties:
+        addr:
+          type: string
+          example: 10.0.1.9:8080
+        weight:
+          type: integer
+          minimum: 1
+          default: 1
+        backup:
+          type: boolean
+          default: false
+
+    PatchUpstreamServerRequest:
+      type: object
+      properties:
+        weight:
+          type: integer
+          minimum: 1
+        state:
+          type: string
+          enum: [active, drain, down]
+
+    WafStatusResponse:
+      type: object
+      required: [default_mode, ruleset, active_bans, blocked_total, challenged_total]
+      properties:
+        default_mode:
+          type: string
+          enum: [off, detect_only, block, challenge]
+        ruleset:
+          type: string
+        active_bans:
+          type: integer
+        blocked_total:
+          type: integer
+          format: uint64
+        challenged_total:
+          type: integer
+          format: uint64
+
+    WafBanEntry:
+      type: object
+      required: [cidr, reason, created_at, ttl_remaining_secs]
+      properties:
+        cidr:
+          type: string
+          example: 203.0.113.42/32
+        reason:
+          type: string
+        created_at:
+          type: string
+          format: date-time
+        ttl_remaining_secs:
+          type: [integer, "null"]
+
+    CreateWafBanRequest:
+      type: object
+      required: [cidr]
+      properties:
+        cidr:
+          type: string
+          example: 203.0.113.42/32
+        ttl_seconds:
+          type: [integer, "null"]
+          minimum: 1
+          description: Omit or null for permanent ban until removed
+        reason:
+          type: string
+          default: manual-admin-ban
+
+    CertSummary:
+      type: object
+      required: [domains, issuer, not_after, source, days_remaining]
+      properties:
+        domains:
+          type: array
+          items:
+            type: string
+        issuer:
+          type: string
+        not_after:
+          type: string
+          format: date-time
+        source:
+          type: string
+          enum: [file, acme, api]
+        days_remaining:
+          type: integer
+
+    CertUploadRequest:
+      type: object
+      required: [fullchain_pem, privkey_pem]
+      properties:
+        fullchain_pem:
+          type: string
+        privkey_pem:
+          type: string
+          writeOnly: true
+
+    CachePurgeRequest:
+      type: object
+      required: [zone]
+      properties:
+        zone:
+          type: string
+        key:
+          type: string
+        prefix:
+          type: string
+
+    RouteExplainRequest:
+      type: object
+      required: [host, path]
+      properties:
+        host:
+          type: string
+          example: api.example.com
+        path:
+          type: string
+          example: /v1/orders
+        method:
+          type: string
+          default: GET
+        scheme:
+          type: string
+          enum: [http, https]
+          default: https
+        port:
+          type: integer
+          default: 443
+
+    RouteExplainResponse:
+      type: object
+      required: [epoch, listener, matched_server, server_match_tier, matched_location, location_match_tier]
+      properties:
+        epoch:
+          type: integer
+          format: uint64
+        listener:
+          type: string
+        matched_server:
+          type: string
+        server_match_tier:
+          type: string
+          enum: [exact, leading_wildcard, trailing_wildcard, regex, default_server]
+        matched_location:
+          type: [string, "null"]
+        location_match_tier:
+          type: [string, "null"]
+          enum: [exact, preferential_prefix, matchit, regex, prefix, null]
+        rewrites_applied:
+          type: array
+          items:
+            type: string
+        target_upstream:
+          type: [string, "null"]
+        upstream_uri:
+          type: [string, "null"]
