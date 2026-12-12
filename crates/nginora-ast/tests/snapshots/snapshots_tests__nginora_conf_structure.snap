@@ -1,0 +1,570 @@
+---
+source: crates/nginora-ast/tests/snapshots_tests.rs
+expression: summarize(&ast.statements)
+---
+- head: worker_processes
+  args:
+    - auto
+- head: user
+  args:
+    - nginora
+- head: pid
+  args:
+    - /run/nginora/nginora.pid
+- head: error_log
+  args:
+    - /var/log/nginora/error.log
+    - warn
+- head: upgrade_sock
+  args:
+    - /run/nginora/upgrade.sock
+- head: grace_period_seconds
+  args:
+    - "30"
+- head: graceful_shutdown_timeout_seconds
+  args:
+    - "300"
+- head: events
+  args: []
+  block:
+    - head: worker_connections
+      args:
+        - "65536"
+- head: admin_api
+  args: []
+  block:
+    - head: listen
+      args:
+        - "unix:/run/nginora/admin.sock"
+        - mode=0660
+        - group=nginora-admin
+    - head: overlay_state_file
+      args:
+        - /var/lib/nginora/overlay.json
+    - head: audit_log
+      args:
+        - /var/log/nginora/admin-audit.jsonl
+    - head: rollback_history_size
+      args:
+        - "10"
+- head: acme
+  args: []
+  block:
+    - head: email
+      args:
+        - ops@example.com
+    - head: directory
+      args:
+        - "https://acme-v02.api.letsencrypt.org/directory"
+    - head: storage
+      args:
+        - /var/lib/nginora/acme
+    - head: challenge
+      args:
+        - http-01
+    - head: renew_before
+      args:
+        - 30d
+    - head: key_type
+      args:
+        - ecdsa-p256
+- head: metrics
+  args: []
+  block:
+    - head: listen
+      args:
+        - "127.0.0.1:9100"
+    - head: path
+      args:
+        - /metrics
+- head: tracing
+  args: []
+  block:
+    - head: otlp_endpoint
+      args:
+        - "http://127.0.0.1:4317"
+    - head: service_name
+      args:
+        - nginora-edge
+    - head: sample_ratio
+      args:
+        - "0.1"
+- head: http
+  args: []
+  block:
+    - head: default_type
+      args:
+        - application/octet-stream
+    - head: server_tokens
+      args:
+        - "off"
+    - head: access_log
+      args:
+        - /var/log/nginora/access.jsonl
+        - format=json
+        - buffer=64k
+        - flush=5s
+    - head: keepalive_timeout
+      args:
+        - 65s
+    - head: client_header_timeout
+      args:
+        - 15s
+    - head: client_body_timeout
+      args:
+        - 30s
+    - head: client_max_body_size
+      args:
+        - 10m
+    - head: set_real_ip_from
+      args:
+        - 10.0.0.0/8
+    - head: set_real_ip_from
+      args:
+        - 172.16.0.0/12
+    - head: real_ip_header
+      args:
+        - X-Forwarded-For
+    - head: real_ip_recursive
+      args:
+        - "on"
+    - head: dns_resolver
+      args:
+        - 1.1.1.1
+        - 8.8.8.8
+        - valid=30s
+    - head: rate_limit_backend
+      args:
+        - "redis://127.0.0.1:6379/0"
+        - "prefix=nginora:rl:"
+        - timeout=50ms
+        - on_error=fail_open
+    - head: limit_req_zone
+      args:
+        - $binary_remote_addr
+        - "zone=api_rl:20m"
+        - rate=100r/s
+    - head: limit_req_zone
+      args:
+        - $binary_remote_addr
+        - "zone=login_rl:10m"
+        - rate=5r/s
+    - head: limit_conn_zone
+      args:
+        - $binary_remote_addr
+        - "zone=per_ip_conn:10m"
+    - head: limit_req_status
+      args:
+        - "429"
+    - head: cache_zone
+      args:
+        - api_cache
+      block:
+        - head: memory_size
+          args:
+            - 256m
+        - head: lock
+          args:
+            - "on"
+        - head: use_stale
+          args:
+            - error
+            - timeout
+            - updating
+            - http_500
+            - http_502
+            - http_503
+            - http_504
+    - head: add_header
+      args:
+        - X-Content-Type-Options
+        - nosniff
+        - always
+    - head: add_header
+      args:
+        - X-Frame-Options
+        - DENY
+        - always
+    - head: add_header
+      args:
+        - Referrer-Policy
+        - strict-origin-when-cross-origin
+        - always
+    - head: gzip
+      args:
+        - "on"
+    - head: gzip_min_length
+      args:
+        - "1024"
+    - head: gzip_types
+      args:
+        - text/plain
+        - text/css
+        - application/json
+        - application/javascript
+        - application/xml
+    - head: brotli
+      args:
+        - "on"
+    - head: zstd
+      args:
+        - "on"
+    - head: map
+      args:
+        - $http_upgrade
+        - $connection_upgrade
+      block:
+        - head: default
+          args:
+            - upgrade
+        - head: ""
+          args:
+            - close
+    - head: waf
+      args: []
+      block:
+        - head: mode
+          args:
+            - block
+        - head: ruleset
+          args:
+            - crs_core
+        - head: anomaly_threshold
+          args:
+            - "5"
+        - head: inspect_body_limit
+          args:
+            - 64k
+        - head: js_challenge
+          args: []
+          block:
+            - head: difficulty
+              args:
+                - "16"
+            - head: cookie_ttl
+              args:
+                - 30m
+            - head: secret_file
+              args:
+                - /etc/nginora/waf-hmac.key
+    - head: upstream
+      args:
+        - api_cluster
+      block:
+        - head: least_conn
+          args: []
+        - head: server
+          args:
+            - "api-1.internal:8080"
+            - weight=3
+            - max_fails=3
+            - fail_timeout=15s
+            - slow_start=15s
+        - head: server
+          args:
+            - "api-2.internal:8080"
+            - weight=3
+            - max_fails=3
+            - fail_timeout=15s
+            - slow_start=15s
+        - head: server
+          args:
+            - "api-backup.internal:8080"
+            - backup
+        - head: keepalive
+          args:
+            - "256"
+        - head: health_check
+          args:
+            - interval=5s
+            - timeout=2s
+            - rise=2
+            - fall=3
+            - type=http
+            - uri=/healthz
+            - expect_status=200-299
+    - head: upstream
+      args:
+        - grpc_cluster
+      block:
+        - head: server
+          args:
+            - "grpc-1.internal:50051"
+        - head: server
+          args:
+            - "grpc-2.internal:50051"
+        - head: keepalive
+          args:
+            - "64"
+        - head: health_check
+          args:
+            - interval=5s
+            - timeout=2s
+            - rise=2
+            - fall=3
+            - type=grpc
+    - head: server
+      args: []
+      block:
+        - head: listen
+          args:
+            - "80"
+            - default_server
+        - head: listen
+          args:
+            - "[::]:80"
+            - default_server
+        - head: server_name
+          args:
+            - _
+        - head: return
+          args:
+            - "301"
+            - "https://$host$request_uri"
+    - head: server
+      args: []
+      block:
+        - head: listen
+          args:
+            - "443"
+            - ssl
+            - http2
+        - head: listen
+          args:
+            - "[::]:443"
+            - ssl
+            - http2
+        - head: server_name
+          args:
+            - api.example.com
+        - head: acme
+          args:
+            - "on"
+        - head: ssl_protocols
+          args:
+            - TLSv1.2
+            - TLSv1.3
+        - head: ssl_stapling
+          args:
+            - "on"
+        - head: limit_conn
+          args:
+            - per_ip_conn
+            - "100"
+        - head: location
+          args:
+            - "="
+            - /edge-health
+          block:
+            - head: waf
+              args: []
+              block:
+                - head: mode
+                  args:
+                    - "off"
+            - head: return
+              args:
+                - "200"
+                - "ok\n"
+        - head: location
+          args:
+            - "="
+            - /v1/auth/login
+          block:
+            - head: limit_req
+              args:
+                - zone=login_rl
+                - burst=10
+                - nodelay
+            - head: waf
+              args: []
+              block:
+                - head: mode
+                  args:
+                    - block
+                - head: anomaly_threshold
+                  args:
+                    - "4"
+            - head: proxy_pass
+              args:
+                - "http://api_cluster"
+            - head: proxy_http_version
+              args:
+                - "2"
+            - head: proxy_set_header
+              args:
+                - Host
+                - $host
+            - head: proxy_set_header
+              args:
+                - X-Real-IP
+                - $remote_addr
+            - head: proxy_set_header
+              args:
+                - X-Forwarded-For
+                - $proxy_add_x_forwarded_for
+            - head: proxy_set_header
+              args:
+                - X-Forwarded-Proto
+                - $scheme
+        - head: location
+          args:
+            - /portal/
+          block:
+            - head: waf
+              args: []
+              block:
+                - head: mode
+                  args:
+                    - challenge
+                - head: anomaly_threshold
+                  args:
+                    - "5"
+            - head: proxy_pass
+              args:
+                - "http://api_cluster"
+            - head: proxy_http_version
+              args:
+                - "2"
+            - head: proxy_set_header
+              args:
+                - Host
+                - $host
+            - head: proxy_set_header
+              args:
+                - X-Real-IP
+                - $remote_addr
+        - head: location
+          args:
+            - ^~
+            - /v1/catalog/
+          block:
+            - head: limit_req
+              args:
+                - zone=api_rl
+                - burst=50
+                - nodelay
+            - head: proxy_cache
+              args:
+                - api_cache
+            - head: proxy_cache_valid
+              args:
+                - "200"
+                - 60s
+            - head: proxy_pass
+              args:
+                - "http://api_cluster"
+            - head: proxy_http_version
+              args:
+                - "2"
+            - head: proxy_set_header
+              args:
+                - Host
+                - $host
+            - head: add_header
+              args:
+                - X-Cache-Status
+                - $upstream_cache_status
+                - always
+                - inherit
+        - head: location
+          args:
+            - ~matchit
+            - "/v1/tenants/{tenant_id}/items/{item_id}"
+          block:
+            - head: proxy_pass
+              args:
+                - "http://api_cluster"
+            - head: proxy_http_version
+              args:
+                - "2"
+            - head: proxy_set_header
+              args:
+                - X-Tenant-ID
+                - $route_param_tenant_id
+            - head: proxy_set_header
+              args:
+                - X-Item-ID
+                - $route_param_item_id
+        - head: location
+          args:
+            - /v1/events/
+          block:
+            - head: proxy_pass
+              args:
+                - "http://api_cluster"
+            - head: proxy_http_version
+              args:
+                - "1.1"
+            - head: proxy_set_header
+              args:
+                - Upgrade
+                - $http_upgrade
+            - head: proxy_set_header
+              args:
+                - Connection
+                - $connection_upgrade
+            - head: proxy_set_header
+              args:
+                - Host
+                - $host
+            - head: proxy_buffering
+              args:
+                - "off"
+            - head: proxy_read_timeout
+              args:
+                - 3600s
+        - head: location
+          args:
+            - /example.v1.OrderService/
+          block:
+            - head: grpc_pass
+              args:
+                - "grpc://grpc_cluster"
+            - head: grpc_read_timeout
+              args:
+                - 60s
+        - head: location
+          args:
+            - /
+          block:
+            - head: limit_req
+              args:
+                - zone=api_rl
+                - burst=100
+                - nodelay
+            - head: proxy_pass
+              args:
+                - "http://api_cluster"
+            - head: proxy_http_version
+              args:
+                - "2"
+            - head: proxy_set_header
+              args:
+                - Host
+                - $host
+            - head: proxy_set_header
+              args:
+                - X-Real-IP
+                - $remote_addr
+            - head: proxy_set_header
+              args:
+                - X-Forwarded-For
+                - $proxy_add_x_forwarded_for
+            - head: proxy_set_header
+              args:
+                - X-Forwarded-Proto
+                - $scheme
+            - head: proxy_next_upstream
+              args:
+                - error
+                - timeout
+                - http_502
+                - http_503
+                - http_504
+            - head: proxy_next_upstream_tries
+              args:
+                - "2"
+    - head: include
+      args:
+        - /etc/nginora/conf.d/*.conf

@@ -1,0 +1,670 @@
+---
+source: crates/nginora-ast/tests/snapshots_tests.rs
+expression: ast
+---
+file_id: 1
+statements:
+  - head:
+      value: http
+      raw: http
+      kind: Unquoted
+      span:
+        file_id: 1
+        offset: 21
+        len: 4
+        line: 2
+        col: 1
+      tokens:
+        - Literal: http
+    args: []
+    block:
+      - head:
+          value: map
+          raw: map
+          kind: Unquoted
+          span:
+            file_id: 1
+            offset: 32
+            len: 3
+            line: 3
+            col: 5
+          tokens:
+            - Literal: map
+        args:
+          - value: $http_upgrade
+            raw: $http_upgrade
+            kind: Unquoted
+            span:
+              file_id: 1
+              offset: 36
+              len: 13
+              line: 3
+              col: 9
+            tokens:
+              - Var:
+                  name: http_upgrade
+                  span:
+                    file_id: 1
+                    offset: 36
+                    len: 13
+                    line: 3
+                    col: 9
+          - value: $connection_upgrade
+            raw: $connection_upgrade
+            kind: Unquoted
+            span:
+              file_id: 1
+              offset: 50
+              len: 19
+              line: 3
+              col: 23
+            tokens:
+              - Var:
+                  name: connection_upgrade
+                  span:
+                    file_id: 1
+                    offset: 50
+                    len: 19
+                    line: 3
+                    col: 23
+        block:
+          - head:
+              value: default
+              raw: default
+              kind: Unquoted
+              span:
+                file_id: 1
+                offset: 80
+                len: 7
+                line: 4
+                col: 9
+              tokens:
+                - Literal: default
+            args:
+              - value: upgrade
+                raw: upgrade
+                kind: Unquoted
+                span:
+                  file_id: 1
+                  offset: 88
+                  len: 7
+                  line: 4
+                  col: 17
+                tokens:
+                  - Literal: upgrade
+            block: ~
+            span:
+              file_id: 1
+              offset: 80
+              len: 16
+              line: 4
+              col: 9
+            leading_trivia:
+              - kind: Whitespace
+                text: "\n        "
+                span:
+                  file_id: 1
+                  offset: 71
+                  len: 9
+                  line: 3
+                  col: 44
+            block_open_comment: ~
+            trailing_comment: ~
+            block_trailing_trivia: []
+          - head:
+              value: ""
+              raw: "''"
+              kind: SingleQuoted
+              span:
+                file_id: 1
+                offset: 105
+                len: 2
+                line: 5
+                col: 9
+              tokens: []
+            args:
+              - value: close
+                raw: close
+                kind: Unquoted
+                span:
+                  file_id: 1
+                  offset: 108
+                  len: 5
+                  line: 5
+                  col: 12
+                tokens:
+                  - Literal: close
+            block: ~
+            span:
+              file_id: 1
+              offset: 105
+              len: 9
+              line: 5
+              col: 9
+            leading_trivia:
+              - kind: Whitespace
+                text: "\n        "
+                span:
+                  file_id: 1
+                  offset: 96
+                  len: 9
+                  line: 4
+                  col: 25
+            block_open_comment: ~
+            trailing_comment: ~
+            block_trailing_trivia: []
+          - head:
+              value: "~^/items/[0-9]{2,4}$"
+              raw: "~^/items/[0-9]{2,4}$"
+              kind: Unquoted
+              span:
+                file_id: 1
+                offset: 123
+                len: 20
+                line: 6
+                col: 9
+              tokens:
+                - Literal: "~^/items/[0-9]{2,4}$"
+            args:
+              - value: "1"
+                raw: "1"
+                kind: Unquoted
+                span:
+                  file_id: 1
+                  offset: 144
+                  len: 1
+                  line: 6
+                  col: 30
+                tokens:
+                  - Literal: "1"
+            block: ~
+            span:
+              file_id: 1
+              offset: 123
+              len: 23
+              line: 6
+              col: 9
+            leading_trivia:
+              - kind: Whitespace
+                text: "\n        "
+                span:
+                  file_id: 1
+                  offset: 114
+                  len: 9
+                  line: 5
+                  col: 18
+            block_open_comment: ~
+            trailing_comment: ~
+            block_trailing_trivia: []
+        span:
+          file_id: 1
+          offset: 32
+          len: 120
+          line: 3
+          col: 5
+        leading_trivia:
+          - kind: Whitespace
+            text: "\n    "
+            span:
+              file_id: 1
+              offset: 27
+              len: 5
+              line: 2
+              col: 7
+        block_open_comment: ~
+        trailing_comment: ~
+        block_trailing_trivia:
+          - kind: Whitespace
+            text: "\n    "
+            span:
+              file_id: 1
+              offset: 146
+              len: 5
+              line: 6
+              col: 32
+      - head:
+          value: upstream
+          raw: upstream
+          kind: Unquoted
+          span:
+            file_id: 1
+            offset: 158
+            len: 8
+            line: 9
+            col: 5
+          tokens:
+            - Literal: upstream
+        args:
+          - value: api
+            raw: api
+            kind: Unquoted
+            span:
+              file_id: 1
+              offset: 167
+              len: 3
+              line: 9
+              col: 14
+            tokens:
+              - Literal: api
+        block:
+          - head:
+              value: server
+              raw: server
+              kind: Unquoted
+              span:
+                file_id: 1
+                offset: 181
+                len: 6
+                line: 10
+                col: 9
+              tokens:
+                - Literal: server
+            args:
+              - value: "10.0.0.1:8080"
+                raw: "10.0.0.1:8080"
+                kind: Unquoted
+                span:
+                  file_id: 1
+                  offset: 188
+                  len: 13
+                  line: 10
+                  col: 16
+                tokens:
+                  - Literal: "10.0.0.1:8080"
+            block: ~
+            span:
+              file_id: 1
+              offset: 181
+              len: 21
+              line: 10
+              col: 9
+            leading_trivia:
+              - kind: Whitespace
+                text: "\n        "
+                span:
+                  file_id: 1
+                  offset: 172
+                  len: 9
+                  line: 9
+                  col: 19
+            block_open_comment: ~
+            trailing_comment: ~
+            block_trailing_trivia: []
+          - head:
+              value: health_check
+              raw: health_check
+              kind: Unquoted
+              span:
+                file_id: 1
+                offset: 211
+                len: 12
+                line: 11
+                col: 9
+              tokens:
+                - Literal: health_check
+            args:
+              - value: interval=5s
+                raw: interval=5s
+                kind: Unquoted
+                span:
+                  file_id: 1
+                  offset: 224
+                  len: 11
+                  line: 11
+                  col: 22
+                tokens:
+                  - Literal: interval=5s
+              - value: expect_body=ok
+                raw: "expect_body=\"ok\""
+                kind:
+                  KvQuoted:
+                    key: expect_body
+                    quote: Double
+                span:
+                  file_id: 1
+                  offset: 236
+                  len: 16
+                  line: 11
+                  col: 34
+                tokens:
+                  - Literal: expect_body=ok
+              - value: expect_hdr=$http_x_id
+                raw: "expect_hdr='$http_x_id'"
+                kind:
+                  KvQuoted:
+                    key: expect_hdr
+                    quote: Single
+                span:
+                  file_id: 1
+                  offset: 253
+                  len: 23
+                  line: 11
+                  col: 51
+                tokens:
+                  - Literal: expect_hdr=
+                  - Var:
+                      name: http_x_id
+                      span:
+                        file_id: 1
+                        offset: 265
+                        len: 10
+                        line: 11
+                        col: 63
+            block: ~
+            span:
+              file_id: 1
+              offset: 211
+              len: 66
+              line: 11
+              col: 9
+            leading_trivia:
+              - kind: Whitespace
+                text: "\n        "
+                span:
+                  file_id: 1
+                  offset: 202
+                  len: 9
+                  line: 10
+                  col: 30
+            block_open_comment: ~
+            trailing_comment: ~
+            block_trailing_trivia: []
+        span:
+          file_id: 1
+          offset: 158
+          len: 125
+          line: 9
+          col: 5
+        leading_trivia:
+          - kind: Whitespace
+            text: "\n\n    "
+            span:
+              file_id: 1
+              offset: 152
+              len: 6
+              line: 7
+              col: 6
+        block_open_comment: ~
+        trailing_comment: ~
+        block_trailing_trivia:
+          - kind: Whitespace
+            text: "\n    "
+            span:
+              file_id: 1
+              offset: 277
+              len: 5
+              line: 11
+              col: 75
+      - head:
+          value: server
+          raw: server
+          kind: Unquoted
+          span:
+            file_id: 1
+            offset: 289
+            len: 6
+            line: 14
+            col: 5
+          tokens:
+            - Literal: server
+        args: []
+        block:
+          - head:
+              value: listen
+              raw: listen
+              kind: Unquoted
+              span:
+                file_id: 1
+                offset: 306
+                len: 6
+                line: 15
+                col: 9
+              tokens:
+                - Literal: listen
+            args:
+              - value: "443"
+                raw: "443"
+                kind: Unquoted
+                span:
+                  file_id: 1
+                  offset: 313
+                  len: 3
+                  line: 15
+                  col: 16
+                tokens:
+                  - Literal: "443"
+              - value: ssl
+                raw: ssl
+                kind: Unquoted
+                span:
+                  file_id: 1
+                  offset: 317
+                  len: 3
+                  line: 15
+                  col: 20
+                tokens:
+                  - Literal: ssl
+              - value: http2
+                raw: http2
+                kind: Unquoted
+                span:
+                  file_id: 1
+                  offset: 321
+                  len: 5
+                  line: 15
+                  col: 24
+                tokens:
+                  - Literal: http2
+            block: ~
+            span:
+              file_id: 1
+              offset: 306
+              len: 21
+              line: 15
+              col: 9
+            leading_trivia:
+              - kind: Whitespace
+                text: "\n        "
+                span:
+                  file_id: 1
+                  offset: 297
+                  len: 9
+                  line: 14
+                  col: 13
+            block_open_comment: ~
+            trailing_comment: ~
+            block_trailing_trivia: []
+          - head:
+              value: location
+              raw: location
+              kind: Unquoted
+              span:
+                file_id: 1
+                offset: 336
+                len: 8
+                line: 16
+                col: 9
+              tokens:
+                - Literal: location
+            args:
+              - value: ~matchit
+                raw: ~matchit
+                kind: Unquoted
+                span:
+                  file_id: 1
+                  offset: 345
+                  len: 8
+                  line: 16
+                  col: 18
+                tokens:
+                  - Literal: ~matchit
+              - value: "/v1/tenants/{tenant_id}/items/{*rest}"
+                raw: "/v1/tenants/{tenant_id}/items/{*rest}"
+                kind: Unquoted
+                span:
+                  file_id: 1
+                  offset: 354
+                  len: 37
+                  line: 16
+                  col: 27
+                tokens:
+                  - Literal: "/v1/tenants/{tenant_id}/items/{*rest}"
+            block:
+              - head:
+                  value: return
+                  raw: return
+                  kind: Unquoted
+                  span:
+                    file_id: 1
+                    offset: 406
+                    len: 6
+                    line: 17
+                    col: 13
+                  tokens:
+                    - Literal: return
+                args:
+                  - value: "302"
+                    raw: "302"
+                    kind: Unquoted
+                    span:
+                      file_id: 1
+                      offset: 413
+                      len: 3
+                      line: 17
+                      col: 20
+                    tokens:
+                      - Literal: "302"
+                  - value: "https://${host}/app#section"
+                    raw: "https://${host}/app#section"
+                    kind: Unquoted
+                    span:
+                      file_id: 1
+                      offset: 417
+                      len: 27
+                      line: 17
+                      col: 24
+                    tokens:
+                      - Literal: "https://"
+                      - BracedVar:
+                          name: host
+                          span:
+                            file_id: 1
+                            offset: 425
+                            len: 7
+                            line: 17
+                            col: 32
+                      - Literal: "/app#section"
+                block: ~
+                span:
+                  file_id: 1
+                  offset: 406
+                  len: 39
+                  line: 17
+                  col: 13
+                leading_trivia:
+                  - kind: Whitespace
+                    text: "\n            "
+                    span:
+                      file_id: 1
+                      offset: 393
+                      len: 13
+                      line: 16
+                      col: 66
+                block_open_comment: ~
+                trailing_comment: ~
+                block_trailing_trivia: []
+            span:
+              file_id: 1
+              offset: 336
+              len: 119
+              line: 16
+              col: 9
+            leading_trivia:
+              - kind: Whitespace
+                text: "\n        "
+                span:
+                  file_id: 1
+                  offset: 327
+                  len: 9
+                  line: 15
+                  col: 30
+            block_open_comment: ~
+            trailing_comment: ~
+            block_trailing_trivia:
+              - kind: Whitespace
+                text: "\n        "
+                span:
+                  file_id: 1
+                  offset: 445
+                  len: 9
+                  line: 17
+                  col: 52
+        span:
+          file_id: 1
+          offset: 289
+          len: 172
+          line: 14
+          col: 5
+        leading_trivia:
+          - kind: Whitespace
+            text: "\n\n    "
+            span:
+              file_id: 1
+              offset: 283
+              len: 6
+              line: 12
+              col: 6
+        block_open_comment: ~
+        trailing_comment: ~
+        block_trailing_trivia:
+          - kind: Whitespace
+            text: "\n    "
+            span:
+              file_id: 1
+              offset: 455
+              len: 5
+              line: 18
+              col: 10
+    span:
+      file_id: 1
+      offset: 21
+      len: 442
+      line: 2
+      col: 1
+    leading_trivia:
+      - kind: Comment
+        text: "# Edge-case snapshot"
+        span:
+          file_id: 1
+          offset: 0
+          len: 20
+          line: 1
+          col: 1
+      - kind: Whitespace
+        text: "\n"
+        span:
+          file_id: 1
+          offset: 20
+          len: 1
+          line: 1
+          col: 21
+    block_open_comment: ~
+    trailing_comment: ~
+    block_trailing_trivia:
+      - kind: Whitespace
+        text: "\n"
+        span:
+          file_id: 1
+          offset: 461
+          len: 1
+          line: 19
+          col: 6
+trailing_trivia:
+  - kind: Whitespace
+    text: "\n"
+    span:
+      file_id: 1
+      offset: 463
+      len: 1
+      line: 20
+      col: 2
