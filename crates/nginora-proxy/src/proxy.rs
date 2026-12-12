@@ -25,7 +25,7 @@ use bytes::{Bytes, BytesMut};
 use flate2::read::GzDecoder;
 use http::header::{self, HeaderName, HeaderValue};
 use nginora_acme::Http01ChallengeMap;
-use nginora_config::{ErrorPageDirective, OnBodyLimit};
+use nginora_config::{ErrorPageDirective, OnBodyLimit, WafMode};
 use nginora_fastcgi::FastCgiRequestMeta;
 use nginora_router::{
     HeaderTemplate, LazyVarBag, LocationId, MAX_INTERNAL_REDIRECTS, ProxyPassRewriter,
@@ -67,6 +67,9 @@ use crate::upstream::{
 
 /// Default bounded capacity for fire-and-forget `mirror` shadow traffic (`docs/ARCHITECTURE.md` §7).
 pub const DEFAULT_MIRROR_QUEUE_CAPACITY: usize = 4_096;
+
+/// Pingora `0.9.1` native `FixedBuffer` retry buffer capacity (`BODY_BUF_LIMIT = 64 KiB`).
+const PINGORA_RETRY_BUF_LIMIT: usize = 64 * 1024;
 
 /// Builds a [`RequestVarContext`] using disjoint field borrows of `NginoraCtx` so `&mut ctx.vars`
 /// can be passed concurrently to [`VarEngine::new`].
@@ -240,6 +243,20 @@ pub struct NginoraCtx {
     pub unbuffered_stream: bool,
     /// `true` ONLY when downstream sent a valid HTTP/1.1 `Upgrade` on an upgrade-enabled route.
     pub valid_h1_upgrade_requested: bool,
+    /// Dynamic `add_header` templates activated by matching safe `if` blocks.
+    pub extra_add_headers: Vec<HeaderTemplate>,
+    /// Dynamic `proxy_set_header` templates activated by matching safe `if` blocks.
+    pub extra_proxy_set_headers: Vec<HeaderTemplate>,
+    /// Optional WAF mode override activated by a matching safe `if` block.
+    pub waf_mode_override: Option<WafMode>,
+    /// Prevents recursive `error_page` loops (`recursive_error_pages off;` Nginx default).
+    pub error_page_handled: bool,
+    /// Status override from an `error_page <code> [=<override>] <target>;` internal redirect.
+    pub error_page_status_override: Option<u16>,
+    /// Whether `proxy_intercept_errors on;` replaced the upstream error response.
+    pub intercepted_error_active: bool,
+    /// Replacement response body emitted once on the first `response_body_filter` chunk.
+    pub intercepted_error_body: Option<Bytes>,
     /// Decrements listener active connection gauge once in `logging`.
     conn_counted: bool,
 }
@@ -353,6 +370,83 @@ impl NginoraProxy {
         resolved
     }
 
+    fn find_matching_error_page(
+        snap: &RuntimeSnapshot,
+        ctx: &NginoraCtx,
+        status: u16,
+    ) -> Option<ErrorPageDirective> {
+        if status < 300 || ctx.error_page_handled {
+            return None;
+        }
+        let error_pages: &[ErrorPageDirective] = ctx
+            .matched_server
+            .and_then(|sid| snap.server_ext(sid))
+            .map(|srv| {
+                ctx.matched_location
+                    .and_then(|lid| srv.route(lid))
+                    .map_or(srv.error_pages.as_ref(), |r| r.error_pages.as_ref())
+            })
+            .unwrap_or(&[]);
+        error_pages
+            .iter()
+            .find(|ep| ep.codes.contains(&status))
+            .cloned()
+    }
+
+    fn eval_extra_add_headers(
+        &self,
+        session: &Session,
+        ctx: &mut NginoraCtx,
+        snap: &RuntimeSnapshot,
+        status: u16,
+    ) -> Vec<(HeaderName, HeaderValue)> {
+        if ctx.extra_add_headers.is_empty() {
+            return Vec::new();
+        }
+        let is_positive = matches!(
+            status,
+            200 | 201 | 204 | 206 | 301 | 302 | 303 | 304 | 307 | 308
+        );
+        let templates = ctx.extra_add_headers.clone();
+        let req_headers_owned = collect_request_headers(session.req_header());
+        let var_ctx = make_var_ctx!(self, session, ctx, &req_headers_owned);
+        let mut var_eng = VarEngine::new(snap.router.var_tables(), &var_ctx, &mut ctx.vars);
+        let mut scratch = BytesMut::with_capacity(64);
+        let mut out = Vec::with_capacity(templates.len());
+
+        for tmpl in &templates {
+            match tmpl {
+                HeaderTemplate::Static {
+                    name,
+                    value,
+                    always,
+                    ..
+                } => {
+                    if (*always || is_positive) && !value.is_empty() {
+                        out.push((name.clone(), value.clone()));
+                    }
+                }
+                HeaderTemplate::Dynamic {
+                    name,
+                    template,
+                    always,
+                    ..
+                } => {
+                    if *always || is_positive {
+                        scratch.clear();
+                        var_eng.render_into(template, &mut scratch);
+                        if !scratch.is_empty()
+                            && let Ok(hv) = HeaderValue::from_bytes(&scratch)
+                        {
+                            out.push((name.clone(), hv));
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
     fn active_response_policy<'a>(
         snap: &'a RuntimeSnapshot,
         ctx: &NginoraCtx,
@@ -377,8 +471,11 @@ impl NginoraProxy {
         session: &mut Session,
         ctx: &mut NginoraCtx,
         snap: &RuntimeSnapshot,
-        ret: ReturnAction,
+        mut ret: ReturnAction,
     ) -> PingoraResult<bool> {
+        if let Some(override_code) = ctx.error_page_status_override {
+            ret.status = override_code;
+        }
         let policy = Self::active_response_policy(snap, ctx);
         let mut extra = Vec::new();
         if let Some(ref loc_url) = ret.location
@@ -386,6 +483,7 @@ impl NginoraProxy {
         {
             extra.push((header::LOCATION, hv));
         }
+        extra.extend(self.eval_extra_add_headers(session, ctx, snap, ret.status));
         let body = Bytes::from(ret.body.unwrap_or_default());
         let content_type = if ret.location.is_some() {
             Some("text/html")
@@ -434,18 +532,8 @@ impl NginoraProxy {
         let is_head = session.req_header().method == http::Method::HEAD;
         let policy = Self::active_response_policy(snap, ctx);
 
-        // Check `error_page` rules on matched route or server
-        let error_pages: &[ErrorPageDirective] = ctx
-            .matched_server
-            .and_then(|sid| snap.server_ext(sid))
-            .map(|srv| {
-                ctx.matched_location
-                    .and_then(|lid| srv.route(lid))
-                    .map_or(srv.error_pages.as_ref(), |r| r.error_pages.as_ref())
-            })
-            .unwrap_or(&[]);
-
-        if let Some(ep) = error_pages.iter().find(|ep| ep.codes.contains(&status)) {
+        if let Some(ep) = Self::find_matching_error_page(snap, ctx, status) {
+            ctx.error_page_handled = true;
             let final_code = ep.response_code.unwrap_or(status);
             if (ep.target.starts_with("http://") || ep.target.starts_with("https://"))
                 && let Ok(hv) = HeaderValue::from_str(&ep.target)
@@ -465,25 +553,36 @@ impl NginoraProxy {
                 ctx.response_bytes_sent = sent as u64;
                 return Ok(true);
             }
-            // If `error_page` points to a `@named` location with a `return` directive, execute it!
-            if ep.target.starts_with('@')
-                && let Some(sid) = ctx.matched_server
+            // If `error_page` points to a `@named` or internal `/uri` location with a `return` directive, execute it!
+            if let Some(sid) = ctx.matched_server
                 && let Some(srv) = snap.router.server(sid)
-                && let Some(named_match) = srv.location_router.match_named(&ep.target)
-                && let Some(named_loc) = srv.location(named_match.location_id)
             {
-                ctx.matched_location = Some(named_match.location_id);
-                let phase = {
-                    let var_ctx = make_var_ctx!(self, session, ctx, &[]);
-                    let mut var_eng =
-                        VarEngine::new(snap.router.var_tables(), &var_ctx, &mut ctx.vars);
-                    named_loc.rewrite_phase.execute(&mut var_eng)
+                let target_loc_id = if ep.target.starts_with('@') {
+                    srv.location_router
+                        .match_named(&ep.target)
+                        .map(|m| m.location_id)
+                } else {
+                    let (p, _) = ep
+                        .target
+                        .split_once('?')
+                        .unwrap_or((ep.target.as_str(), ""));
+                    srv.location_router.match_location(p).map(|m| m.location_id)
                 };
-                if let Some(mut ret) = phase.return_action {
-                    if ep.response_code.is_some() {
-                        ret.status = final_code;
+                if let Some(tid) = target_loc_id
+                    && let Some(target_loc) = srv.location(tid)
+                {
+                    ctx.matched_location = Some(tid);
+                    ctx.error_page_status_override = Some(final_code);
+                    let phase = {
+                        let var_ctx = make_var_ctx!(self, session, ctx, &[]);
+                        let mut var_eng =
+                            VarEngine::new(snap.router.var_tables(), &var_ctx, &mut ctx.vars);
+                        target_loc.rewrite_phase.execute(&mut var_eng)
+                    };
+                    ctx.extra_add_headers.extend(phase.extra_add_headers);
+                    if let Some(ret) = phase.return_action {
+                        return self.emit_return_action(session, ctx, snap, ret).await;
                     }
-                    return self.emit_return_action(session, ctx, snap, ret).await;
                 }
             }
         }
@@ -619,6 +718,12 @@ impl NginoraProxy {
         // Note: This branch ALWAYS returns `Ok(true)` (local FastCGI responder; never proxies via
         // Pingora HTTP `upstream_peer`), so reading the downstream request body here is completely safe.
         let mut req_body = BytesMut::new();
+        if let Some(buffered) = session.as_downstream().get_retry_buffer() {
+            if max_body > 0 && (buffered.len() as u64) > max_body {
+                return self.emit_local_error(session, ctx, snap, 413).await;
+            }
+            req_body.extend_from_slice(&buffered);
+        }
         while let Some(chunk) = session.as_downstream_mut().read_request_body().await? {
             if max_body > 0 && (req_body.len() as u64).saturating_add(chunk.len() as u64) > max_body
             {
@@ -799,6 +904,13 @@ impl ProxyHttp for NginoraProxy {
             stream_compressor: None,
             unbuffered_stream: false,
             valid_h1_upgrade_requested: false,
+            extra_add_headers: Vec::new(),
+            extra_proxy_set_headers: Vec::new(),
+            waf_mode_override: None,
+            error_page_handled: false,
+            error_page_status_override: None,
+            intercepted_error_active: false,
+            intercepted_error_body: None,
             conn_counted: true,
         }
     }
@@ -1133,9 +1245,14 @@ impl ProxyHttp for NginoraProxy {
 
         let req_headers_owned = collect_request_headers(session.req_header());
         let mut uri_rewritten_by_break;
+        let mut uri_rewritten_by_last = false;
+        let mut named_target: Option<String> = None;
+        let mut internal_redirects = 0_u8;
 
         // Server-level `set` / `if` / `rewrite` / `return`
         {
+            let pre_uri = ctx.normalized_uri.clone();
+            let pre_args = ctx.query_args.clone();
             let (new_uri, new_args, srv_phase) = {
                 let var_ctx = make_var_ctx!(self, session, ctx, &req_headers_owned);
                 let mut var_eng = VarEngine::new(snap.router.var_tables(), &var_ctx, &mut ctx.vars);
@@ -1146,18 +1263,24 @@ impl ProxyHttp for NginoraProxy {
                     srv_phase,
                 )
             };
+            if new_uri != pre_uri || new_args != pre_args || srv_phase.restart_location_match {
+                uri_rewritten_by_last = true;
+            }
             ctx.normalized_uri = new_uri;
             ctx.query_args = new_args;
+            ctx.extra_add_headers.extend(srv_phase.extra_add_headers);
+            ctx.extra_proxy_set_headers
+                .extend(srv_phase.extra_proxy_set_headers);
+            if let Some(m) = srv_phase.waf_mode_override {
+                ctx.waf_mode_override = Some(m);
+            }
             if let Some(ret) = srv_phase.return_action {
                 return self.emit_return_action(session, ctx, &snap, ret).await;
             }
             uri_rewritten_by_break = srv_phase.uri_rewritten_by_break;
         }
 
-        // Location matching loop with 10-hop internal redirect guard (`rewrite ... last;` / `try_files`)
-        let mut internal_redirects = 0_u8;
-        let mut named_target: Option<String> = None;
-
+        // Location matching loop with 10-hop internal redirect guard (`rewrite ... last;` / `error_page` / `try_files`)
         let (compiled_loc, route_ext) = loop {
             let loc_id = if let Some(ref named_key) = named_target.take() {
                 let Some(named_match) = compiled_srv.location_router.match_named(named_key) else {
@@ -1206,8 +1329,64 @@ impl ProxyHttp for NginoraProxy {
             };
             ctx.normalized_uri = new_uri;
             ctx.query_args = new_args;
+            ctx.extra_add_headers.extend(loc_phase.extra_add_headers);
+            ctx.extra_proxy_set_headers
+                .extend(loc_phase.extra_proxy_set_headers);
+            if let Some(m) = loc_phase.waf_mode_override {
+                ctx.waf_mode_override = Some(m);
+            }
 
             if let Some(ret) = loc_phase.return_action {
+                // Consult `error_page` for local non-redirect error statuses (`>= 300`, e.g. `return 404;` / `return 418;`)
+                if ret.status >= 300
+                    && ret.location.is_none()
+                    && let Some(ep) = Self::find_matching_error_page(&snap, ctx, ret.status)
+                {
+                    ctx.error_page_handled = true;
+                    let final_code = ep.response_code.unwrap_or(ret.status);
+                    if (ep.target.starts_with("http://") || ep.target.starts_with("https://"))
+                        && let Ok(hv) = HeaderValue::from_str(&ep.target)
+                    {
+                        let redir_code = ep.response_code.unwrap_or(302);
+                        let policy = Self::active_response_policy(&snap, ctx);
+                        let sent = LocalResponseWriter::write_buffered(
+                            session,
+                            redir_code,
+                            Some("text/html"),
+                            &[(header::LOCATION, hv)],
+                            Bytes::new(),
+                            policy,
+                            &|_| None,
+                        )
+                        .await?;
+                        ctx.local_status = Some(redir_code);
+                        ctx.response_bytes_sent = sent as u64;
+                        return Ok(true);
+                    }
+
+                    internal_redirects = internal_redirects.saturating_add(1);
+                    if internal_redirects >= MAX_INTERNAL_REDIRECTS {
+                        return self.emit_local_error(session, ctx, &snap, 500).await;
+                    }
+                    ctx.error_page_status_override = Some(final_code);
+                    if ep.target.starts_with('@') {
+                        named_target = Some(ep.target);
+                    } else {
+                        let (new_p, new_q) = ep
+                            .target
+                            .split_once('?')
+                            .unwrap_or((ep.target.as_str(), ""));
+                        ctx.normalized_uri = new_p.to_owned();
+                        ctx.query_args = new_q.to_owned();
+                        ctx.vars.set_uri(ctx.normalized_uri.clone());
+                        ctx.vars.set_args(ctx.query_args.clone());
+                        ctx.vars.invalidate_memo();
+                        uri_rewritten_by_last = true;
+                        uri_rewritten_by_break = false;
+                    }
+                    continue;
+                }
+
                 return self.emit_return_action(session, ctx, &snap, ret).await;
             }
 
@@ -1216,6 +1395,8 @@ impl ProxyHttp for NginoraProxy {
                 if internal_redirects >= MAX_INTERNAL_REDIRECTS {
                     return self.emit_local_error(session, ctx, &snap, 500).await;
                 }
+                uri_rewritten_by_last = true;
+                uri_rewritten_by_break = false;
                 continue;
             }
 
@@ -1290,12 +1471,58 @@ impl ProxyHttp for NginoraProxy {
             BodyGateDecision::SkipZeroCopy => {}
         }
 
-        // Inspect URI, query, headers, cookies, and any bytes already available in Pingora's
-        // native `get_retry_buffer()` (without EVER calling `read_request_body()` on an `Ok(false)` path!).
-        let early_retry_bytes = session.as_downstream().get_retry_buffer();
-        if early_retry_bytes.is_some() {
-            ctx.body_waf_inspected = true;
+        // Pre-populate Pingora's native `64 KiB` `FixedBuffer` retry buffer when a bounded
+        // (`Content-Length <= 65,536`) inspectable body is present so Stage-2 WAF blocks SQLi/XSS/RCE
+        // BEFORE `upstream_peer` opens any upstream socket (`06-waf-ratelimit-crs.yaml`), while clean
+        // bodies replay automatically from `session.as_downstream().get_retry_buffer()` (`proxy_h1.rs:483`).
+        let mut early_retry_bytes: Option<Bytes> = session.as_downstream().get_retry_buffer();
+        if early_retry_bytes.is_none()
+            && ctx.waf_mode_override != Some(WafMode::Off)
+            && matches!(
+                scoped_gate,
+                BodyGateDecision::InspectPlaintext { .. }
+                    | BodyGateDecision::InspectCompressed { .. }
+            )
+            && declared_cl.is_some_and(|cl| cl > 0 && cl <= PINGORA_RETRY_BUF_LIMIT as u64)
+        {
+            while let Some(chunk) = session.as_downstream_mut().read_request_body().await? {
+                let _ = chunk;
+                if session.as_downstream().retry_buffer_truncated() {
+                    break;
+                }
+            }
+            early_retry_bytes = session.as_downstream().get_retry_buffer();
         }
+
+        let decompressed_early_body: Vec<u8>;
+        let inspect_body_slice: Option<&[u8]> = match (&scoped_gate, &early_retry_bytes) {
+            (BodyGateDecision::InspectPlaintext { buffer_limit, .. }, Some(raw_bytes)) => {
+                ctx.body_waf_inspected = true;
+                if raw_bytes.len() > *buffer_limit {
+                    ctx.waf_body_truncated = true;
+                }
+                Some(
+                    raw_bytes
+                        .get(..(*buffer_limit).min(raw_bytes.len()))
+                        .unwrap_or(raw_bytes),
+                )
+            }
+            (BodyGateDecision::InspectCompressed { buffer_limit, .. }, Some(raw_bytes)) => {
+                ctx.body_waf_inspected = true;
+                match decompress_gzip_bounded(raw_bytes, *buffer_limit, MAX_DECOMPRESSION_RATIO) {
+                    Ok(dec) => {
+                        decompressed_early_body = dec;
+                        Some(decompressed_early_body.as_slice())
+                    }
+                    Err(code) => {
+                        ctx.waf_action = WafAction::Block;
+                        return self.emit_local_error(session, ctx, &snap, code).await;
+                    }
+                }
+            }
+            _ => None,
+        };
+
         let extra_hdr_refs: Vec<(&str, &str)> = req_headers_owned
             .iter()
             .filter(|(k, _)| {
@@ -1330,13 +1557,17 @@ impl ProxyHttp for NginoraProxy {
                     cookies: cookie_ref,
                     extra_headers: &extra_hdr_refs,
                     content_length: declared_cl,
-                    body: early_retry_bytes.as_deref(),
+                    body: inspect_body_slice,
                     body_truncated: ctx.waf_body_truncated,
                 },
             },
         );
 
-        let should_short_circuit = stage2.should_short_circuit();
+        let should_short_circuit = if ctx.waf_mode_override == Some(WafMode::Off) {
+            stage2.action == WafAction::RateLimit
+        } else {
+            stage2.should_short_circuit()
+        };
         let stage2_action_str = stage2.action_str();
         ctx.waf_action = stage2.action;
         ctx.waf_score = stage2.crs.total_score;
@@ -1542,12 +1773,17 @@ impl ProxyHttp for NginoraProxy {
 
         // 2d.3 Upstream Proxy (`proxy_pass` / `grpc_pass`) -> compute target & URI, return `Ok(false)`!
         if let Some(pp) = active_proxy_pass {
+            let effective_raw_uri = if uri_rewritten_by_last {
+                format_rewritten_raw_uri(&ctx.normalized_uri, &ctx.query_args)
+            } else {
+                ctx.raw_request_uri.clone()
+            };
             let (resolved, cache_key) = {
                 let var_ctx = make_var_ctx!(self, session, ctx, &req_headers_owned);
                 let mut var_eng = VarEngine::new(snap.router.var_tables(), &var_ctx, &mut ctx.vars);
                 let resolved = ProxyPassRewriter::rewrite(
                     pp,
-                    &ctx.raw_request_uri,
+                    &effective_raw_uri,
                     &mut var_eng,
                     uri_rewritten_by_break,
                 );
@@ -2066,12 +2302,17 @@ impl ProxyHttp for NginoraProxy {
             && let Some(c_srv) = snap.router.server(sid)
             && let Some(c_loc) = c_srv.location(lid)
         {
+            let extra_proxy_templates = ctx.extra_proxy_set_headers.clone();
             let req_headers_owned = collect_request_headers(session.req_header());
             let var_ctx = make_var_ctx!(self, session, ctx, &req_headers_owned);
             let mut var_eng = VarEngine::new(snap.router.var_tables(), &var_ctx, &mut ctx.vars);
             let mut scratch = BytesMut::with_capacity(64);
 
-            for tmpl in c_loc.proxy_set_headers.iter() {
+            for tmpl in c_loc
+                .proxy_set_headers
+                .iter()
+                .chain(extra_proxy_templates.iter())
+            {
                 match tmpl {
                     HeaderTemplate::Static { name, value, .. } => {
                         if value.is_empty() {
@@ -2219,6 +2460,79 @@ impl ProxyHttp for NginoraProxy {
         let Some(snap) = ctx.snapshot.clone() else {
             return Ok(());
         };
+
+        // Apply `error_page` status override if we entered this upstream via an `error_page` `@named` redirect!
+        if let Some(override_code) = ctx.error_page_status_override
+            && let Ok(sc) = http::StatusCode::from_u16(override_code)
+        {
+            let _ = upstream_response.set_status(sc);
+        }
+
+        // `proxy_intercept_errors on;`: remap upstream `>= 300` status codes matching `error_page`
+        let upstream_code = upstream_response.status.as_u16();
+        if upstream_code >= 300
+            && !ctx.error_page_handled
+            && let Some(sid) = ctx.matched_server
+            && let Some(srv_ext) = snap.server_ext(sid)
+            && let Some(route_ext) = ctx.matched_location.and_then(|lid| srv_ext.route(lid))
+            && route_ext.proxy_intercept_errors
+            && let Some(ep) = Self::find_matching_error_page(&snap, ctx, upstream_code)
+            && let Some(c_srv) = snap.router.server(sid)
+        {
+            let target_loc_id = if ep.target.starts_with('@') {
+                c_srv
+                    .location_router
+                    .match_named(&ep.target)
+                    .map(|m| m.location_id)
+            } else {
+                let (p, _) = ep
+                    .target
+                    .split_once('?')
+                    .unwrap_or((ep.target.as_str(), ""));
+                c_srv
+                    .location_router
+                    .match_location(p)
+                    .map(|m| m.location_id)
+            };
+            if let Some(tid) = target_loc_id
+                && let Some(target_loc) = c_srv.location(tid)
+            {
+                ctx.error_page_handled = true;
+                ctx.matched_location = Some(tid);
+                let final_code = ep.response_code.unwrap_or(upstream_code);
+                let phase = {
+                    let var_ctx = make_var_ctx!(self, session, ctx, &[]);
+                    let mut var_eng =
+                        VarEngine::new(snap.router.var_tables(), &var_ctx, &mut ctx.vars);
+                    target_loc.rewrite_phase.execute(&mut var_eng)
+                };
+                ctx.extra_add_headers.extend(phase.extra_add_headers);
+                if let Some(mut ret) = phase.return_action {
+                    ret.status = if ep.response_code.is_some() {
+                        final_code
+                    } else {
+                        ret.status
+                    };
+                    if let Ok(sc) = http::StatusCode::from_u16(ret.status) {
+                        let _ = upstream_response.set_status(sc);
+                    }
+                    upstream_response.remove_header("transfer-encoding");
+                    upstream_response.remove_header(&header::CONTENT_ENCODING);
+                    if let Some(ref loc_url) = ret.location {
+                        let _ = upstream_response.insert_header(header::LOCATION, loc_url);
+                    }
+                    let new_body = Bytes::from(ret.body.unwrap_or_default());
+                    if !new_body.is_empty() {
+                        let _ = upstream_response
+                            .insert_header(header::CONTENT_TYPE, &snap.config.http.default_type);
+                    }
+                    let _ = upstream_response.set_content_length(new_body.len());
+                    ctx.intercepted_error_active = true;
+                    ctx.intercepted_error_body = Some(new_body);
+                }
+            }
+        }
+
         let policy = Self::active_response_policy(&snap, ctx);
         let cache_hdr = ctx.cache_status.as_header_str();
 
@@ -2255,8 +2569,16 @@ impl ProxyHttp for NginoraProxy {
                     .map(|(_, v)| Cow::Borrowed(v.as_str())),
             },
         );
+        for (k, v) in
+            self.eval_extra_add_headers(session, ctx, &snap, upstream_response.status.as_u16())
+        {
+            let _ = upstream_response.append_header(k, v);
+        }
 
-        if !ctx.unbuffered_stream && upstream_response.status.as_u16() != 101 {
+        if !ctx.unbuffered_stream
+            && !ctx.intercepted_error_active
+            && upstream_response.status.as_u16() != 101
+        {
             let known_cl = upstream_response
                 .headers
                 .get(header::CONTENT_LENGTH)
@@ -2283,6 +2605,15 @@ impl ProxyHttp for NginoraProxy {
         end_of_stream: bool,
         ctx: &mut Self::CTX,
     ) -> PingoraResult<Option<Duration>> {
+        if ctx.intercepted_error_active {
+            if let Some(payload) = ctx.intercepted_error_body.take() {
+                ctx.response_bytes_sent = payload.len() as u64;
+                *body = Some(payload);
+            } else {
+                *body = Some(Bytes::new());
+            }
+            return Ok(None);
+        }
         if let Some(ref mut compressor) = ctx.stream_compressor {
             let raw = body.as_deref().unwrap_or(&[]);
             let encoded = compressor.encode_chunk(raw, end_of_stream);
@@ -2801,6 +3132,33 @@ const fn format_http_version(v: http::Version) -> &'static str {
     } else {
         "HTTP/1.1"
     }
+}
+
+fn format_rewritten_raw_uri(uri: &str, args: &str) -> String {
+    let mut out = String::with_capacity(uri.len() + args.len() + 2);
+    for &b in uri.as_bytes() {
+        if b <= 0x20
+            || b >= 0x7F
+            || matches!(b, b'"' | b'#' | b'<' | b'>' | b'?' | b'`' | b'{' | b'}')
+        {
+            let hi = char::from_digit(u32::from(b >> 4), 16)
+                .unwrap_or('0')
+                .to_ascii_uppercase();
+            let lo = char::from_digit(u32::from(b & 0x0F), 16)
+                .unwrap_or('0')
+                .to_ascii_uppercase();
+            out.push('%');
+            out.push(hi);
+            out.push(lo);
+        } else {
+            out.push(char::from(b));
+        }
+    }
+    if !args.is_empty() {
+        out.push('?');
+        out.push_str(args);
+    }
+    out
 }
 
 fn evaluate_retry_eligibility(session: &Session, ctx: &NginoraCtx, err: &Error) -> bool {

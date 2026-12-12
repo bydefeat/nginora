@@ -950,3 +950,257 @@ async fn proxy_upstream_hooks_cve_2026_2833_upgrade_guard_and_fastcgi() -> TestR
     assert!(prom_text.contains("nginora_http_requests_total"));
     Ok(())
 }
+
+// ============================================================================
+// 6. Conformance Parity Regressions (`inherit`, `rewrite last`, `error_page`,
+//    `proxy_intercept_errors`, and Pre-Upstream WAF Body Blocking)
+// ============================================================================
+
+#[tokio::test]
+async fn conformance_parity_inherit_rewrite_last_error_page_and_pre_upstream_waf() -> TestResult {
+    let conf = r#"
+        worker_processes 1;
+        events { worker_connections 1024; }
+        http {
+            add_header X-Global-Security "nosniff" always;
+
+            waf {
+                mode block;
+                ruleset crs_core;
+                anomaly_threshold 5;
+                inspect_body_limit 64k;
+            }
+
+            server {
+                listen 127.0.0.1:18090 default_server;
+                server_name parity.example.test;
+
+                add_header X-Server-Policy "strict" always inherit;
+
+                location = /merged-local {
+                    add_header X-Local-Tag "short-circuit" always inherit;
+                    return 200 "local-ok";
+                }
+
+                location /safe-if/ {
+                    if ($http_x_canary = "1") {
+                        add_header X-Canary-Hit "true" always inherit;
+                    }
+                    proxy_pass http://127.0.0.1:19090;
+                }
+
+                location /jump/ {
+                    rewrite ^/jump/([a-z0-9]+)/([0-9]+)$ /dest/$1/id-$2 last;
+                    return 500 "unreachable";
+                }
+
+                location /dest/ {
+                    proxy_pass http://127.0.0.1:19090;
+                }
+
+                location /trigger-named {
+                    error_page 418 =200 @named_handler;
+                    return 418;
+                }
+
+                location @named_handler {
+                    proxy_pass http://127.0.0.1:19090;
+                }
+
+                location /missing {
+                    error_page 404 =200 /custom-404;
+                    return 404;
+                }
+
+                location = /custom-404 {
+                    internal;
+                    return 200 "friendly-not-found";
+                }
+
+                location /flaky-service/ {
+                    proxy_intercept_errors on;
+                    error_page 502 =503 /maintenance;
+                    proxy_pass http://127.0.0.1:19090;
+                }
+
+                location = /maintenance {
+                    internal;
+                    return 503 "service-under-maintenance";
+                }
+
+                location /raw-service/ {
+                    error_page 502 =503 /maintenance;
+                    proxy_pass http://127.0.0.1:19090;
+                }
+
+                location /api/ {
+                    proxy_pass http://127.0.0.1:19090;
+                }
+            }
+        }
+    "#;
+
+    let compiled = compile_from_str(conf).map_err(|diags| format!("compile failed: {diags:?}"))?;
+    let telemetry = Arc::new(TelemetryHandle::minimal()?);
+    let engine = ProxyRuntimeEngine::bootstrap(
+        1,
+        &compiled.config,
+        &RuntimeOverlay::default(),
+        Arc::clone(&telemetry),
+        Http01ChallengeMap::new(),
+    )?;
+    let proxy = engine.proxy_for_listener("127.0.0.1:18090", false, false);
+
+    // 1. `add_header ... inherit;` emits each header ONCE (zero triplication)
+    {
+        let (mut sess, mut client) = create_loopback_session(
+            b"GET /merged-local HTTP/1.1\r\nHost: parity.example.test\r\nConnection: close\r\n\r\n",
+        )
+        .await?;
+        let mut ctx = proxy.new_ctx();
+        proxy.early_request_filter(&mut sess, &mut ctx).await?;
+        assert!(proxy.request_filter(&mut sess, &mut ctx).await?);
+        drop(sess);
+        let wire = read_raw_response(&mut client).await?;
+        let global_count = wire
+            .lines()
+            .filter(|l| l.to_ascii_lowercase().starts_with("x-global-security:"))
+            .count();
+        assert_eq!(global_count, 1, "wire={wire}");
+        assert!(wire.contains("x-server-policy: strict\r\n"), "wire={wire}");
+        assert!(
+            wire.contains("x-local-tag: short-circuit\r\n"),
+            "wire={wire}"
+        );
+    }
+
+    // 2. Safe `if` inside location preserves `proxy_pass` and appends `X-Canary-Hit`
+    {
+        let (mut sess, _client) = create_loopback_session(
+            b"GET /safe-if/check HTTP/1.1\r\nHost: parity.example.test\r\nX-Canary: 1\r\n\r\n",
+        )
+        .await?;
+        let mut ctx = proxy.new_ctx();
+        proxy.early_request_filter(&mut sess, &mut ctx).await?;
+        assert!(!proxy.request_filter(&mut sess, &mut ctx).await?);
+        let mut resp = ResponseHeader::build(200, None)?;
+        proxy
+            .response_filter(&mut sess, &mut resp, &mut ctx)
+            .await?;
+        assert_eq!(
+            resp.headers
+                .get("x-canary-hit")
+                .and_then(|v| v.to_str().ok()),
+            Some("true")
+        );
+        assert_eq!(resp.headers.get_all("x-global-security").iter().count(), 1);
+    }
+
+    // 3. `rewrite ... last;` forwards rewritten URI + query args on no-URI `proxy_pass`
+    {
+        let (mut sess, _client) = create_loopback_session(
+            b"GET /jump/orders/77?expand=true HTTP/1.1\r\nHost: parity.example.test\r\n\r\n",
+        )
+        .await?;
+        let mut ctx = proxy.new_ctx();
+        proxy.early_request_filter(&mut sess, &mut ctx).await?;
+        assert!(!proxy.request_filter(&mut sess, &mut ctx).await?);
+        let mut up_req = RequestHeader::build("GET", b"/jump/orders/77?expand=true", None)?;
+        proxy
+            .upstream_request_filter(&mut sess, &mut up_req, &mut ctx)
+            .await?;
+        assert_eq!(up_req.uri.to_string(), "/dest/orders/id-77?expand=true");
+    }
+
+    // 4. `error_page 418 =200 @named_handler` proxies upstream and overrides status to 200,
+    //    and `error_page 404 =200 /custom-404` hits `internal;` location returning 200
+    {
+        let (mut sess, _client) = create_loopback_session(
+            b"GET /trigger-named?via=error_page HTTP/1.1\r\nHost: parity.example.test\r\n\r\n",
+        )
+        .await?;
+        let mut ctx = proxy.new_ctx();
+        proxy.early_request_filter(&mut sess, &mut ctx).await?;
+        assert!(!proxy.request_filter(&mut sess, &mut ctx).await?);
+        let mut up_req = RequestHeader::build("GET", b"/trigger-named?via=error_page", None)?;
+        proxy
+            .upstream_request_filter(&mut sess, &mut up_req, &mut ctx)
+            .await?;
+        assert_eq!(up_req.uri.to_string(), "/trigger-named?via=error_page");
+        let mut resp = ResponseHeader::build(200, None)?;
+        proxy
+            .response_filter(&mut sess, &mut resp, &mut ctx)
+            .await?;
+        assert_eq!(resp.status.as_u16(), 200);
+
+        let (mut m_sess, mut m_client) = create_loopback_session(
+            b"GET /missing HTTP/1.1\r\nHost: parity.example.test\r\nConnection: close\r\n\r\n",
+        )
+        .await?;
+        let mut m_ctx = proxy.new_ctx();
+        proxy.early_request_filter(&mut m_sess, &mut m_ctx).await?;
+        assert!(proxy.request_filter(&mut m_sess, &mut m_ctx).await?);
+        drop(m_sess);
+        let m_wire = read_raw_response(&mut m_client).await?;
+        assert!(m_wire.starts_with("HTTP/1.1 200"), "m_wire={m_wire}");
+        assert!(m_wire.ends_with("friendly-not-found"), "m_wire={m_wire}");
+    }
+
+    // 5. `proxy_intercept_errors on;` remaps upstream 502 -> 503 `"service-under-maintenance"`
+    {
+        let (mut sess, _client) = create_loopback_session(
+            b"GET /flaky-service/status HTTP/1.1\r\nHost: parity.example.test\r\n\r\n",
+        )
+        .await?;
+        let mut ctx = proxy.new_ctx();
+        proxy.early_request_filter(&mut sess, &mut ctx).await?;
+        assert!(!proxy.request_filter(&mut sess, &mut ctx).await?);
+        let mut resp = ResponseHeader::build(502, None)?;
+        proxy
+            .response_filter(&mut sess, &mut resp, &mut ctx)
+            .await?;
+        assert_eq!(resp.status.as_u16(), 503);
+        let mut chunk = Some(bytes::Bytes::from_static(b"raw-upstream-502"));
+        proxy.response_body_filter(&mut sess, &mut chunk, true, &mut ctx)?;
+        assert_eq!(
+            chunk.as_deref(),
+            Some(b"service-under-maintenance".as_slice())
+        );
+    }
+
+    // 6. Pre-upstream WAF body block (`Ok(true)` `403` before `upstream_peer`) & clean JSON replay buffer
+    {
+        let attack_body = r#"{"user":"admin' UNION SELECT password FROM users--"}"#;
+        let raw_attack = format!(
+            "POST /api/login HTTP/1.1\r\nHost: parity.example.test\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{attack_body}",
+            attack_body.len()
+        );
+        let (mut sess, mut client) = create_loopback_session(raw_attack.as_bytes()).await?;
+        let mut ctx = proxy.new_ctx();
+        proxy.early_request_filter(&mut sess, &mut ctx).await?;
+        assert!(
+            proxy.request_filter(&mut sess, &mut ctx).await?,
+            "SQLi JSON body MUST short-circuit with 403 in request_filter BEFORE upstream_peer"
+        );
+        drop(sess);
+        let wire = read_raw_response(&mut client).await?;
+        assert!(wire.starts_with("HTTP/1.1 403"), "wire={wire}");
+
+        let clean_body = r#"{"item":"select_plan_pro","quantity":2}"#;
+        let raw_clean = format!(
+            "POST /api/orders HTTP/1.1\r\nHost: parity.example.test\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{clean_body}",
+            clean_body.len()
+        );
+        let (mut c_sess, _c_client) = create_loopback_session(raw_clean.as_bytes()).await?;
+        let mut c_ctx = proxy.new_ctx();
+        proxy.early_request_filter(&mut c_sess, &mut c_ctx).await?;
+        assert!(!proxy.request_filter(&mut c_sess, &mut c_ctx).await?);
+        let replay = c_sess
+            .as_downstream()
+            .get_retry_buffer()
+            .ok_or("missing retry buffer for clean POST body")?;
+        assert_eq!(replay.as_ref(), clean_body.as_bytes());
+    }
+
+    Ok(())
+}

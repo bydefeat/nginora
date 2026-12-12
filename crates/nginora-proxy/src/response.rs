@@ -242,8 +242,19 @@ pub fn resolve_inherited_headers(
         return parent.to_vec();
     }
     if child.iter().any(|h| h.inherit) {
-        let mut merged = Vec::with_capacity(parent.len() + child.len());
-        merged.extend_from_slice(parent);
+        let mut merged: Vec<HeaderDirective> = parent
+            .iter()
+            .filter(|ph| {
+                if ph.name.eq_ignore_ascii_case("set-cookie") {
+                    !child.contains(ph)
+                } else {
+                    !child
+                        .iter()
+                        .any(|ch| ch.name.eq_ignore_ascii_case(&ph.name))
+                }
+            })
+            .cloned()
+            .collect();
         merged.extend_from_slice(child);
         merged
     } else {

@@ -211,6 +211,8 @@ pub struct CompiledRouteExt {
     pub proxy_ssl: ProxySslConfig,
     /// Compiled `proxy_next_upstream` retry policy.
     pub retry_policy: CompiledRetryPolicy,
+    /// Whether `proxy_intercept_errors on;` remaps upstream `>= 300` statuses through `error_pages`.
+    pub proxy_intercept_errors: bool,
     /// Effective `error_page` mappings.
     pub error_pages: Box<[ErrorPageDirective]>,
     /// Optional `auth_request` subrequest config.
@@ -863,6 +865,7 @@ fn compile_locations_ext_with_ctx(
                 loc.proxy_next_upstream_tries,
                 loc.proxy_next_upstream_timeout,
             ),
+            proxy_intercept_errors: loc.proxy_intercept_errors,
             error_pages: eff_errors.clone().into_boxed_slice(),
             auth_request: loc.auth_request.clone(),
             mirror: loc.mirror.clone(),
