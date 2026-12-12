@@ -1,7 +1,53 @@
 #![forbid(unsafe_code)]
+#![deny(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing
+)]
 
-//! Isolated Control Plane REST/JSON Admin API (`axum` over Unix Domain Socket or mTLS),
-//! RBAC authentication, serialized `MutationQueue`, and immutable audit logging.
+//! Isolated Control Plane REST/JSON Admin API (`axum >= 0.8`) over Unix Domain Socket
+//! (`SO_PEERCRED` / `LOCAL_PEERCRED`, `0660`) and optional mTLS / Bearer TCP listener.
+//!
+//! Exposes all 25 OpenAPI 3.1 endpoints (`docs/api/openapi-admin-v1.yaml`) plus config diff,
+//! overlay inspection, WAF emergency mode, rate-limit zone status, and tamper-evident audit
+//! log verification with RBAC (`viewer`, `operator`, `admin`), constant-time token comparison,
+//! `SecretString` redaction, serialized `MutationQueue`, and zero-blocking `ArcSwap::store`.
 
+pub mod audit;
+pub mod auth;
+pub mod coordinator;
+pub mod error;
+pub mod models;
+pub mod render;
+pub mod routes;
+pub mod server;
+mod sha256;
+
+pub use audit::{AuditEntry, AuditLog, AuditRecordInput, AuditVerification, GENESIS_HASH};
+pub use auth::{
+    ActorIdentity, AuthConfig, BearerTokenSpec, ClientCertIdentity, ConnectionPeer, Role,
+    UnixPeerCredInfo, parse_if_match_epoch,
+};
+pub use coordinator::{
+    ControlPlaneCoordinator, DefaultRuntimeHooks, PeerRuntimeInfo, RuntimeHooks, merge_overlay,
+};
+pub use error::{AdminError, DiagnosticItem, ErrorBody, ErrorEnvelope};
+pub use models::{
+    AcmeRenewResponse, AddUpstreamServerRequest, AuditListResponse, AuditQuery, CachePurgeRequest,
+    CachePurgeResponse, CertListResponse, CertSummary, CertUploadRequest, CidrQuery,
+    ConfigDiffResponse, CreateWafBanRequest, GetConfigQuery, HealthResponse, MutationAck,
+    OverlayResponse, PatchUpstreamServerRequest, PatchWafModeRequest, RateLimitZoneSummary,
+    ReloadConfigQuery, ReloadResponse, RollbackRequest, RouteExplainRequest, RouteExplainResponse,
+    ServerAddrQuery, StatusResponse, UpstreamDetail, UpstreamListResponse, UpstreamServerState,
+    UpstreamSummary, ValidationResponse, WafBanEntry, WafBansListResponse, WafRateLimitsResponse,
+    WafStatusResponse,
+};
 pub use nginora_config::{AdminApiConfig, RuntimeOverlay};
 pub use nginora_proxy::RuntimeSnapshot;
+pub use render::render_config_as_conf;
+pub use routes::build_router;
+pub use server::{
+    AdminBindTarget, AdminServer, AdminServerHandle, IsolatedAdminRuntime,
+    spawn_isolated_admin_runtime,
+};
