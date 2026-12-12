@@ -11,6 +11,11 @@ description = "Top-level integration test and microbenchmark harness for the Ngi
 [lints]
 workspace = true
 
+[[bench]]
+name = "micro_benchmarks"
+path = "benches/micro_benchmarks.rs"
+harness = false
+
 [dev-dependencies]
 arc-swap.workspace = true
 axum.workspace = true
