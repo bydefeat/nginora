@@ -1,0 +1,14 @@
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: nginora
+  namespace: nginora
+  labels:
+    app.kubernetes.io/name: nginora
+    app.kubernetes.io/component: proxy
+spec:
+  minAvailable: 2
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: nginora
+      app.kubernetes.io/component: proxy

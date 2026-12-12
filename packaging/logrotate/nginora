@@ -1,0 +1,15 @@
+/var/log/nginora/*.log /var/log/nginora/*.jsonl {
+    daily
+    missingok
+    rotate 14
+    compress
+    delaycompress
+    notifempty
+    create 0640 nginora adm
+    sharedscripts
+    postrotate
+        if [ -f /run/nginora/nginora.pid ]; then
+            /usr/bin/nginora -s reopen >/dev/null 2>&1 || true
+        fi
+    endscript
+}

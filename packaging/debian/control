@@ -1,0 +1,33 @@
+Source: nginora
+Section: httpd
+Priority: optional
+Maintainer: Nginora Maintainers <maintainers@nginora.io>
+Build-Depends:
+ debhelper-compat (= 13),
+ cargo (>= 1.85),
+ rustc (>= 1.85),
+ pkg-config,
+ libssl-dev,
+ cmake,
+ clang,
+ perl
+Standards-Version: 4.6.2
+Homepage: https://github.com/nginora/nginora
+Vcs-Git: https://github.com/nginora/nginora.git
+Vcs-Browser: https://github.com/nginora/nginora
+Rules-Requires-Root: no
+
+Package: nginora
+Architecture: any
+Depends: ${shlibs:Depends}, ${misc:Depends}, adduser, ca-certificates
+Recommends: logrotate
+Description: High-performance Pingora reverse proxy, API gateway, and WAF
+ Nginora is a memory-safe, production-grade reverse proxy, API gateway, and
+ Web Application Firewall built on Cloudflare Pingora with a native Nginx
+ .conf configuration shell.
+ .
+ Features include dual-tier zero-downtime hot reload (lock-free ArcSwap soft
+ reloads and Pingora SCM_RIGHTS FD-handoff binary upgrades), built-in ACME
+ automated TLS, active upstream health checks, dynamic TTL-aware DNS, native
+ Rust WAF with GCRA rate limiting, FastCGI, and Prometheus/OpenTelemetry
+ observability.

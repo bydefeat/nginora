@@ -1,0 +1,23 @@
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: nginora
+  namespace: nginora
+  labels:
+    app.kubernetes.io/name: nginora
+    app.kubernetes.io/component: proxy
+    release: kube-prometheus-stack
+spec:
+  namespaceSelector:
+    matchNames:
+      - nginora
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: nginora
+      app.kubernetes.io/component: proxy
+  endpoints:
+    - port: metrics
+      path: /metrics
+      interval: 15s
+      scrapeTimeout: 10s
+      honorLabels: true

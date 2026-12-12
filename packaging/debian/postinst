@@ -1,0 +1,66 @@
+#!/bin/sh
+set -e
+
+case "$1" in
+    configure)
+        if ! getent group nginora >/dev/null 2>&1; then
+            addgroup --system --quiet nginora
+        fi
+
+        if ! getent group nginora-admin >/dev/null 2>&1; then
+            addgroup --system --quiet nginora-admin
+        fi
+
+        if ! getent passwd nginora >/dev/null 2>&1; then
+            adduser --system --quiet --ingroup nginora \
+                --home /var/lib/nginora --no-create-home \
+                --shell /usr/sbin/nologin \
+                --gecos "Nginora Reverse Proxy, API Gateway & WAF" \
+                nginora
+        fi
+
+        if ! id -nG nginora 2>/dev/null | grep -qw nginora-admin; then
+            usermod -aG nginora-admin nginora
+        fi
+
+        # Provision FHS runtime, state, and log directories with least-privilege modes
+        install -d -o nginora -g nginora -m 0755 /run/nginora
+        install -d -o nginora -g nginora -m 0700 /var/lib/nginora
+        install -d -o nginora -g nginora -m 0700 /var/lib/nginora/acme
+        install -d -o nginora -g adm     -m 0750 /var/log/nginora
+
+        if [ -d /etc/nginora ]; then
+            chown root:nginora /etc/nginora
+            chmod 0750 /etc/nginora
+        fi
+
+        if [ -f /etc/nginora/nginora.conf ]; then
+            chown root:nginora /etc/nginora/nginora.conf
+            chmod 0640 /etc/nginora/nginora.conf
+        fi
+
+        if command -v systemd-tmpfiles >/dev/null 2>&1; then
+            systemd-tmpfiles --create /usr/lib/tmpfiles.d/nginora.conf >/dev/null 2>&1 || true
+        fi
+
+        # On package upgrade, validate config and trigger Tier-2 zero-downtime upgrade
+        # instead of hard-restarting the running daemon.
+        if [ -n "$2" ] && [ -f /run/nginora/nginora.pid ]; then
+            if /usr/bin/nginora -t -q -c /etc/nginora/nginora.conf; then
+                /usr/bin/nginora -s upgrade -c /etc/nginora/nginora.conf || true
+            else
+                echo "nginora: config validation failed; skipping automatic Tier-2 upgrade" >&2
+            fi
+        fi
+        ;;
+    abort-upgrade|abort-remove|abort-deconfigure)
+        ;;
+    *)
+        echo "postinst called with unknown argument '$1'" >&2
+        exit 1
+        ;;
+esac
+
+#DEBHELPER#
+
+exit 0

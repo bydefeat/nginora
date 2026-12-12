@@ -1,0 +1,117 @@
+# OpenTelemetry Collector Configuration for Nginora
+# Receives OTLP/HTTP JSON traces emitted by nginora-telemetry (W3C traceparent / tracestate)
+# and optionally scrapes Nginora's Prometheus /metrics endpoint.
+
+extensions:
+  health_check:
+    endpoint: 0.0.0.0:13133
+  pprof:
+    endpoint: 127.0.0.1:1777
+  zpages:
+    endpoint: 127.0.0.1:55679
+
+receivers:
+  otlp:
+    protocols:
+      # Primary receiver for Nginora's lightweight OTLP/HTTP JSON exporter (/v1/traces)
+      # Preserves W3C traceparent & tracestate context headers end-to-end.
+      http:
+        endpoint: 0.0.0.0:4318
+        include_metadata: true
+      # Optional OTLP/gRPC receiver for downstream/upstream services
+      grpc:
+        endpoint: 0.0.0.0:4317
+
+  prometheus:
+    config:
+      scrape_configs:
+        - job_name: nginora
+          scrape_interval: 15s
+          metrics_path: /metrics
+          static_configs:
+            - targets:
+                - "nginora:9100"
+
+processors:
+  memory_limiter:
+    check_interval: 1s
+    limit_mib: 512
+    spike_limit_mib: 128
+
+  batch:
+    send_batch_size: 2048
+    send_batch_max_size: 4096
+    timeout: 2s
+
+  resource:
+    attributes:
+      - key: deployment.environment
+        value: production
+        action: insert
+      - key: service.namespace
+        value: edge-proxy
+        action: insert
+
+  attributes/w3c_context:
+    actions:
+      - key: http.propagation.format
+        value: w3c-tracecontext
+        action: upsert
+
+exporters:
+  otlphttp/traces:
+    endpoint: "http://tempo.monitoring.svc.cluster.local:4318"
+    compression: gzip
+    headers:
+      X-Scope-OrgID: nginora
+    retry_on_failure:
+      enabled: true
+      initial_interval: 5s
+      max_interval: 30s
+      max_elapsed_time: 300s
+    sending_queue:
+      enabled: true
+      num_consumers: 4
+      queue_size: 5000
+
+  prometheusremotewrite:
+    endpoint: "http://prometheus.monitoring.svc.cluster.local:9090/api/v1/write"
+    resource_to_telemetry_conversion:
+      enabled: true
+
+  debug:
+    verbosity: basic
+
+service:
+  extensions:
+    - health_check
+    - pprof
+    - zpages
+
+  telemetry:
+    logs:
+      level: info
+    metrics:
+      address: 0.0.0.0:8888
+
+  pipelines:
+    traces:
+      receivers:
+        - otlp
+      processors:
+        - memory_limiter
+        - resource
+        - attributes/w3c_context
+        - batch
+      exporters:
+        - otlphttp/traces
+
+    metrics:
+      receivers:
+        - prometheus
+      processors:
+        - memory_limiter
+        - resource
+        - batch
+      exporters:
+        - prometheusremotewrite

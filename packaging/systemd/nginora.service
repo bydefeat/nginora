@@ -1,0 +1,65 @@
+[Unit]
+Description=Nginora — High-Performance Pingora Reverse Proxy, API Gateway & WAF
+Documentation=https://github.com/nginora/nginora
+After=network-online.target remote-fs.target nss-lookup.target
+Wants=network-online.target
+
+[Service]
+Type=notify
+NotifyAccess=all
+User=nginora
+Group=nginora
+SupplementaryGroups=nginora-admin
+PIDFile=/run/nginora/nginora.pid
+RuntimeDirectory=nginora
+RuntimeDirectoryMode=0755
+StateDirectory=nginora
+StateDirectoryMode=0700
+LogsDirectory=nginora
+LogsDirectoryMode=0750
+ConfigurationDirectory=nginora
+ConfigurationDirectoryMode=0750
+
+# Pre-flight validation prevents bad configs from taking down the service
+ExecStartPre=/usr/bin/nginora -t -q -c /etc/nginora/nginora.conf
+ExecStart=/usr/bin/nginora -c /etc/nginora/nginora.conf -g "daemon off;"
+
+# Tier-1 Zero-Downtime Soft Reload (ArcSwap) via pre-validated Admin API / SIGHUP
+ExecReload=/usr/bin/nginora -s reload -c /etc/nginora/nginora.conf
+
+# Graceful shutdown drains active connections cleanly up to graceful_shutdown_timeout_seconds (300s)
+KillMode=mixed
+KillSignal=SIGQUIT
+TimeoutStartSec=30s
+TimeoutStopSec=310s
+Restart=on-failure
+RestartSec=2s
+
+# High-concurrency limits
+LimitNOFILE=1048576
+LimitNPROC=65536
+TasksMax=infinity
+
+# Least-privilege Linux sandboxing
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+SystemCallArchitectures=native
+ReadWritePaths=/run/nginora /var/lib/nginora /var/log/nginora
+
+[Install]
+WantedBy=multi-user.target

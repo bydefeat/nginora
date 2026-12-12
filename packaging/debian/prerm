@@ -1,0 +1,26 @@
+#!/bin/sh
+set -e
+
+case "$1" in
+    remove|deconfigure)
+        if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
+            if systemctl is-active --quiet nginora.service; then
+                systemctl stop nginora.service || true
+            fi
+        elif [ -f /run/nginora/nginora.pid ]; then
+            /usr/bin/nginora -s quit || true
+        fi
+        ;;
+    upgrade|failed-upgrade)
+        # Never stop the running daemon during package upgrade;
+        # postinst performs a Tier-2 zero-downtime FD-handoff upgrade.
+        ;;
+    *)
+        echo "prerm called with unknown argument '$1'" >&2
+        exit 1
+        ;;
+esac
+
+#DEBHELPER#
+
+exit 0

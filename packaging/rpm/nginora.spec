@@ -1,0 +1,110 @@
+Name:           nginora
+Version:        0.1.0
+Release:        1%{?dist}
+Summary:        High-performance Pingora reverse proxy, API gateway, and WAF
+
+License:        Apache-2.0
+URL:            https://github.com/nginora/nginora
+Source0:        %{name}-%{version}.tar.gz
+
+BuildRequires:  cargo >= 1.85
+BuildRequires:  rustc >= 1.85
+BuildRequires:  pkgconf-pkg-config
+BuildRequires:  openssl-devel
+BuildRequires:  cmake
+BuildRequires:  clang
+BuildRequires:  perl
+BuildRequires:  systemd-rpm-macros
+
+Requires:       ca-certificates
+Requires(pre):  shadow-utils
+Recommends:     logrotate
+%{?systemd_requires}
+
+%description
+Nginora is a memory-safe, production-grade reverse proxy, API gateway, and
+Web Application Firewall built on Cloudflare Pingora with a native Nginx
+.conf configuration shell.
+
+Features include dual-tier zero-downtime hot reload (lock-free ArcSwap soft
+reloads and Pingora SCM_RIGHTS FD-handoff binary upgrades), built-in ACME
+automated TLS, active upstream health checks, dynamic TTL-aware DNS, native
+Rust WAF with GCRA rate limiting, FastCGI, and Prometheus/OpenTelemetry
+observability.
+
+%prep
+%autosetup -n %{name}-%{version}
+
+%build
+cargo build --release --locked --bin nginora --features openssl-vendored
+
+%install
+install -D -m 0755 target/release/nginora \
+    %{buildroot}%{_bindir}/nginora
+install -D -m 0644 packaging/systemd/nginora.service \
+    %{buildroot}%{_unitdir}/nginora.service
+install -D -m 0644 packaging/systemd/nginora.sysusers \
+    %{buildroot}%{_sysusersdir}/nginora.conf
+install -D -m 0644 packaging/systemd/nginora.tmpfiles \
+    %{buildroot}%{_tmpfilesdir}/nginora.conf
+install -D -m 0644 packaging/logrotate/nginora \
+    %{buildroot}%{_sysconfdir}/logrotate.d/nginora
+
+install -d -m 0750 %{buildroot}%{_sysconfdir}/nginora/conf.d
+install -D -m 0640 examples/nginora.conf \
+    %{buildroot}%{_sysconfdir}/nginora/nginora.conf
+
+install -d -m 0700 %{buildroot}%{_sharedstatedir}/nginora/acme
+install -d -m 0750 %{buildroot}%{_localstatedir}/log/nginora
+
+%pre
+getent group nginora >/dev/null || groupadd -r nginora
+getent group nginora-admin >/dev/null || groupadd -r nginora-admin
+getent passwd nginora >/dev/null || \
+    useradd -r -g nginora -G nginora-admin -d %{_sharedstatedir}/nginora \
+    -s /sbin/nologin -c "Nginora Reverse Proxy, API Gateway & WAF" nginora
+if ! id -nG nginora 2>/dev/null | grep -qw nginora-admin; then
+    usermod -aG nginora-admin nginora
+fi
+exit 0
+
+%post
+%systemd_post nginora.service
+%tmpfiles_create %{_tmpfilesdir}/nginora.conf
+# On package upgrade ($1 >= 2), perform Tier-2 zero-downtime upgrade
+if [ "$1" -ge 2 ] && [ -f /run/nginora/nginora.pid ]; then
+    if %{_bindir}/nginora -t -q -c %{_sysconfdir}/nginora/nginora.conf; then
+        %{_bindir}/nginora -s upgrade -c %{_sysconfdir}/nginora/nginora.conf || :
+    else
+        echo "nginora: config validation failed; skipping automatic Tier-2 upgrade" >&2
+    fi
+fi
+
+%preun
+# Stop only on final uninstall ($1 == 0), never on package upgrade
+%systemd_preun nginora.service
+
+%postun
+# Do not hard-restart on upgrade; %post handles Tier-2 zero-downtime upgrade
+if [ "$1" -eq 0 ]; then
+    %systemd_postun nginora.service
+fi
+
+%files
+%license LICENSE
+%doc README.md
+%attr(0755,root,root) %{_bindir}/nginora
+%attr(0644,root,root) %{_unitdir}/nginora.service
+%attr(0644,root,root) %{_sysusersdir}/nginora.conf
+%attr(0644,root,root) %{_tmpfilesdir}/nginora.conf
+%config(noreplace) %attr(0644,root,root) %{_sysconfdir}/logrotate.d/nginora
+%dir %attr(0750,root,nginora) %{_sysconfdir}/nginora
+%dir %attr(0750,root,nginora) %{_sysconfdir}/nginora/conf.d
+%config(noreplace) %attr(0640,root,nginora) %{_sysconfdir}/nginora/nginora.conf
+%dir %attr(0700,nginora,nginora) %{_sharedstatedir}/nginora
+%dir %attr(0700,nginora,nginora) %{_sharedstatedir}/nginora/acme
+%dir %attr(0750,nginora,adm) %{_localstatedir}/log/nginora
+
+%changelog
+* Sun Dec 13 2026 Nginora Maintainers <maintainers@nginora.io> - 0.1.0-1
+- Initial Nginora production RPM package with hardened systemd unit and Tier-2 upgrade support

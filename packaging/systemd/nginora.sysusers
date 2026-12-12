@@ -1,0 +1,5 @@
+#Type Name          ID  GECOS                                          Home directory   Shell
+g     nginora       -
+g     nginora-admin -
+u     nginora       -   "Nginora Reverse Proxy, API Gateway & WAF"     /var/lib/nginora /usr/sbin/nologin
+m     nginora       nginora-admin

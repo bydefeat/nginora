@@ -1,0 +1,31 @@
+#!/usr/bin/make -f
+
+export DH_VERBOSE = 1
+export CARGO_HOME = $(CURDIR)/debian/.cargo
+
+%:
+	dh $@
+
+override_dh_auto_build:
+	cargo build --release --locked --bin nginora --features openssl-vendored
+
+override_dh_auto_install:
+	install -D -m 0755 target/release/nginora \
+		debian/nginora/usr/bin/nginora
+	install -D -m 0644 packaging/systemd/nginora.service \
+		debian/nginora/lib/systemd/system/nginora.service
+	install -D -m 0644 packaging/systemd/nginora.sysusers \
+		debian/nginora/usr/lib/sysusers.d/nginora.conf
+	install -D -m 0644 packaging/systemd/nginora.tmpfiles \
+		debian/nginora/usr/lib/tmpfiles.d/nginora.conf
+	install -D -m 0644 packaging/logrotate/nginora \
+		debian/nginora/etc/logrotate.d/nginora
+	install -d -m 0750 debian/nginora/etc/nginora/conf.d
+	install -D -m 0640 examples/nginora.conf \
+		debian/nginora/etc/nginora/nginora.conf
+
+override_dh_auto_test:
+	# Tests are executed in dedicated CI verification gates
+
+override_dh_installsystemd:
+	dh_installsystemd --no-restart-on-upgrade

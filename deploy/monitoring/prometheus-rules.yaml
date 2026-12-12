@@ -1,0 +1,274 @@
+# Prometheus Recording & Alerting Rules for Nginora
+# Reference: docs/OPERATIONS_AND_DEPLOYMENT.md §3.1-3.2 & crates/nginora-telemetry/src/metrics.rs
+# Validate with: promtool check rules deploy/monitoring/prometheus-rules.yaml
+
+groups:
+  - name: nginora.recording
+    interval: 15s
+    rules:
+      - record: nginora:http_requests:rate5m
+        expr: sum by (server) (rate(nginora_http_requests_total[5m]))
+
+      - record: nginora:http_requests_5xx_ratio:rate5m
+        expr: >
+          sum by (server) (rate(nginora_http_requests_total{status_class="5xx"}[5m]))
+          /
+          clamp_min(sum by (server) (rate(nginora_http_requests_total[5m])), 1e-9)
+
+      - record: nginora:http_requests_5xx_ratio:rate30m
+        expr: >
+          sum by (server) (rate(nginora_http_requests_total{status_class="5xx"}[30m]))
+          /
+          clamp_min(sum by (server) (rate(nginora_http_requests_total[30m])), 1e-9)
+
+      - record: nginora:http_requests_5xx_ratio:rate1h
+        expr: >
+          sum by (server) (rate(nginora_http_requests_total{status_class="5xx"}[1h]))
+          /
+          clamp_min(sum by (server) (rate(nginora_http_requests_total[1h])), 1e-9)
+
+      - record: nginora:http_requests_5xx_ratio:rate6h
+        expr: >
+          sum by (server) (rate(nginora_http_requests_total{status_class="5xx"}[6h]))
+          /
+          clamp_min(sum by (server) (rate(nginora_http_requests_total[6h])), 1e-9)
+
+      - record: nginora:http_request_duration_seconds:p99_5m
+        expr: >
+          histogram_quantile(
+            0.99,
+            sum by (le, server) (rate(nginora_http_request_duration_seconds_bucket[5m]))
+          )
+
+      - record: nginora:upstream_request_duration_seconds:p99_5m
+        expr: >
+          histogram_quantile(
+            0.99,
+            sum by (le, upstream) (rate(nginora_upstream_request_duration_seconds_bucket[5m]))
+          )
+
+      - record: nginora:cache_hit_ratio:rate5m
+        expr: >
+          sum by (zone) (rate(nginora_cache_requests_total{status="HIT"}[5m]))
+          /
+          clamp_min(sum by (zone) (rate(nginora_cache_requests_total[5m])), 1e-9)
+
+  - name: nginora.slo
+    interval: 15s
+    rules:
+      # Multi-window multi-burn-rate SLO alerts (99.9% availability target => 0.001 error budget)
+      - alert: NginoraHigh5xxBurnRateCritical
+        expr: >
+          (
+            nginora:http_requests_5xx_ratio:rate5m > (14.4 * 0.001)
+            and
+            nginora:http_requests_5xx_ratio:rate1h > (14.4 * 0.001)
+          )
+          and nginora:http_requests:rate5m > 1
+        for: 2m
+        labels:
+          severity: critical
+          component: proxy
+          slo: availability
+        annotations:
+          summary: "Nginora fast 5xx error budget burn on {{ $labels.server }}"
+          description: "Server {{ $labels.server }} 5xx ratio is {{ $value | humanizePercentage }} (14.4x burn rate against 99.9% SLO)."
+          runbook: "docs/OPERATIONS_AND_DEPLOYMENT.md#runbook-1--sudden-502--503-spike"
+
+      - alert: NginoraHigh5xxBurnRateWarning
+        expr: >
+          (
+            nginora:http_requests_5xx_ratio:rate30m > (6 * 0.001)
+            and
+            nginora:http_requests_5xx_ratio:rate6h > (6 * 0.001)
+          )
+          and nginora:http_requests:rate5m > 1
+        for: 15m
+        labels:
+          severity: warning
+          component: proxy
+          slo: availability
+        annotations:
+          summary: "Nginora elevated 5xx error budget burn on {{ $labels.server }}"
+          description: "Server {{ $labels.server }} sustained 6x 5xx burn rate over 30m and 6h windows ({{ $value | humanizePercentage }})."
+          runbook: "docs/OPERATIONS_AND_DEPLOYMENT.md#runbook-1--sudden-502--503-spike"
+
+      # Baseline High 5xx Ratio alert from docs/OPERATIONS_AND_DEPLOYMENT.md §3.2
+      - alert: NginoraHigh5xxRatio
+        expr: >
+          (
+            sum(rate(nginora_http_requests_total{status_class="5xx"}[5m]))
+            /
+            clamp_min(sum(rate(nginora_http_requests_total[5m])), 1e-9)
+          ) > 0.01
+        for: 2m
+        labels:
+          severity: critical
+          component: proxy
+        annotations:
+          summary: "Nginora global 5xx ratio exceeded 1%"
+          description: "Global HTTP 5xx ratio is {{ $value | humanizePercentage }} over the last 5m."
+          runbook: "docs/OPERATIONS_AND_DEPLOYMENT.md#runbook-1--sudden-502--503-spike"
+
+      - alert: NginoraHighLatencyP99Warning
+        expr: nginora:http_request_duration_seconds:p99_5m > 0.30
+        for: 5m
+        labels:
+          severity: warning
+          component: proxy
+          slo: latency
+        annotations:
+          summary: "Nginora P99 request latency elevated on {{ $labels.server }}"
+          description: "End-to-end P99 latency on {{ $labels.server }} is {{ $value | humanizeDuration }} (threshold 300ms)."
+
+      - alert: NginoraHighLatencyP99Critical
+        expr: nginora:http_request_duration_seconds:p99_5m > 1.0
+        for: 5m
+        labels:
+          severity: critical
+          component: proxy
+          slo: latency
+        annotations:
+          summary: "Nginora P99 request latency critical on {{ $labels.server }}"
+          description: "End-to-end P99 latency on {{ $labels.server }} is {{ $value | humanizeDuration }} (threshold 1s)."
+
+  - name: nginora.upstreams
+    interval: 15s
+    rules:
+      - alert: NginoraAllUpstreamPeersUnhealthy
+        expr: sum by (upstream) (nginora_upstream_health_status) == 0
+        for: 30s
+        labels:
+          severity: critical
+          component: upstream
+        annotations:
+          summary: "All peers in upstream {{ $labels.upstream }} are unhealthy"
+          description: "Upstream cluster {{ $labels.upstream }} has zero healthy or draining peers for 30s."
+          runbook: "docs/OPERATIONS_AND_DEPLOYMENT.md#runbook-1--sudden-502--503-spike"
+
+      - alert: NginoraUpstreamPeerUnhealthy
+        expr: nginora_upstream_health_status == 0
+        for: 2m
+        labels:
+          severity: warning
+          component: upstream
+        annotations:
+          summary: "Upstream peer {{ $labels.server }} in {{ $labels.upstream }} is unhealthy"
+          description: "Active or passive health checks marked {{ $labels.server }} ({{ $labels.upstream }}) unhealthy for >2m."
+          runbook: "docs/OPERATIONS_AND_DEPLOYMENT.md#runbook-1--sudden-502--503-spike"
+
+      - alert: NginoraDnsLookupErrors
+        expr: increase(nginora_dns_lookup_errors_total[5m]) > 0
+        for: 1m
+        labels:
+          severity: warning
+          component: upstream
+        annotations:
+          summary: "Dynamic DNS lookup errors for upstream {{ $labels.upstream }}"
+          description: "Nginora recorded {{ $value }} DNS refresh failures for upstream {{ $labels.upstream }} in the last 5m."
+          runbook: "docs/OPERATIONS_AND_DEPLOYMENT.md#runbook-1--sudden-502--503-spike"
+
+  - name: nginora.config_and_ops
+    interval: 15s
+    rules:
+      - alert: NginoraConfigReloadFailed
+        expr: increase(nginora_config_reload_total{result="err"}[5m]) > 0
+        for: 0m
+        labels:
+          severity: warning
+          component: config
+        annotations:
+          summary: "Nginora configuration reload failed ({{ $labels.tier }})"
+          description: "Reload attempt on {{ $labels.instance }} (tier={{ $labels.tier }}) failed validation or cert load. Active snapshot remains unchanged."
+          runbook: "docs/OPERATIONS_AND_DEPLOYMENT.md#runbook-2--bad-config-pushed--rollback-required"
+
+      - alert: NginoraAccessLogDropped
+        expr: increase(nginora_access_log_dropped_total[5m]) > 0
+        for: 1m
+        labels:
+          severity: warning
+          component: telemetry
+        annotations:
+          summary: "Nginora access log backpressure on {{ $labels.instance }}"
+          description: "{{ $value }} access log lines were dropped in the last 5m due to slow disk I/O."
+
+      - alert: NginoraMirrorRequestsDropped
+        expr: increase(nginora_mirror_dropped_total[5m]) > 100
+        for: 2m
+        labels:
+          severity: warning
+          component: proxy
+        annotations:
+          summary: "Shadow mirror {{ $labels.mirror }} dropping requests"
+          description: "{{ $value }} mirrored requests for {{ $labels.mirror }} were dropped in 5m due to shadow backend congestion."
+
+  - name: nginora.security
+    interval: 15s
+    rules:
+      - alert: NginoraWafAttackSpike
+        expr: sum by (action, category) (rate(nginora_waf_events_total{action=~"block|challenge"}[5m])) > 25
+        for: 2m
+        labels:
+          severity: warning
+          component: security
+        annotations:
+          summary: "WAF {{ $labels.action }} spike for category {{ $labels.category }}"
+          description: "WAF is triggering {{ $value | humanize }} {{ $labels.action }}/s for category {{ $labels.category }}."
+          runbook: "docs/OPERATIONS_AND_DEPLOYMENT.md#runbook-3--active-l7-ddos--credential-stuffing-attack"
+
+      - alert: NginoraWafBodyTruncatedSpike
+        expr: sum by (server, location) (increase(nginora_waf_body_truncated_total[5m])) > 50
+        for: 2m
+        labels:
+          severity: warning
+          component: security
+        annotations:
+          summary: "Frequent WAF request body truncations on {{ $labels.server }} {{ $labels.location }}"
+          description: "{{ $value }} inspectable request bodies exceeded inspect_body_limit in 5m; review on_body_limit policy."
+
+      - alert: NginoraRateLimitRejectionSpike
+        expr: sum by (zone) (rate(nginora_ratelimit_rejections_total[5m])) > 50
+        for: 2m
+        labels:
+          severity: warning
+          component: security
+        annotations:
+          summary: "High rate-limit rejections in zone {{ $labels.zone }}"
+          description: "Zone {{ $labels.zone }} is rejecting {{ $value | humanize }} req/s over the last 5m."
+          runbook: "docs/OPERATIONS_AND_DEPLOYMENT.md#runbook-3--active-l7-ddos--credential-stuffing-attack"
+
+  - name: nginora.tls_acme
+    interval: 60s
+    rules:
+      - alert: NginoraTlsCertExpiringSoon
+        expr: (nginora_tls_cert_expiry_timestamp_seconds - time()) < 14 * 86400
+        for: 10m
+        labels:
+          severity: warning
+          component: tls
+        annotations:
+          summary: "TLS certificate for {{ $labels.domain }} expires in < 14 days"
+          description: "Certificate for {{ $labels.domain }} expires in {{ $value | humanizeDuration }}."
+          runbook: "docs/OPERATIONS_AND_DEPLOYMENT.md#runbook-4--acme-certificate-renewal-failure"
+
+      - alert: NginoraTlsCertExpiryCritical
+        expr: (nginora_tls_cert_expiry_timestamp_seconds - time()) < 5 * 86400
+        for: 5m
+        labels:
+          severity: critical
+          component: tls
+        annotations:
+          summary: "TLS certificate for {{ $labels.domain }} expires in < 5 days"
+          description: "Certificate for {{ $labels.domain }} expires in {{ $value | humanizeDuration }}. Immediate renewal or manual upload required."
+          runbook: "docs/OPERATIONS_AND_DEPLOYMENT.md#runbook-4--acme-certificate-renewal-failure"
+
+      - alert: NginoraAcmeRenewalError
+        expr: increase(nginora_acme_renewal_errors_total[1h]) > 0
+        for: 0m
+        labels:
+          severity: warning
+          component: tls
+        annotations:
+          summary: "ACME renewal error for {{ $labels.domain }} ({{ $labels.challenge }})"
+          description: "{{ $value }} ACME issuance/renewal failures occurred for {{ $labels.domain }} using {{ $labels.challenge }} in the last 1h."
+          runbook: "docs/OPERATIONS_AND_DEPLOYMENT.md#runbook-4--acme-certificate-renewal-failure"
