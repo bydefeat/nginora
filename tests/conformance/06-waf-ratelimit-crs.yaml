@@ -57,7 +57,7 @@ nginx_conf: |
           location = /rate-limited {
               waf { mode off; }
               limit_req zone=tight_rl burst=1 nodelay;
-              return 200 "allowed";
+              proxy_pass http://{{upstream.waf_up.addr}};
           }
       }
   }
@@ -139,7 +139,9 @@ cases:
       raw_uri: /rate-limited
     expect:
       status: 200
-      body_exact: "allowed"
+      upstream_received:
+        upstream: waf_up
+        raw_uri: /rate-limited
 
   - id: rate-limit-allows-single-burst-token
     request:
@@ -148,7 +150,9 @@ cases:
       raw_uri: /rate-limited
     expect:
       status: 200
-      body_exact: "allowed"
+      upstream_received:
+        upstream: waf_up
+        raw_uri: /rate-limited
 
   - id: rate-limit-rejects-excess-with-429-and-always-headers
     request:
