@@ -769,12 +769,14 @@ fn cli_global_directives_prefix_geo_split_clients_and_nested_locations() -> Test
 
             server {
                 listen 8080;
+                proxy_intercept_errors on;
                 location /app/ {
                     proxy_cache disk_cache;
                     proxy_cache_valid 200 302 10m;
                     proxy_set_header X-App 1 inherit;
                     location /app/admin/ {
                         internal;
+                        proxy_intercept_errors off;
                         if ($internal_net != 1) {
                             return 403;
                         }
@@ -803,9 +805,11 @@ fn cli_global_directives_prefix_geo_split_clients_and_nested_locations() -> Test
     assert_eq!(cfg.http.split_clients.len(), 1);
     let srv = cfg.http.servers.first().ok_or("srv")?;
     let loc = srv.locations.first().ok_or("loc")?;
+    assert!(loc.proxy_intercept_errors);
     assert_eq!(loc.proxy_set_headers.len(), 2);
     let nested = loc.nested_locations.first().ok_or("nested")?;
     assert!(nested.internal);
+    assert!(!nested.proxy_intercept_errors);
     assert_eq!(nested.proxy_set_headers.len(), 2);
     Ok(())
 }

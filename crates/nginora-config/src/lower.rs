@@ -85,6 +85,7 @@ struct InheritedProps {
     proxy_read_timeout: Option<DurationSpec>,
     proxy_send_timeout: Option<DurationSpec>,
     proxy_buffering: Option<bool>,
+    proxy_intercept_errors: bool,
     proxy_next_upstream: Vec<String>,
     proxy_next_upstream_tries: Option<u32>,
     proxy_next_upstream_timeout: Option<DurationSpec>,
@@ -1826,6 +1827,7 @@ impl<'a> LoweringEngine<'a> {
             proxy_read_timeout: parent.proxy_read_timeout,
             proxy_send_timeout: parent.proxy_send_timeout,
             proxy_buffering: parent.proxy_buffering,
+            proxy_intercept_errors: parent.proxy_intercept_errors,
             proxy_next_upstream: parent.proxy_next_upstream.clone(),
             proxy_next_upstream_tries: parent.proxy_next_upstream_tries,
             proxy_next_upstream_timeout: parent.proxy_next_upstream_timeout,
@@ -1989,6 +1991,12 @@ impl<'a> LoweringEngine<'a> {
                     if let Some(v) = self.parse_bool_directive(stmt) {
                         loc.proxy_buffering = Some(v);
                         local_inherited.proxy_buffering = Some(v);
+                    }
+                }
+                "proxy_intercept_errors" => {
+                    if let Some(v) = self.parse_bool_directive(stmt) {
+                        loc.proxy_intercept_errors = v;
+                        local_inherited.proxy_intercept_errors = v;
                     }
                 }
                 "proxy_next_upstream" => {
@@ -3547,6 +3555,11 @@ impl<'a> LoweringEngine<'a> {
                     props.proxy_buffering = Some(v);
                 }
             }
+            "proxy_intercept_errors" => {
+                if let Some(v) = self.parse_bool_directive(stmt) {
+                    props.proxy_intercept_errors = v;
+                }
+            }
             "proxy_next_upstream" => {
                 if let Some(conds) = self.parse_proxy_next_upstream(stmt) {
                     props.proxy_next_upstream = conds;
@@ -4978,6 +4991,7 @@ fn is_inheritable_location_directive(name: &str) -> bool {
                 | "proxy_read_timeout"
                 | "proxy_send_timeout"
                 | "proxy_buffering"
+                | "proxy_intercept_errors"
                 | "proxy_next_upstream"
                 | "proxy_next_upstream_tries"
                 | "proxy_next_upstream_timeout"
@@ -5036,7 +5050,6 @@ fn is_http_tier3_directive(name: &str) -> bool {
             | "scgi_temp_path"
             | "proxy_headers_hash_max_size"
             | "proxy_headers_hash_bucket_size"
-            | "proxy_intercept_errors"
             | "proxy_ignore_client_abort"
             | "proxy_pass_request_body"
             | "proxy_pass_request_headers"

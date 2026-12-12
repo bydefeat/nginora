@@ -1307,6 +1307,9 @@ pub struct LocationConfig {
     pub proxy_send_timeout: Option<DurationSpec>,
     /// Proxy buffering toggle (`proxy_buffering`, `false` for SSE/streaming).
     pub proxy_buffering: Option<bool>,
+    /// Whether upstream `>= 300` error responses are intercepted by `error_page` (`proxy_intercept_errors`).
+    #[serde(default)]
+    pub proxy_intercept_errors: bool,
     /// Upstream retry conditions (`proxy_next_upstream`).
     pub proxy_next_upstream: Vec<String>,
     /// Maximum upstream retry attempts (`proxy_next_upstream_tries`).
@@ -1377,6 +1380,7 @@ impl Default for LocationConfig {
             proxy_read_timeout: None,
             proxy_send_timeout: None,
             proxy_buffering: None,
+            proxy_intercept_errors: false,
             proxy_next_upstream: Vec::new(),
             proxy_next_upstream_tries: None,
             proxy_next_upstream_timeout: None,
