@@ -1,0 +1,149 @@
+# Declarative Nginx Behavioral Conformance Fixture
+# Executed by `nginora-conformance` AND compared differentially against official `nginx:stable`
+# when `NGINORA_DIFF_NGINX=1` is set.
+
+suite: location-precedence-and-proxy-pass-uri
+description: >
+  Verifies exact Nginx 5-tier location matching precedence (=, ^~, longest prefix,
+  declaration-ordered ~ / ~*, fallback prefix) and canonical proxy_pass URI rewriting rules.
+requirements:
+  - FR-017
+  - FR-019
+diff_nginx: true
+
+upstreams:
+  echo_exact:
+    protocol: http1
+    mode: echo_json
+  echo_pref:
+    protocol: http1
+    mode: echo_json
+  echo_regex1:
+    protocol: http1
+    mode: echo_json
+  echo_regex2:
+    protocol: http1
+    mode: echo_json
+  echo_prefix:
+    protocol: http1
+    mode: echo_json
+
+nginx_conf: |
+  worker_processes 1;
+  events { worker_connections 1024; }
+
+  http {
+      server {
+          listen {{listener.http.addr}};
+          server_name example.test;
+
+          # Tier 1: Exact match
+          location = /api/special {
+              proxy_pass http://{{upstream.echo_exact.addr}}/exact-hit;
+          }
+
+          # Tier 2/3: Preferential prefix (^~ stops regex evaluation)
+          location ^~ /images/ {
+              proxy_pass http://{{upstream.echo_pref.addr}}/;
+          }
+
+          # Tier 4: Regex locations evaluated strictly in declaration order
+          location ~ ^/api/items/[0-9]{2,4}$ {
+              proxy_pass http://{{upstream.echo_regex1.addr}};
+          }
+
+          location ~* \.png$ {
+              proxy_pass http://{{upstream.echo_regex2.addr}};
+          }
+
+          # Tier 5: Standard prefix locations (longest prefix wins if no regex matches)
+          location /api/ {
+              proxy_pass http://{{upstream.echo_prefix.addr}};
+          }
+
+          location /api/v2/ {
+              proxy_pass http://{{upstream.echo_prefix.addr}}/rewritten/;
+          }
+
+          location / {
+              return 200 "root-fallback";
+          }
+      }
+  }
+
+cases:
+  - id: exact-match-beats-prefix-and-regex
+    request:
+      method: GET
+      host: example.test
+      raw_uri: /api/special?debug=1
+    expect:
+      status: 200
+      upstream_received:
+        upstream: echo_exact
+        raw_uri: /exact-hit?debug=1
+
+  - id: preferential-prefix-stops-regex-png
+    request:
+      method: GET
+      host: example.test
+      raw_uri: /images/logo.PNG
+    expect:
+      status: 200
+      upstream_received:
+        upstream: echo_pref
+        # Matched prefix `/images/` replaced by `/` from proxy_pass URI
+        raw_uri: /logo.PNG
+
+  - id: regex-inline-braces-beats-prefix
+    request:
+      method: GET
+      host: example.test
+      raw_uri: /api/items/420
+    expect:
+      status: 200
+      upstream_received:
+        upstream: echo_regex1
+        raw_uri: /api/items/420
+
+  - id: case-insensitive-regex-beats-prefix
+    request:
+      method: GET
+      host: example.test
+      raw_uri: /api/banner.PNG
+    expect:
+      status: 200
+      upstream_received:
+        upstream: echo_regex2
+        raw_uri: /api/banner.PNG
+
+  - id: proxy-pass-without-uri-preserves-raw-encoding
+    request:
+      method: GET
+      host: example.test
+      raw_uri: /api/a%2Fb/profile?x=1
+    expect:
+      status: 200
+      upstream_received:
+        upstream: echo_prefix
+        raw_uri: /api/a%2Fb/profile?x=1
+
+  - id: longest-prefix-beats-shorter-prefix-and-rewrites-uri
+    request:
+      method: GET
+      host: example.test
+      raw_uri: /api/v2/orders?limit=10
+    expect:
+      status: 200
+      upstream_received:
+        upstream: echo_prefix
+        raw_uri: /rewritten/orders?limit=10
+
+  - id: root-fallback-returns-literal
+    request:
+      method: GET
+      host: example.test
+      raw_uri: /unknown/page
+    expect:
+      status: 200
+      body_exact: "root-fallback"
