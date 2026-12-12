@@ -1,0 +1,202 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+      - "release/**"
+  pull_request:
+    branches:
+      - main
+      - "release/**"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
+
+jobs:
+  fmt-and-clippy:
+    name: Format & Clippy (Zero-Warning / Zero-Panic Gate)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config perl cmake libssl-dev clang
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting (cargo fmt)
+        run: cargo fmt --all -- --check
+
+      - name: Run strict Clippy lints across workspace and all targets
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Verify alternate TLS feature profiles compile cleanly
+        run: |
+          cargo check --locked -p nginora-cli --no-default-features --features "tls-rustls,cache"
+          cargo check --locked -p nginora-cli --no-default-features --features "tls-openssl"
+
+  unit-and-conformance:
+    name: Unit, Property & Nginx Conformance Suite
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config perl cmake libssl-dev clang
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@nextest
+
+      - name: Build nginora binary for conformance harness discovery
+        run: cargo build --locked --bin nginora
+
+      - name: Run workspace unit, snapshot, and property tests
+        run: cargo nextest run --workspace --locked
+
+      - name: Run Nginx behavioral conformance suite
+        run: |
+          cargo nextest run -p nginora-conformance --locked
+          cargo nextest run --workspace --test conformance --locked
+
+      - name: Smoke-test CLI flags and reference configurations
+        run: |
+          ./target/debug/nginora -V
+          ./target/debug/nginora -t -c examples/nginx-dropin.conf
+          ./target/debug/nginora -t -c examples/nginora.conf
+
+  differential-nginx:
+    name: Differential Parity Oracle vs nginx:stable
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    services:
+      nginx-stable:
+        image: nginx:stable
+        ports:
+          - 18088:80
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux build dependencies and official nginx binary
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config perl cmake libssl-dev clang nginx curl
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@nextest
+
+      - name: Build nginora binary
+        run: cargo build --locked --bin nginora
+
+      - name: Verify nginx:stable service container and stock drop-in config
+        run: |
+          curl -fsSI http://127.0.0.1:18088/ >/dev/null
+          mkdir -p "${RUNNER_TEMP}/nginx-stable-dropin"
+          docker run --rm nginx:stable cat /etc/nginx/nginx.conf > "${RUNNER_TEMP}/nginx-stable-dropin/nginx.conf"
+          docker run --rm nginx:stable cat /etc/nginx/mime.types > "${RUNNER_TEMP}/nginx-stable-dropin/mime.types"
+          mkdir -p "${RUNNER_TEMP}/nginx-stable-dropin/conf.d"
+          docker run --rm nginx:stable cat /etc/nginx/conf.d/default.conf > "${RUNNER_TEMP}/nginx-stable-dropin/conf.d/default.conf"
+          nginx -v
+
+      - name: Run differential parity suite (NGINORA_DIFF_NGINX=1)
+        env:
+          NGINORA_DIFF_NGINX: "1"
+          NGINORA_NGINX_BIN: /usr/sbin/nginx
+        run: cargo nextest run --workspace --test differential --locked
+
+  reload-zero-drop:
+    name: Zero-Drop Tier-1/Tier-2 Reload & Upgrade Suite
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config perl cmake libssl-dev clang
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build nginora binary
+        run: cargo build --locked --bin nginora
+
+      - name: Run reload_zero_drop integration suite under concurrent load
+        run: |
+          ulimit -n 65536 || true
+          cargo test --workspace --test reload_zero_drop --locked -- --nocapture
+
+  macos-tier2:
+    name: macOS ARM64 Tier-2 Build & Lint Verification
+    runs-on: macos-14
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Ensure Homebrew OpenSSL 3 and CMake
+        run: |
+          brew list openssl@3 >/dev/null 2>&1 || brew install openssl@3
+          brew list cmake >/dev/null 2>&1 || brew install cmake
+          brew list pkg-config >/dev/null 2>&1 || brew install pkg-config
+          echo "OPENSSL_DIR=$(brew --prefix openssl@3)" >> "${GITHUB_ENV}"
+          echo "OPENSSL_NO_VENDOR=1" >> "${GITHUB_ENV}"
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Verify Clippy and CLI config test on macOS ARM64
+        run: |
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+          cargo build --locked --bin nginora
+          ./target/debug/nginora -t -c examples/nginx-dropin.conf

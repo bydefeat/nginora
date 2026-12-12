@@ -1,0 +1,490 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version_tag:
+        description: "Version tag for dry-run verification (e.g. v0.1.0)"
+        required: false
+        default: "v0.1.0"
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
+
+jobs:
+  verify-release-gate:
+    name: Pre-Release Quality & Security Gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    outputs:
+      version_tag: ${{ steps.meta.outputs.version_tag }}
+      semver: ${{ steps.meta.outputs.semver }}
+      rpm_version: ${{ steps.meta.outputs.rpm_version }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+      is_tag_push: ${{ steps.meta.outputs.is_tag_push }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release version metadata
+        id: meta
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            VERSION_TAG="${GITHUB_REF_NAME}"
+            IS_TAG_PUSH="true"
+          else
+            VERSION_TAG="${{ inputs.version_tag || 'v0.1.0' }}"
+            IS_TAG_PUSH="false"
+          fi
+          SEMVER="${VERSION_TAG#v}"
+          RPM_VERSION="${SEMVER//-/_}"
+          if [[ "${SEMVER}" == *-* ]]; then
+            IS_PRERELEASE="true"
+          else
+            IS_PRERELEASE="false"
+          fi
+
+          CARGO_VER="$(python3 -c 'import pathlib, tomllib; print(tomllib.loads(pathlib.Path("Cargo.toml").read_text())["workspace"]["package"]["version"])')"
+          if [[ "${IS_TAG_PUSH}" == "true" && "${SEMVER}" != "${CARGO_VER}" && "${SEMVER}" != "${CARGO_VER}-"* ]]; then
+            echo "::error::Tag ${VERSION_TAG} does not match Cargo.toml workspace version ${CARGO_VER}"
+            exit 1
+          fi
+
+          {
+            echo "version_tag=${VERSION_TAG}"
+            echo "semver=${SEMVER}"
+            echo "rpm_version=${RPM_VERSION}"
+            echo "is_prerelease=${IS_PRERELEASE}"
+            echo "is_tag_push=${IS_TAG_PUSH}"
+          } >> "${GITHUB_OUTPUT}"
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config perl cmake libssl-dev clang
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install cargo-nextest, cargo-audit, and cargo-deny
+        uses: taiki-e/install-action@v2
+        with:
+          tool: nextest,cargo-audit,cargo-deny
+
+      - name: Run mandatory formatting, Clippy, test, and supply-chain checks
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+          cargo build --locked --bin nginora
+          cargo nextest run --workspace --locked
+          cargo audit
+          cargo deny check
+
+  build-and-package-linux:
+    name: Build & Package (${{ matrix.target }})
+    needs: verify-release-gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            use_cross: false
+            package_distro: true
+            deb_arch: amd64
+            rpm_arch: x86_64
+          - target: aarch64-unknown-linux-gnu
+            use_cross: true
+            package_distro: true
+            deb_arch: arm64
+            rpm_arch: aarch64
+          - target: x86_64-unknown-linux-musl
+            use_cross: true
+            package_distro: false
+            deb_arch: ""
+            rpm_arch: ""
+          - target: aarch64-unknown-linux-musl
+            use_cross: true
+            package_distro: false
+            deb_arch: ""
+            rpm_arch: ""
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install host build and packaging prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config perl cmake libssl-dev clang dpkg-dev fakeroot
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo registry and target directory
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Install cross for multi-arch compilation
+        if: matrix.use_cross
+        uses: taiki-e/install-action@cross
+
+      - name: Compile release binary (openssl-vendored)
+        run: |
+          if [ "${{ matrix.use_cross }}" = "true" ]; then
+            cross build --release --locked \
+              --target "${{ matrix.target }}" \
+              --bin nginora \
+              --features openssl-vendored
+          else
+            cargo build --release --locked \
+              --target "${{ matrix.target }}" \
+              --bin nginora \
+              --features openssl-vendored
+          fi
+
+      - name: Verify native x86_64 binary sanity and drop-in config check
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        run: |
+          BIN="target/${{ matrix.target }}/release/nginora"
+          ls -lh "${BIN}"
+          ldd "${BIN}"
+          if ldd "${BIN}" | grep -E 'libssl\.so|libcrypto\.so'; then
+            echo "::error::Vendored OpenSSL build must not dynamically link libssl/libcrypto"
+            exit 1
+          fi
+          "${BIN}" -V
+          "${BIN}" -t -c examples/nginx-dropin.conf
+          "${BIN}" -t -c examples/nginora.conf
+
+      - name: Stage portable .tar.gz archive
+        run: |
+          VERSION_TAG="${{ needs.verify-release-gate.outputs.version_tag }}"
+          TARGET="${{ matrix.target }}"
+          ARCHIVE_BASENAME="nginora-${VERSION_TAG}-${TARGET}"
+          STAGE="dist/${ARCHIVE_BASENAME}"
+
+          mkdir -p "${STAGE}/examples" "${STAGE}/systemd"
+          install -m 0755 "target/${TARGET}/release/nginora" "${STAGE}/nginora"
+          install -m 0644 examples/nginora.conf examples/nginx-dropin.conf "${STAGE}/examples/"
+          install -m 0644 packaging/systemd/nginora.service "${STAGE}/systemd/nginora.service"
+          install -m 0644 README.md LICENSE "${STAGE}/"
+
+          tar -C dist -czf "dist/${ARCHIVE_BASENAME}.tar.gz" "${ARCHIVE_BASENAME}"
+          rm -rf "${STAGE}"
+
+      - name: Build Debian (.deb) package
+        if: matrix.package_distro
+        run: |
+          SEMVER="${{ needs.verify-release-gate.outputs.semver }}"
+          DEB_ARCH="${{ matrix.deb_arch }}"
+          TARGET="${{ matrix.target }}"
+          PKG_DIR="$(mktemp -d)/nginora_${SEMVER}-1_${DEB_ARCH}"
+
+          mkdir -p "${PKG_DIR}/DEBIAN"
+          install -D -m 0755 "target/${TARGET}/release/nginora" "${PKG_DIR}/usr/bin/nginora"
+          install -D -m 0644 packaging/systemd/nginora.service "${PKG_DIR}/lib/systemd/system/nginora.service"
+          install -D -m 0644 packaging/systemd/nginora.sysusers "${PKG_DIR}/usr/lib/sysusers.d/nginora.conf"
+          install -D -m 0644 packaging/systemd/nginora.tmpfiles "${PKG_DIR}/usr/lib/tmpfiles.d/nginora.conf"
+          install -D -m 0644 packaging/logrotate/nginora "${PKG_DIR}/etc/logrotate.d/nginora"
+          install -d -m 0750 "${PKG_DIR}/etc/nginora/conf.d"
+          install -D -m 0640 examples/nginora.conf "${PKG_DIR}/etc/nginora/nginora.conf"
+          install -D -m 0644 LICENSE "${PKG_DIR}/usr/share/doc/nginora/copyright"
+
+          install -m 0755 packaging/debian/postinst "${PKG_DIR}/DEBIAN/postinst"
+          install -m 0755 packaging/debian/prerm "${PKG_DIR}/DEBIAN/prerm"
+          printf '/etc/nginora/nginora.conf\n/etc/logrotate.d/nginora\n' > "${PKG_DIR}/DEBIAN/conffiles"
+
+          INSTALLED_KB="$(du -sk "${PKG_DIR}/usr" "${PKG_DIR}/lib" "${PKG_DIR}/etc" | awk '{sum += $1} END {print sum}')"
+          cat > "${PKG_DIR}/DEBIAN/control" <<EOF
+          Package: nginora
+          Version: ${SEMVER}-1
+          Section: httpd
+          Priority: optional
+          Architecture: ${DEB_ARCH}
+          Installed-Size: ${INSTALLED_KB}
+          Maintainer: Nginora Maintainers <maintainers@nginora.io>
+          Homepage: https://github.com/nginora/nginora
+          Depends: libc6, adduser, ca-certificates
+          Recommends: logrotate
+          Description: High-performance Pingora reverse proxy, API gateway, and WAF
+           Nginora is a memory-safe, production-grade reverse proxy, API gateway, and
+           Web Application Firewall built on Cloudflare Pingora with a native Nginx
+           .conf configuration shell.
+          EOF
+
+          mkdir -p dist
+          DEB_OUT="dist/nginora_${SEMVER}-1_${DEB_ARCH}.deb"
+          dpkg-deb --root-owner-group --build "${PKG_DIR}" "${DEB_OUT}"
+          dpkg-deb --info "${DEB_OUT}"
+          dpkg-deb --contents "${DEB_OUT}"
+
+      - name: Build RPM (.rpm) package from packaging/rpm/nginora.spec
+        if: matrix.package_distro
+        run: |
+          RPM_VERSION="${{ needs.verify-release-gate.outputs.rpm_version }}"
+          RPM_ARCH="${{ matrix.rpm_arch }}"
+          TARGET="${{ matrix.target }}"
+
+          RPM_STAGE="$(mktemp -d)"
+          SRC_DIR="${RPM_STAGE}/nginora-${RPM_VERSION}"
+          mkdir -p "${SRC_DIR}/target/release"
+          cp -R packaging examples README.md LICENSE "${SRC_DIR}/"
+          install -m 0755 "target/${TARGET}/release/nginora" "${SRC_DIR}/target/release/nginora"
+          tar -C "${RPM_STAGE}" -czf "${RPM_STAGE}/nginora-${RPM_VERSION}.tar.gz" "nginora-${RPM_VERSION}"
+
+          python3 - "${RPM_VERSION}" "${RPM_STAGE}/nginora.spec" <<'PY'
+          import pathlib, re, sys
+
+          rpm_ver, out_spec = sys.argv[1], sys.argv[2]
+          spec = pathlib.Path("packaging/rpm/nginora.spec").read_text(encoding="utf-8")
+          spec = re.sub(r"^Version:\s+.*$", f"Version:        {rpm_ver}", spec, count=1, flags=re.MULTILINE)
+          spec = spec.replace(
+              "cargo build --release --locked --bin nginora --features openssl-vendored",
+              "test -x target/release/nginora",
+          )
+          spec = "%global debug_package %{nil}\n" + spec
+          pathlib.Path(out_spec).write_text(spec, encoding="utf-8")
+          PY
+
+          mkdir -p dist
+          docker run --rm \
+            -v "${RPM_STAGE}:/rpmstage" \
+            -v "${PWD}/dist:/dist" \
+            rockylinux:9 \
+            bash -euo pipefail -c "
+              dnf install -y -q rpm-build systemd-rpm-macros &&
+              mkdir -p /root/rpmbuild/{BUILD,RPMS,SOURCES,SPECS,SRPMS} &&
+              cp /rpmstage/nginora-${RPM_VERSION}.tar.gz /root/rpmbuild/SOURCES/ &&
+              cp /rpmstage/nginora.spec /root/rpmbuild/SPECS/nginora.spec &&
+              rpmbuild -bb --nodeps --target ${RPM_ARCH} /root/rpmbuild/SPECS/nginora.spec &&
+              rpm -qip /root/rpmbuild/RPMS/${RPM_ARCH}/*.rpm &&
+              rpm -qlp /root/rpmbuild/RPMS/${RPM_ARCH}/*.rpm &&
+              cp /root/rpmbuild/RPMS/${RPM_ARCH}/*.rpm /dist/
+            "
+
+      - name: Upload target artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+
+  generate-sbom:
+    name: Generate CycloneDX SBOM
+    needs: verify-release-gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install cargo-cyclonedx
+        uses: taiki-e/install-action@cargo-cyclonedx
+
+      - name: Generate CycloneDX JSON SBOM from locked workspace
+        run: |
+          VERSION_TAG="${{ needs.verify-release-gate.outputs.version_tag }}"
+          mkdir -p dist
+          cargo cyclonedx --format json --spec-version 1.5 --all
+          python3 - "${VERSION_TAG}" <<'PY'
+          import datetime, json, pathlib, sys
+
+          version_tag = sys.argv[1]
+          bom_files = sorted(pathlib.Path("crates").glob("*/nginora-*.cdx.json"))
+          if not bom_files:
+              bom_files = sorted(pathlib.Path(".").rglob("*.cdx.json"))
+          if not bom_files:
+              sys.exit("No CycloneDX BOM files generated by cargo-cyclonedx")
+
+          cli_boms = [p for p in bom_files if "nginora-cli" in p.name]
+          primary = json.loads((cli_boms[0] if cli_boms else bom_files[0]).read_text(encoding="utf-8"))
+
+          seen = {
+              (c.get("name"), c.get("version"), c.get("purl"))
+              for c in primary.get("components", [])
+          }
+          for path in bom_files:
+              doc = json.loads(path.read_text(encoding="utf-8"))
+              for comp in doc.get("components", []):
+                  key = (comp.get("name"), comp.get("version"), comp.get("purl"))
+                  if key not in seen:
+                      seen.add(key)
+                      primary.setdefault("components", []).append(comp)
+
+          primary.setdefault("metadata", {})["timestamp"] = (
+              datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+          )
+          out_path = pathlib.Path("dist") / f"nginora-{version_tag}.cdx.json"
+          out_path.write_text(json.dumps(primary, indent=2) + "\n", encoding="utf-8")
+          print(f"Wrote merged CycloneDX SBOM to {out_path} ({len(primary.get('components', []))} components)")
+          PY
+
+      - name: Upload CycloneDX SBOM artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-sbom
+          path: dist/*.cdx.json
+          if-no-files-found: error
+
+  docker-buildx:
+    name: Multi-Arch OCI Image (Docker Buildx + Cosign)
+    needs: verify-release-gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up QEMU for multi-architecture builds
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry (GHCR)
+        if: needs.verify-release-gate.outputs.is_tag_push == 'true'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Compute OCI tags and labels
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository }}
+          tags: |
+            type=semver,pattern=v{{version}},value=${{ needs.verify-release-gate.outputs.version_tag }}
+            type=semver,pattern=v{{major}}.{{minor}},value=${{ needs.verify-release-gate.outputs.version_tag }},enable=${{ needs.verify-release-gate.outputs.is_prerelease == 'false' }}
+            type=raw,value=latest,enable=${{ needs.verify-release-gate.outputs.is_prerelease == 'false' && needs.verify-release-gate.outputs.is_tag_push == 'true' }}
+
+      - name: Build and push multi-arch distroless OCI image (linux/amd64, linux/arm64)
+        id: build_push
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: ${{ needs.verify-release-gate.outputs.is_tag_push == 'true' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          provenance: mode=max
+          sbom: true
+
+      - name: Install Sigstore cosign
+        if: needs.verify-release-gate.outputs.is_tag_push == 'true'
+        uses: sigstore/cosign-installer@v3
+
+      - name: Keyless OIDC cosign signature on multi-arch OCI manifest digest
+        if: needs.verify-release-gate.outputs.is_tag_push == 'true'
+        env:
+          IMAGE_REPO: ghcr.io/${{ github.repository }}
+          IMAGE_DIGEST: ${{ steps.build_push.outputs.digest }}
+        run: |
+          IMAGE_LOWER="$(echo "${IMAGE_REPO}" | tr '[:upper:]' '[:lower:]')"
+          cosign sign --yes "${IMAGE_LOWER}@${IMAGE_DIGEST}"
+
+  publish-release:
+    name: SHA256SUMS, Cosign Signing & GitHub Release
+    needs:
+      - verify-release-gate
+      - build-and-package-linux
+      - generate-sbom
+      - docker-buildx
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Download all release packages and SBOM
+        uses: actions/download-artifact@v4
+        with:
+          pattern: dist-*
+          path: dist
+          merge-multiple: true
+
+      - name: Generate and verify SHA256SUMS
+        run: |
+          ls -lh dist/
+          (
+            cd dist
+            sha256sum *.tar.gz *.deb *.rpm *.cdx.json > SHA256SUMS
+            sha256sum -c SHA256SUMS
+          )
+          cat dist/SHA256SUMS
+
+      - name: Sign SHA256SUMS with Sigstore cosign (keyless OIDC)
+        if: needs.verify-release-gate.outputs.is_tag_push == 'true'
+        uses: sigstore/cosign-installer@v3
+
+      - name: Generate SHA256SUMS.sig and SHA256SUMS.pem
+        if: needs.verify-release-gate.outputs.is_tag_push == 'true'
+        run: |
+          cosign sign-blob --yes \
+            --output-signature dist/SHA256SUMS.sig \
+            --output-certificate dist/SHA256SUMS.pem \
+            dist/SHA256SUMS
+
+      - name: Attest build provenance for release artifacts
+        if: needs.verify-release-gate.outputs.is_tag_push == 'true'
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: "dist/SHA256SUMS"
+
+      - name: Upload consolidated release bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: nginora-release-${{ needs.verify-release-gate.outputs.version_tag }}
+          path: dist/*
+          if-no-files-found: error
+
+      - name: Create Draft GitHub Release
+        if: needs.verify-release-gate.outputs.is_tag_push == 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.verify-release-gate.outputs.version_tag }}
+          name: "Nginora ${{ needs.verify-release-gate.outputs.version_tag }}"
+          draft: true
+          prerelease: ${{ needs.verify-release-gate.outputs.is_prerelease == 'true' }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: |
+            dist/*.tar.gz
+            dist/*.deb
+            dist/*.rpm
+            dist/*.cdx.json
+            dist/SHA256SUMS
+            dist/SHA256SUMS.sig
+            dist/SHA256SUMS.pem

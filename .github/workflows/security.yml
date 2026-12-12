@@ -1,0 +1,173 @@
+name: Security & Fuzzing
+
+on:
+  push:
+    branches:
+      - main
+      - "release/**"
+  pull_request:
+    branches:
+      - main
+      - "release/**"
+  schedule:
+    # Weekly deep security advisory sweep & extended cargo-fuzz campaign (Mondays 03:00 UTC)
+    - cron: "0 3 * * 1"
+  workflow_dispatch:
+    inputs:
+      fuzz_seconds:
+        description: "Per-target libFuzzer execution budget in seconds"
+        required: false
+        default: "300"
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: security-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
+
+jobs:
+  advisory-and-license-audit:
+    name: Cargo Audit & Cargo Deny Policy Gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install cargo-audit and cargo-deny
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit,cargo-deny
+
+      - name: Run RustSec vulnerability audit (cargo audit)
+        run: cargo audit
+
+      - name: Run dependency license, ban, advisory, and source check (cargo deny)
+        run: cargo deny check
+
+      - name: Verify Pingora security floor (>= 0.9.1) and zero backtracking regex crates
+        run: |
+          python3 - <<'PY'
+          import pathlib, sys, tomllib
+
+          lock = tomllib.loads(pathlib.Path("Cargo.lock").read_text(encoding="utf-8"))
+          packages = lock.get("package", [])
+
+          forbidden = {"fancy-regex", "pcre2", "onig"}
+          found_forbidden = [pkg["name"] for pkg in packages if pkg["name"] in forbidden]
+          if found_forbidden:
+              sys.exit(f"Forbidden backtracking regex dependency detected: {found_forbidden}")
+
+          for pkg in packages:
+              if pkg["name"].startswith("pingora"):
+                  parts = tuple(int(x) for x in pkg["version"].split("-")[0].split(".")[:3])
+                  if parts < (0, 9, 1):
+                      sys.exit(
+                          f"Insecure {pkg['name']} version {pkg['version']} (< 0.9.1 floor for CVE-2025-4366 / CVE-2026-2833)"
+                      )
+
+          for root_file in sorted(pathlib.Path("crates").glob("nginora-*/src/*.rs")):
+              if root_file.name in {"lib.rs", "main.rs"}:
+                  src = root_file.read_text(encoding="utf-8")
+                  if "#![forbid(unsafe_code)]" not in src:
+                      sys.exit(f"Missing #![forbid(unsafe_code)] in {root_file}")
+
+          print("All workspace security floor and memory-safety invariants verified.")
+          PY
+
+  cargo-fuzz:
+    name: Fuzz Smoke (${{ matrix.target }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - conf_parser
+          - uri_proxy_pass
+          - waf_engine
+          - var_expansion
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux build and sanitizer dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config perl cmake libssl-dev clang llvm
+
+      - name: Install Rust nightly toolchain for libFuzzer instrumentation
+        uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: llvm-tools-preview
+
+      - name: Cache fuzz build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: fuzz
+
+      - name: Install cargo-fuzz
+        uses: taiki-e/install-action@cargo-fuzz
+
+      - name: Replay deterministic seed corpus and unit invariants
+        run: |
+          cargo test --manifest-path fuzz/Cargo.toml --bin "${{ matrix.target }}"
+          if [ -d "fuzz/corpus/${{ matrix.target }}" ]; then
+            cargo run --manifest-path fuzz/Cargo.toml --bin "${{ matrix.target }}" -- "fuzz/corpus/${{ matrix.target }}"
+          fi
+
+      - name: Compute fuzzing time budget
+        id: budget
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ -n "${{ inputs.fuzz_seconds }}" ]; then
+            SECONDS_BUDGET="${{ inputs.fuzz_seconds }}"
+          elif [ "${{ github.event_name }}" = "schedule" ]; then
+            SECONDS_BUDGET="900"
+          else
+            SECONDS_BUDGET="60"
+          fi
+          echo "seconds=${SECONDS_BUDGET}" >> "${GITHUB_OUTPUT}"
+
+      - name: Enable libfuzzer-sys in fuzz/Cargo.toml for online libFuzzer run
+        run: |
+          python3 - <<'PY'
+          import pathlib
+
+          manifest = pathlib.Path("fuzz/Cargo.toml")
+          txt = manifest.read_text(encoding="utf-8")
+          txt = txt.replace(
+              '# libfuzzer-sys = { version = "0.4", optional = true }',
+              'libfuzzer-sys = { version = "0.4", optional = true }',
+          )
+          txt = txt.replace('libfuzzer = []', 'libfuzzer = ["dep:libfuzzer-sys"]')
+          manifest.write_text(txt, encoding="utf-8")
+          PY
+
+      - name: Execute libFuzzer campaign via cargo-fuzz
+        run: |
+          mkdir -p "fuzz/corpus/${{ matrix.target }}"
+          cargo +nightly fuzz run "${{ matrix.target }}" "fuzz/corpus/${{ matrix.target }}" \
+            --features libfuzzer \
+            -- \
+            -max_total_time="${{ steps.budget.outputs.seconds }}" \
+            -timeout=5 \
+            -rss_limit_mb=2048
+
+      - name: Upload crash or timeout artifacts on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-artifacts-${{ matrix.target }}
+          path: fuzz/artifacts/${{ matrix.target }}/
+          if-no-files-found: ignore
+          retention-days: 14
