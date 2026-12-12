@@ -1,0 +1,210 @@
+# SPECS.md — Nginora Master Product & Technical Specification
+
+- **Status**: Approved Baseline Specification (`v1.0-spec`)
+- **Target Core**: Cloudflare Pingora `>= 0.9.1`, Rust `>= 1.85` (Edition 2024)
+- **Normative Language**: The key words **MUST**, **MUST NOT**, **REQUIRED**, **SHALL**, **SHOULD**, **SHOULD NOT**, and **MAY** in this document are to be interpreted as described in RFC 2119.
+
+---
+
+## 1. Executive Summary & Product Goals
+
+**Nginora** is a standalone, production-ready reverse proxy, Layer-7 load balancer, API gateway, and Web Application Firewall (WAF) powered by Cloudflare's Pingora framework and controlled via **drop-in Nginx `.conf` configuration syntax** plus a **Dynamic Control Plane Admin API**.
+
+### 1.1 Primary Objectives
+1. **True 1-to-1 Drop-in Nginx Replacement (`nginx` → `nginora`)**: Operators can copy stock distro `/etc/nginx/nginx.conf` (Ubuntu, Debian, Alpine, Docker), `mime.types`, `sites-enabled/*`, reverse proxy, API gateway, static SPA, and PHP-FPM (`fastcgi_pass`) configs directly to Nginora and run `nginora -t` / `nginora -s reload` with **zero rewrites**—verified continuously by an automated conformance and differential test suite against `nginx:stable`.
+2. **Uncompromised Pingora Data Plane Performance**: Preserve Cloudflare Pingora's full multi-threaded Rust work-stealing speed, shared cross-thread connection pools, zero-copy streaming fast paths, lock-free `ArcSwap` reads, `CachePadded` fixed-capacity sharded counters, lazy memoized variable evaluation, and strict zero-allocation router/WAF fast paths.
+3. **Solve Nginx's Structural Limitations & Ship Production-Ready**: Deliver memory safety (`#![forbid(unsafe_code)]`), zero-RAM-spike Tier-1 `ArcSwap` hot reload, native active health checks, TTL-aware dynamic upstream DNS, built-in WAF/Anti-DDoS, automatic ACME/Let's Encrypt TLS, upstream HTTP/2, live Admin API, hardened `systemd` packaging, and Prometheus/OpenTelemetry observability in one binary.
+
+---
+
+## 2. Solving What Nginx OSS Fails to Solve
+
+The table below defines the **10 concrete Nginx gaps** Nginora is explicitly engineered to eliminate, together with measurable verification criteria in [docs/TESTING_STRATEGY.md](docs/TESTING_STRATEGY.md).
+
+| # | Nginx OSS Limitation / Failure Mode | Root Cause in Nginx | Nginora Engineering Solution | Verification Gate |
+| :-: | :--- | :--- | :--- | :--- |
+| **G1** | **C memory safety CVEs & 3rd-party module segfaults** | Manual C memory management & binary C modules | Pure Rust (`#![forbid(unsafe_code)]`) over Pingora `>= 0.9.1` | Static lint gate + `cargo-fuzz` + `cargo-audit` |
+| **G2** | **Per-worker isolated upstream connection pools** | Multi-process worker model (`fork`) isolates TCP pools & caches per core | Single-process multi-threaded Tokio runtime with shared Pingora upstream pools | Connection reuse benchmark (Nginora vs Nginx at 16–64 cores) |
+| **G3** | **Reload RAM doubling & zombie shutting-down workers** | `nginx -s reload` forks an entire new worker fleet; old workers hang while WebSocket/gRPC/SSE streams stay open | **Tier-1 Soft Reload (`ArcSwap`)**: atomic snapshot pointer swap in nanoseconds; zero worker respawn, zero RAM spike, zero dropped streams | Zero-drop reload test under 10k RPS + 500 live WS/gRPC streams (`RSS delta < 5%`) |
+| **G4** | **No active upstream health checks (paywalled in Nginx Plus)** | Only passive `max_fails`/`fail_timeout` after client requests fail | Built-in background TCP, HTTP/HTTPS, and gRPC active probes (`health_check` directive) with `rise`/`fall` thresholds | Active health check eject/recover integration test |
+| **G5** | **Stale upstream DNS caching forever** | Nginx resolves `upstream` hostnames once at startup/reload unless hacked via `set $var` + `resolver` | Background TTL-aware DNS service discovery (`dns_resolver` / `resolver`) continuously updating upstream peer sets without reloads | Dynamic mock DNS failover test (traffic shifts within TTL) |
+| **G6** | **No dynamic runtime Control Plane API** | Config is strictly static disk files requiring full worker reload | Built-in `nginora-admin` REST/JSON API over UDS (`0660`) or mTLS for live upstream scaling, server draining, IP bans, WAF toggles, route debugging, and rollback | Admin API concurrency, authz & rollback integration suite |
+| **G7** | **Brittle, slow external WAF (ModSecurity C++ / Lua forks)** | Out-of-tree C++ connectors cause latency spikes, memory leaks, and crashes | Native in-process Rust WAF (`nginora-waf`) in `early_request_filter` / `request_filter`: IP/CIDR/ASN, exact sharded GCRA + `pingora-limits` CMS flood detection + Redis GCRA, OWASP CRS subset (Aho-Corasick + linear-time `regex`), bounded pre-upstream body inspection, stateless HMAC JS/PoW challenge | WAF attack detection, ReDoS immunity, false-positive & latency (`< 200µs P99`) tests |
+| **G8** | **No built-in ACME / Let's Encrypt automation** | Requires external Certbot cron jobs, shared webroots, and periodic reload loops | Built-in `instant-acme` engine (`nginora-acme`) supporting HTTP-01, TLS-ALPN-01, and DNS-01 with atomic hot-swap into `ArcSwap<CertStore>` | End-to-end Pebble ACME issuance, renewal & zero-drop cert rotation test |
+| **G9** | **No upstream HTTP/2 & weak observability (`stub_status`)** | `proxy_http_version` caps at `1.1`; OSS exposes only 7 global counters | Native downstream & upstream HTTP/2 (`proxy_http_version 2;`) + gRPC; full Prometheus `/metrics`, OpenTelemetry W3C traces, structured JSON logs | Upstream H2 multiplexing test + Prometheus/OTel export verification |
+| **G10** | **Configuration footguns (`add_header` wiping, "If is Evil", opaque routing)** | Silent directive array override in child blocks; phase-unsafe `if`; cryptic errors | Compatible by default + `add_header ... inherit;`, safe declarative `if` engine, `nginora audit --strict` linter, `miette` caret errors, `nginora explain-route` debugger | `nginora audit` lint fixture suite + `explain-route` conformance tests |
+
+---
+
+## 3. Quantitative Service Level Objectives (SLOs) & Targets
+
+| Metric | Target SLO (Reference: 8 vCPU, 16 GB RAM, Linux 6.x, loopback mock upstream) |
+| :--- | :--- |
+| **Proxy Overhead Latency (P50 / P99)** | `< 0.08 ms` P50, `< 0.30 ms` P99 (plain HTTP reverse proxy, WAF off) |
+| **Hot-Path Allocation Budget** | `0` allocs in router lookup & clean WAF fast path & static headers; `<= 4` small Nginora allocs/req total on plain proxy (excl. Pingora `Box<HttpPeer>` & compact `AccessLogEntry`) |
+| **WAF Core Ruleset Overhead (P99)** | `< 0.20 ms` P99 added latency for CRS core + rate limiting |
+| **Memory Footprint vs. Nginx OSS** | `<= 50%` of equivalent multi-process Nginx RSS at 16+ workers under 10k concurrent keepalive connections |
+| **Routing Lookup Scaling** | `< 2 µs` P99 lookup across `10,000` configured `server` blocks × `10` `location` blocks (`100,000` total routes) |
+| **Tier-1 Soft Reload Propagation** | `< 5 ms` from validated snapshot ready to 100% traffic serving new epoch (`ArcSwap::store`) |
+| **Reload Connection Drops (Tier-1 & Tier-2)** | `0` dropped connections, `0` `ECONNREFUSED`, `0` spurious `5xx` under 10k RPS + persistent WS/gRPC |
+| **Soak Stability (24-hour continuous load)** | `0` panics, `0` file descriptor leaks, `< 1%` RSS drift after warmup |
+| **Startup Time (1,000 virtual hosts)** | `< 250 ms` cold parse, validate, compile, and bind |
+
+---
+
+## 4. Functional Requirements
+
+### 4.1 Configuration Parser & Nginx Compatibility (`FR-001` – `FR-015`)
+- **FR-001**: Nginora MUST parse standard Nginx `.conf` files including `#` comments, single/double-quoted strings with escape sequences, unquoted tokens, simple directives (`;`), nested block directives (`{ ... }`), and variable tokens (`$var`, `${var}`).
+- **FR-002**: Nginora MUST support `include <glob>;` relative to the directory of the current config file (or `-p` prefix when applicable), with deterministic lexicographical sorting of glob matches and deterministic circular-include cycle detection.
+- **FR-003**: Parser and semantic errors MUST report exact file path, line number, column number, error code (`NGN-Exxxx`), and source snippet.
+- **FR-004**: Nginora MUST faithfully implement Nginx context inheritance (`main` → `http` → `server` → `location`) for all supported inheritable directives.
+- **FR-005**: Nginora MUST preserve Nginx's exact `add_header` replacement semantics by default for backward compatibility, MUST emit a warning in `nginora audit` when child `add_header` wipes parent headers, and MUST support the Nginora `inherit` modifier (`add_header X-Foo bar always inherit;`).
+- **FR-006**: Nginora MUST compile parsed `.conf` ASTs into a canonical, strongly-typed `serde` Intermediate Representation (`NginoraConfig`) exportable as `.conf`, JSON, or YAML via `nginora dump`.
+- **FR-007**: Nginora MUST support `-g <directives>` command-line global directive injection identically to Nginx.
+- **FR-008**: Nginora MUST recognize and safely handle Tier-3 Nginx compatibility directives (e.g., `worker_rlimit_nofile`, `sendfile`, `tcp_nopush`, `multi_accept`, `use epoll`) as documented no-ops or Pingora equivalents with informational diagnostics instead of crashing drop-in configs.
+- **FR-009**: Nginora MUST support `map` and `geo` lookup blocks, including regex keys (`~`, `~*`), hostnames, default values, and CIDR ranges (`geo`), evaluated **lazily with per-request memoization** (zero CPU cost when unread) and compile-time cycle rejection (`NGN-E0135`).
+- **FR-010**: Nginora MUST support Nginx built-in variables (`$host`, `$http_host`, `$uri`, `$request_uri`, `$args`, `$arg_*`, `$remote_addr`, `$remote_port`, `$server_addr`, `$server_port`, `$server_name`, `$scheme`, `$request_method`, `$server_protocol`, `$http_*`, `$cookie_*`, `$sent_http_*`, `$upstream_addr`, `$upstream_status`, `$upstream_response_time`, `$request_time`, `$status`, `$body_bytes_sent`, `$bytes_sent`, `$ssl_protocol`, `$ssl_cipher`, `$ssl_server_name`, `$request_id`).
+- **FR-011**: Nginora MUST support safe `if` evaluation (`=`, `!=`, `~`, `~*`, `!~`, `!~*`, truthiness) for `return`, `rewrite`, `set`, and header directives without reproducing Nginx's content-phase `if` corruption bugs.
+- **FR-012**: Nginora MUST reject unknown directives by default during `-t` and startup unless explicitly placed in an opted-in migration mode (`--ignore-unknown-directives` diagnostic mode, never silent in production).
+- **FR-013**: Nginora MUST support human-readable units identically to Nginx: sizes (`k`/`K`, `m`/`M`, `g`/`G`) and durations (`ms`, `s`, `m`, `h`, `d`, `w`, `M`, `y`).
+- **FR-014**: Nginora MUST support `nginora -T` to validate and dump the fully expanded configuration (all included files concatenated with `# configuration file <path>:` headers, matching Nginx's `-T` output convention) with secrets redacted.
+- **FR-015**: Nginora MUST support `nginora explain-route` to simulate and display the exact `listen` → `server_name` → `location` → `rewrite` → `proxy_pass` resolution trace for any given Host, Path, Method, and Scheme.
+
+### 4.2 Routing & Request Processing (`FR-016` – `FR-030`)
+- **FR-016**: Nginora MUST implement exact Nginx 5-tier `server_name` matching precedence per listener socket: (1) exact, (2) longest leading wildcard `*.example.com`, (3) longest trailing wildcard `example.*`, (4) regex `~` in declaration order, (5) `default_server` (or first declared `server` on that listener).
+- **FR-017**: Nginora MUST implement exact Nginx 5-tier `location` matching precedence: (1) exact `=`, (2) longest prefix match, (3) immediate stop if longest prefix has `^~`, (4) regex `~` / `~*` in declaration order (first match wins), (5) fallback to remembered longest prefix.
+- **FR-018**: Nginora MUST support nested `location` blocks, named locations (`location @fallback`), `internal;` directive enforcement, and `try_files` (with fallback URI, `=code`, or `@named`).
+- **FR-019**: Nginora MUST implement exact Nginx `proxy_pass` URI normalization and rewriting semantics for BOTH static `proxy_pass` (Cases 1–12: no URI preserves raw `$request_uri`; with URI decodes `$uri` and replaces matched prefix; regex/named locations forbid static URI) AND variable-based `proxy_pass` (Cases 13–16: `proxy_pass http://$backend;` preserves `$request_uri`, while `proxy_pass http://$backend/path;` replaces the entire URI, with dynamic DNS resolution and optional `upstream_deny_cidrs` SSRF protection).
+- **FR-020**: Nginora MUST support `rewrite <regex> <replacement> [last|break|redirect|permanent];` with capture groups (`$1`..`$9`) and loop protection (max 10 internal redirects → `500 Internal Server Error`, matching Nginx).
+- **FR-021**: Nginora MUST support `return <code> [text|URL];` and `error_page <code> ... [=<response>] <uri|@named>;`.
+- **FR-022**: Nginora MUST support `proxy_set_header`, `proxy_hide_header`, `proxy_pass_header`, `proxy_redirect`, `add_header`, and `client_max_body_size` (returning `413 Content Too Large`).
+- **FR-023**: Nginora MUST support `set_real_ip_from`, `real_ip_header`, and `real_ip_recursive` so downstream client IP resolution (`$remote_addr`) is accurate behind L4 load balancers / CDNs and NEVER trusts spoofed `X-Forwarded-For` headers from untrusted peers.
+- **FR-024**: Nginora MUST additionally support explicit parameterized API Gateway routes (`location ~matchit /users/{id}/posts/{*rest}`) compiled via `matchit` (`0.9+`), exposing captured params as `$route_param_<name>`.
+- **FR-025**: Nginora MUST support static file serving (`root`, `alias`, `index`, `autoindex`, `etag`, `If-None-Match`, `If-Modified-Since`, HTTP `Range` requests, MIME type mapping via `types {}` / `default_type`) with strict canonicalized path-traversal protection.
+- **FR-026**: Nginora MUST support response compression (`gzip`, `brotli`, `zstd`) with `Accept-Encoding` content negotiation, `Vary: Accept-Encoding`, MIME filter, minimum length threshold, and skipping already-compressed streams.
+- **FR-027**: Nginora MUST enforce RFC 9110 hop-by-hop header stripping (`Connection`, `Keep-Alive`, `Proxy-Authenticate`, `Proxy-Authorization`, `TE`, `Trailer`, `Transfer-Encoding`, `Upgrade` unless explicitly upgrading).
+- **FR-028**: Nginora MUST support configurable request/response timeouts: `client_header_timeout`, `client_body_timeout`, `keepalive_timeout`, `proxy_connect_timeout`, `proxy_read_timeout`, `proxy_send_timeout`.
+- **FR-029**: Nginora MUST support custom `server_tokens off|on;` (default `off` in Nginora strict security profile, configurable for Nginx parity).
+- **FR-030**: Nginora MUST support `proxy_buffering on|off;` so Server-Sent Events (SSE) and streaming AI/LLM responses flush chunks immediately without buffering stalls.
+
+### 4.3 Upstreams, Load Balancing, Active Health Checks & Dynamic DNS (`FR-031` – `FR-042`)
+- **FR-031**: Nginora MUST support `upstream <name> { ... }` blocks with `server <addr> [weight=N] [max_fails=N] [fail_timeout=T] [max_conns=N] [backup] [down] [slow_start=T];`.
+- **FR-032**: Nginora MUST support load-balancing algorithms: Weighted Round-Robin (default), `least_conn`, `ip_hash`, `hash <key> [consistent];` (Ketama via `pingora-ketama`), `random [two [least_conn]];` (Power-of-Two-Choices).
+- **FR-033**: Nginora MUST share upstream keepalive connection pools across worker threads (governed by `keepalive`, `keepalive_timeout`, `keepalive_requests`).
+- **FR-034**: Nginora MUST support passive health checks (`max_fails` / `fail_timeout`) AND native **active health checks** (`health_check interval=... timeout=... rise=... fall=... type=tcp|http|https|grpc uri=... expect_status=... expect_body=...;`).
+- **FR-035**: Active health checks MUST run asynchronously in background Pingora services so probes never add latency to client requests and state is shared across all worker threads.
+- **FR-036**: Nginora MUST support **TTL-aware dynamic DNS service discovery** (`dns_resolver` / `resolver`) for upstream domain names (A, AAAA, and SRV records), refreshing peers automatically on TTL expiry without dropping connections to still-valid peers.
+- **FR-037**: Nginora MUST support `proxy_next_upstream` (`error`, `timeout`, `invalid_header`, `http_500`, `http_502`, `http_503`, `http_504`, `http_429`, `non_idempotent`, `off`), `proxy_next_upstream_tries`, and `proxy_next_upstream_timeout`. Non-idempotent requests (`POST`, `LOCK`, `PATCH`) MUST NOT be retried unless `non_idempotent` is explicitly configured.
+- **FR-038**: Nginora MUST support upstream TLS verification (`proxy_ssl_verify`, `proxy_ssl_trusted_certificate`, `proxy_ssl_server_name`, `proxy_ssl_name`, `proxy_ssl_certificate` / `proxy_ssl_certificate_key` for upstream mTLS).
+- **FR-039**: Nginora MUST support graceful server draining (`drain` state via Admin API or config) where in-flight requests and sticky sessions finish cleanly while new traffic routes to healthy peers.
+- **FR-040**: When all primary upstream peers are unhealthy, Nginora MUST automatically fail over to `backup` servers; when all servers are unhealthy, Nginora MUST return `502`/`503` promptly without hanging until read timeout.
+- **FR-041**: Nginora MUST support Unix Domain Socket upstreams (`server unix:/path/to/app.sock;`).
+- **FR-042**: Nginora SHOULD support L4 TCP/TLS stream proxying (`stream {}` block with SNI passthrough) in Phase 4.
+
+### 4.4 Protocols (`FR-043` – `FR-048`)
+- **FR-043**: Nginora MUST support HTTP/1.0 and HTTP/1.1 downstream and upstream with persistent keepalive connections.
+- **FR-044**: Nginora MUST support HTTP/2 downstream (`listen 443 ssl http2;` and `http2 on;`, plus `h2c` cleartext HTTP/2) AND HTTP/2 upstream (`proxy_http_version 2;`) with ALPN negotiation, and MUST emit RFC 9113 `421 Misdirected Request` when HTTP/2 connection coalescing sends a `:authority` matching a `server` block with a different `ssl_verify_client` / mTLS policy than the connection's TLS SNI handshake.
+- **FR-045**: Nginora MUST support WebSocket proxying (`Upgrade: websocket`, `Connection: upgrade`) and MUST strictly verify an upstream `101 Switching Protocols` response before switching the stream to tunnel mode (`CVE-2026-2833` invariant).
+- **FR-046**: Nginora MUST support gRPC proxying (`grpc_pass grpc://...;` and `grpcs://...;`) preserving HTTP/2 trailers (`grpc-status`, `grpc-message`), bidirectional streaming, and deadlines.
+- **FR-047**: Nginora MUST support PROXY Protocol v1 and v2 on listeners (`listen ... proxy_protocol;`) restricted to trusted source CIDRs (`set_real_ip_from`).
+- **FR-048**: Nginora MAY support HTTP/3 / QUIC (`listen 443 quic;`) as an opt-in Phase 4 milestone once upstream Pingora HTTP/3 stabilizes.
+
+### 4.5 TLS Termination, Dynamic SNI & ACME Auto-SSL (`FR-049` – `FR-056`)
+- **FR-049**: Nginora MUST support multi-domain TLS termination on shared IP:port listeners using dynamic SNI selection backed by `ArcSwap<CertStore>` (exact hostname → wildcard `*.domain` → default server cert).
+- **FR-050**: Nginora MUST enforce TLS 1.2+ by default (`ssl_protocols TLSv1.2 TLSv1.3;`), secure AEAD cipher suites, and ALPN (`h2`, `http/1.1`, `acme-tls/1`).
+- **FR-051**: Nginora MUST support downstream mutual TLS (`ssl_client_certificate`, `ssl_verify_client on|optional|off`, `ssl_verify_depth`) and expose `$ssl_client_s_dn`, `$ssl_client_verify`, `$ssl_client_serial`.
+- **FR-052**: Nginora MUST embed an automatic ACME client (`instant-acme`) supporting Let's Encrypt / ZeroSSL / custom Pebble ACME directories via `acme {}` block and per-server `acme on;`.
+- **FR-053**: `nginora-acme` MUST support **HTTP-01** (automatically intercepted at `/.well-known/acme-challenge/*` in `request_filter` Sub-phase 2a before `server_name` routing, redirects, or Stage-2 WAF, returning `Ok(true)`), **TLS-ALPN-01** (handled directly inside `TlsAccept` when ALPN is `acme-tls/1`), and **DNS-01** (pluggable providers for wildcard certificates). Configuration validation MUST emit `NGN-E0145` if `challenge http-01` is enabled without any plaintext port-80 listener.
+- **FR-054**: `nginora-acme` MUST renew certificates automatically at 30 days prior to expiry (or 1/3 lifetime remaining) with exponential backoff + jitter, and atomically hot-swap the updated certificate into `ArcSwap<CertStore>` without restarting workers or dropping TLS handshakes.
+- **FR-055**: Private keys and ACME account credentials MUST be persisted with strict `0600` file permissions (directories `0700`) and support atomic write-then-rename.
+- **FR-056**: Nginora SHOULD support OCSP stapling (`ssl_stapling on;`) with background refresh.
+
+### 4.6 Dual-Tier Zero-Downtime Hot Reload & Process Lifecycle (`FR-057` – `FR-065`)
+- **FR-057**: `nginora -s reload` MUST prefer synchronous `POST /v1/config/reload` over the local Admin API UDS when reachable (blocking until the daemon validates, loads certs under its own unprivileged UID, and atomically commits `ArcSwap::store`, returning real daemon errors/epoch/latency), and fall back to local `-t` + `SIGHUP` when `admin_api` is disabled. If validation or cert loading fails, the running snapshot MUST remain completely untouched.
+- **FR-058**: `ConfigDiff::classify(old, new)` MUST automatically detect whether a reload qualifies for **Tier-1 Soft Reload** (unchanged listener socket set and OS-level process settings) or requires **Tier-2 Graceful Upgrade** (added/removed/modified `listen` sockets or binary upgrade).
+- **FR-059**: During a **Tier-1 Soft Reload**, Nginora MUST swap `ArcSwap<RuntimeSnapshot>` atomically in `< 5 ms` without spawning new OS processes, without doubling RSS memory, without closing existing WebSocket/gRPC/SSE streams, and while reusing healthy upstream connection pools whose endpoint configs did not change.
+- **FR-060**: During a **Tier-2 Graceful Upgrade** (`nginora -s upgrade` or `SIGUSR2`), Nginora MUST atomically snapshot any active `RuntimeOverlay` to a `0600` handoff state file, then use Pingora's Unix Domain Socket (`upgrade_sock`) `SCM_RIGHTS` FD handoff so new processes inherit listening sockets with zero `ECONNREFUSED`, while old processes drain active connections within `grace_period_seconds` + `graceful_shutdown_timeout_seconds`.
+- **FR-061**: Every in-flight HTTP request MUST pin a single `Arc<RuntimeSnapshot>` in `NginoraCtx` at request start (`early_request_filter`) so mid-request reloads never produce half-old/half-new routing or header state.
+- **FR-062**: Nginora MUST maintain an in-memory rollback ring buffer of the last `N` (default `10`) compact validated `(EpochMeta, Arc<NginoraConfig>, RuntimeOverlay)` IR snapshots (retaining only `1` active compiled `RuntimeSnapshot` in RAM so rollback history never multiplies memory or pins stale `UpstreamPool`s) to allow `< 50 ms` `POST /v1/config/rollback`.
+- **FR-063**: Nginora MUST support full Nginx CLI lifecycle flags: `-c`, `-p`, `-t`, `-T`, `-q`, `-s reload|upgrade|stop|quit|reopen`, `-v`, `-V`, `-g`.
+- **FR-064**: `nginora -s reopen` (`SIGUSR1`) MUST atomically reopen access and error log files for `logrotate` compatibility without dropping log entries.
+- **FR-065**: Nginora MUST manage OS signals through a dedicated `SignalOrchestrator` implementing Pingora's `ShutdownSignalWatch` trait via `Server::run(RunArgs)` (overriding Pingora's default `run_forever()` signal map so `SIGQUIT` performs Nginx-compatible graceful shutdown rather than FD upgrade): `nginora -s quit` (`SIGQUIT`) MUST perform graceful drain; `nginora -s stop` (`SIGTERM`/`SIGINT`) MUST perform fast shutdown (configurable via `shutdown_on_sigterm fast|graceful;` for container environments). When `daemon on;` is configured, daemonization MUST occur strictly before creating any Tokio runtime (via Pingora `ServerConf::daemon`).
+
+### 4.7 Native WAF, Rate Limiting & Anti-DDoS (`FR-066` – `FR-074`)
+- **FR-066**: Nginora MUST implement Nginx-compatible `limit_req_zone` / `limit_req` (`rate`, `burst`, `nodelay`, `delay`, `limit_req_status`, `limit_req_dry_run`) using a **fixed-capacity sharded set-associative exact GCRA table** (strictly bounded by zone memory size, O(1) inline cache-line eviction, zero rehashing/OOM under spoofed-IP floods), `limit_conn_zone` / `limit_conn` using `CachePadded` sharded atomic counters with RAII release guards, and volumetric anti-DDoS heavy-hitter flood detection using `pingora-limits` (Count-Min Sketch + `inflight`).
+- **FR-067**: Nginora MUST support an optional distributed Redis backend (`rate_limit_backend redis://...;`) using atomic Lua GCRA scripts with configurable fail-open (falling back to local exact GCRA) or fail-closed policy when Redis is unreachable.
+- **FR-068**: Nginora MUST provide a native in-process WAF configured via `waf {}` blocks (inheritable across `http` → `server` → `location`) with modes `off`, `detect_only`, `block`, and `challenge`.
+- **FR-069**: `nginora-waf` MUST execute global Stage-1 checks (global `http`-level IP/CIDR allow/deny, dynamic Admin API IP ban list with TTL, global MaxMind GeoIP/ASN bans, volumetric `pingora-limits` flood check) pre-routing (`early_request_filter` / `request_filter` Sub-phase 2a), and MUST execute `server`/`location`-scoped `allow`/`deny`, GeoIP, and `limit_conn` checks immediately after routing in `request_filter`.
+- **FR-070**: `nginora-waf` MUST include an embedded OWASP Core Rule Set (CRS)-compatible detection suite covering SQL Injection (SQLi), Cross-Site Scripting (XSS), Path Traversal / LFI, Command Injection / RCE, Protocol Enforcement, and Scanner/Bot Signatures, using Aho-Corasick pre-filtering + linear-time `regex` + configurable anomaly scoring (`anomaly_threshold`).
+- **FR-071**: Request body inspection MUST be strictly bounded (`inspect_body_limit`, default `64k`), MIME-filtered (`application/json`, `application/x-www-form-urlencoded`, `text/*`, `application/xml`), and powered by Pingora's native **early body buffering** (`early_request_body_buffer_limit` / retry buffer) inside `request_filter` BEFORE `upstream_peer` so blocked payloads never contact upstream and allowed payloads replay/stream cleanly without hanging. Nginora MUST defend against `Content-Encoding` request-body evasion (bounded decompression `<= 10:1` ratio or `allow_compressed_request_body off;`) and truncation bypass (`on_body_limit inspect_prefix|reject_413;` with `waf_body_truncated` audit flag and `nginora_waf_body_truncated_total` metric).
+- **FR-072**: Nginora MUST support a native Anti-DDoS **JS/Proof-of-Work Challenge** (`mode challenge;` for browser navigations) using stateless HMAC-SHA256-signed short-lived challenge tokens (`120s` TTL) + a bounded lock-free anti-replay nonce cache, issuing an HMAC-SHA256 clearance cookie bound to client IP + User-Agent + expiry.
+- **FR-073**: Nginora MUST support custom WAF rule exclusions (`waf { exclude_rule <id>...; }`) per `http`/`server`/`location` to prevent false positives on legitimate endpoints (e.g., CMS HTML editors or webhook payloads).
+- **FR-074**: Every WAF action MUST emit a structured security event (rule ID, category, anomaly score, client IP, request ID, matched phase) and increment `nginora_waf_events_total`.
+
+### 4.8 Dynamic Control Plane Admin API (`FR-075` – `FR-082`)
+- **FR-075**: Nginora MUST expose a local Control Plane REST/JSON Admin API (`nginora-admin`) disabled unless configured via `admin_api {}`, defaulting to a Unix Domain Socket (`/run/nginora/admin.sock`, `0660`).
+- **FR-076**: If bound to a TCP socket, `admin_api` MUST require TLS with either mTLS client certificates or constant-time-verified Bearer tokens (plaintext TCP Admin API on non-loopback interfaces MUST be rejected at validation time).
+- **FR-077**: Admin API MUST support live read/inspect operations: `GET /v1/health`, `GET /v1/status`, `GET /v1/config`, `GET /v1/upstreams`, `GET /v1/certs`, `GET /v1/waf/status`, `POST /v1/routes/explain`, and `GET /v1/metrics`.
+- **FR-078**: Admin API MUST support live atomic mutations: `POST /v1/config/validate`, `POST /v1/config/reload`, `POST /v1/config/rollback`, upstream server add/remove/weight/drain (`POST/PATCH/DELETE /v1/upstreams/{name}/servers` using `?addr=` query or percent-encoded path), live WAF IP bans with TTL (`POST/DELETE /v1/waf/bans` using `?cidr=` query or percent-encoded path), and TLS certificate upload/renew (`POST /v1/certs/upload`, `POST /v1/certs/{domain}/renew`).
+- **FR-079**: Live runtime mutations MUST update a deterministic **Runtime Overlay** merged cleanly on top of the file-backed base configuration and applied atomically via `ArcSwap::store` (Tier-1 swap), with optional persistence to an overlay state file so bans/drains survive restarts when configured.
+- **FR-080**: All mutating Admin API endpoints MUST enforce optimistic concurrency (via `If-Match: "<snapshot_epoch>"` or server-side serialized mutation queue) so concurrent API calls never overwrite each other silently.
+- **FR-081**: Every Admin API mutation MUST write an immutable audit log entry containing timestamp, caller identity (UID/GID via `SO_PEERCRED` on UDS, CN on mTLS, or token ID), endpoint, diff summary, and resulting `snapshot_epoch`.
+- **FR-082**: Admin API traffic MUST run on an isolated Tokio runtime or dedicated service listener so Data Plane saturation or DDoS cannot starve operator emergency mitigation commands (e.g., pushing an IP ban during an attack).
+
+### 4.9 HTTP Caching, Observability & Drop-In Ecosystem (`FR-083` – `FR-095`)
+- **FR-083**: Nginora MUST support HTTP response caching (`proxy_cache_path` / `cache_zone` + `proxy_cache`) built on `pingora-cache` and `TinyUFO` memory cache (with optional disk tier).
+- **FR-084**: Caching MUST implement RFC 9111 `Cache-Control` semantics, cache key customization (`proxy_cache_key`), `proxy_cache_valid`, `proxy_cache_lock` (request coalescing / stampede protection), `proxy_cache_use_stale` (`updating`, `error`, `timeout`, `http_5xx`), and `X-Cache-Status` (`HIT`, `MISS`, `EXPIRED`, `STALE`, `BYPASS`, `REVALIDATED`).
+- **FR-085**: Admin API MUST support cache purging (`POST /v1/cache/purge` by key or prefix).
+- **FR-086**: Nginora MUST natively expose Prometheus metrics (`metrics {}` block) covering requests, latencies, active connections, upstream health/latencies, reloads, WAF actions, rate-limit rejections, TLS certificate expiry timestamps, and cache hit ratios.
+- **FR-087**: Nginora MUST support structured JSON access logs (default recommended format) AND classic Nginx `log_format` templates (`combined`, custom `$var` templates) with buffered asynchronous disk writing (`access_log ... buffer=64k flush=5s;`) and `stdout`/`stderr` targets for containers.
+- **FR-088**: Nginora MUST support OpenTelemetry distributed tracing (`tracing {}` block) via lightweight OTLP/HTTP export (avoiding heavy `tonic`/`prost` gRPC bloat), propagating W3C `traceparent`/`tracestate` and emitting spans for proxy ingress, WAF, and upstream calls with configurable sampling.
+- **FR-089**: Nginora MUST generate a unique `$request_id` (UUIDv7 or 128-bit hex) per request (or preserve an incoming trusted trace/request ID when configured).
+- **FR-090**: Nginora MUST support `systemd` readiness notification (`sd_notify` `READY=1`, `RELOADING=1`, `STOPPING=1`) on Linux.
+- **FR-091**: Nginora MUST accept standard Linux distribution `/etc/nginx/nginx.conf` tuning directives (Ubuntu, Debian, Alpine, official Docker `nginx:stable` defaults such as `types_hash_max_size`, `server_names_hash_bucket_size`, `ssl_session_cache`, `ssl_session_timeout`, `ssl_session_tickets`, `gzip_proxied`, `gzip_buffers`, `gzip_http_version`, `proxy_buffers`, `proxy_buffer_size`, `client_body_buffer_size`, `open_file_cache`) as mapped equivalents or Tier-3 no-ops with `NGN-I0301` notices so stock distro configs pass `nginora -t` with zero modifications.
+- **FR-092**: Nginora MUST support `auth_request` and `auth_request_set` async subrequest authorization using Pingora's shared connection pool inside `request_filter` (allowing `2xx`, propagating `401`/`403`, failing `500` otherwise).
+- **FR-093**: Nginora MUST support `mirror` and `mirror_request_body` non-blocking fire-and-forget traffic shadowing on a bounded background queue (dropping gracefully with `nginora_mirror_dropped_total` on shadow congestion so primary latency is unaffected).
+- **FR-094**: Nginora MUST support `split_clients` (deterministic MurmurHash3 percentage bucketing), `expires`, and `charset` with zero-allocation compiled hot paths.
+- **FR-095**: Nginora MUST provide a pure-Rust `#![forbid(unsafe_code)]` async FastCGI client (`nginora-fastcgi`) supporting `fastcgi_pass` (TCP & Unix Domain Socket), `fastcgi_param`, `fastcgi_index`, `fastcgi_split_path_info`, `fastcgi_read_timeout`, and `fastcgi_keep_conn` (cross-thread pooled) so PHP-FPM / WordPress / Laravel hosting stacks migrate by simply replacing `nginx` with `nginora`.
+
+---
+
+## 5. Non-Functional Requirements (`NFR-001` – `NFR-018`)
+
+### 5.1 Reliability & Resilience
+- **NFR-001**: No single malformed HTTP request, oversized header, slow client, or unreachable upstream SHALL crash the Nginora process or degrade unrelated virtual hosts.
+- **NFR-002**: All bounded queues, buffers, header counts, URI lengths, and body inspection buffers MUST enforce explicit upper bounds (default: max header block `32k`, max header count `100`, max URI `8k`, `client_max_body_size 1m`).
+- **NFR-003**: Upstream failures MUST isolate cleanly via passive + active health checks and per-upstream connection caps (`max_conns`).
+- **NFR-004**: Control Plane failures (Redis down, ACME CA unreachable, OTel collector down) MUST degrade gracefully without halting Data Plane traffic forwarding.
+
+### 5.2 Security
+- **NFR-005**: Zero `unsafe` Rust code in any `nginora-*` crate (`#![forbid(unsafe_code)]`).
+- **NFR-006**: Strict RFC 9112/9113 HTTP framing validation; reject ambiguous `Content-Length` + `Transfer-Encoding` combinations, bare CR/LF header injection, and invalid HTTP/2 pseudo-headers with `400 Bad Request`.
+- **NFR-007**: Enforce `CVE-2026-2833` invariant: reject or defer connection upgrade streaming until upstream returns `101 Switching Protocols`.
+- **NFR-008**: Drop root privileges (`user nginora;` / `CAP_NET_BIND_SERVICE`) immediately after privileged port binding.
+- **NFR-009**: Constant-time comparison (`subtle::ConstantTimeEq`) for Admin API tokens and JS Challenge HMAC validation.
+- **NFR-010**: All dependencies audited automatically via `cargo-audit` and `cargo-deny` (license + advisory policy) in CI.
+
+### 5.3 Performance & Efficiency
+- **NFR-011**: Zero mutex locks and zero config parsing on the request hot path.
+- **NFR-012**: Request routing lookup complexity MUST be $O(k)$ expected time in hostname/URI length $k$ ($O(1)$ independent of total virtual host/route count $N$) for exact, wildcard, prefix, and `matchit` routes, and strictly linear $O(k)$ amortized / $O(k \cdot M)$ worst-case (never exponential backtracking) for regex routes.
+- **NFR-013**: Startup and reload config compilation MUST scale linearly $O(N)$ with total directives (10,000 virtual hosts compiled in `< 1s`).
+- **NFR-014**: Stripped LTO release binary `< 40 MB` with default features (`tls-openssl`, `waf`, `acme`, `admin`, `fastcgi`, `cache`), and `< 22 MB` in minimal core-proxy Cargo profile (heavy optional extras `redis`, `geoip`, `otel`, `tls-rustls`, `tls-boringssl` feature-gated).
+
+### 5.4 Portability, Maintainability & Testing
+- **NFR-015**: Tier-1 Production OS target: Linux (`x86_64`, `aarch64`, glibc & musl). Tier-2 Developer OS target: macOS (`aarch64`, `x86_64`) for local dev/testing (note: Pingora UDS FD upgrade is Linux-primary; Tier-1 `ArcSwap` reload MUST work identically on both Linux and macOS).
+- **NFR-016**: Minimum 85% line coverage on `nginora-ast`, `nginora-config`, `nginora-router`, and `nginora-waf`; 100% pass rate on the Nginx Conformance & Differential Test Suite before any release.
+- **NFR-017**: Every public Rust API, config directive, Admin API endpoint, and Prometheus metric MUST follow Semantic Versioning (`semver`) after `v1.0.0`.
+- **NFR-018**: All configuration error codes (`NGN-Exxxx`, `NGN-Wxxxx`) MUST remain stable across minor versions for automation/CI parsing.
+
+---
+
+## 6. Explicit Non-Goals (v1.0 Scope Boundaries)
+
+To preserve architectural focus, performance, and security, the following are **explicitly out of scope for v1.0**:
+1. **Binary Nginx C Module ABI Compatibility (`.so` / `load_module`)**: Loading legacy C Nginx shared objects would destroy Rust memory safety and Pingora's threading model. Native Rust modules replace them.
+2. **Embedded LuaJIT / OpenResty Runtime**: OpenResty scripts (`content_by_lua_block`, etc.) are not supported in v1.0. Dynamic extensibility will be evaluated via WebAssembly (Wasm/Proxy-Wasm) post-v1.0.
+3. **Apache `.htaccess` Per-Directory Runtime Parsing**: Incompatible with compiled immutable snapshots and high-throughput proxying.
+4. **Mail Proxy (`mail {}` — IMAP/POP3/SMTP)**: Nginora targets HTTP/HTTPS, API Gateway, WebSocket, gRPC, and L4 TCP/TLS streams.
+5. **uWSGI / SCGI Legacy Protocols in v1.0**: `fastcgi_pass` (PHP-FPM) IS supported natively via `nginora-fastcgi` in v1.0; only legacy `uwsgi_pass` and `scgi_pass` remain deferred post-v1.0 (modern Python/WSGI/ASGI apps run behind HTTP/1.1 or HTTP/2 `proxy_pass`).
+6. **Reproducing Known Nginx Security Bugs or "If is Evil" Undefined Behavior**: Where Nginx exhibits documented bugs (e.g., `if` corrupting `try_files` or silently dropping `proxy_pass` headers), Nginora implements deterministic, safe semantics and documents the improvement explicitly.
