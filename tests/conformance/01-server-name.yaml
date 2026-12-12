@@ -84,7 +84,7 @@ nginx_conf: |
           server_name ~^pr-(?<pr_num>[0-9]+)\.preview\.test$;
           location / {
               proxy_set_header X-PR-Num $pr_num;
-              proxy_pass http://{{upstream.vhost_echo.addr}}/regex-first;
+              proxy_pass http://{{upstream.vhost_echo.addr}}/regex-first/;
           }
       }
 
@@ -186,7 +186,7 @@ cases:
       status: 200
       upstream_received:
         upstream: vhost_echo
-        raw_uri: /regex-first
+        raw_uri: /regex-first/check
         headers:
           x-pr-num: "42"
 
