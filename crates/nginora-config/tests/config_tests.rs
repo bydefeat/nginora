@@ -466,11 +466,23 @@ fn semantic_validator_catches_all_error_and_warning_codes() -> TestResult {
     // NGN-E0140: Plaintext non-loopback admin_api
     expect_err_code("admin_api { listen 0.0.0.0:9443; }", DiagnosticCode::E0140)?;
 
-    // NGN-E0145: ACME http-01 without port-80 listener
+    // NGN-E0145: ACME http-01 without port-80 (or plaintext loopback) listener
     expect_err_code(
         "acme { email a@b.com; challenge http-01; } http { server { listen 443 ssl; acme on; } }",
         DiagnosticCode::E0145,
     )?;
+    expect_err_code(
+        "acme { email a@b.com; challenge http-01; } http { server { listen 0.0.0.0:8080; acme on; } }",
+        DiagnosticCode::E0145,
+    )?;
+    let loopback_acme = compile_from_str(
+        "acme { email a@b.com; challenge http-01; } http { server { listen 127.0.0.1:18080; return 301 https://$host$request_uri; } }",
+    )
+    .map_err(|e| format!("{e:?}"))?;
+    assert_eq!(
+        loopback_acme.config.http.default_type, "text/plain",
+        "omitted default_type must match official nginx 'text/plain'"
+    );
 
     // NGN-E0199: Unsupported C module / OpenResty directive
     expect_err_code(

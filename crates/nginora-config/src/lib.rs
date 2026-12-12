@@ -923,7 +923,7 @@ pub struct HttpConfig {
 impl Default for HttpConfig {
     fn default() -> Self {
         Self {
-            default_type: "application/octet-stream".to_owned(),
+            default_type: "text/plain".to_owned(),
             mime_types: BTreeMap::new(),
             charset: None,
             server_tokens: false,

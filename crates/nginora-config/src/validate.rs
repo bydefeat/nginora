@@ -343,16 +343,18 @@ fn check_acme_requirements(
     if acme.challenge == AcmeChallenge::Http01
         && (!config.http.servers.is_empty() || !meta.server_acme_spans.is_empty())
     {
-        let has_plaintext_port_80 = config.http.servers.iter().any(|srv| {
-            srv.listens
-                .iter()
-                .any(|l| !l.ssl && extract_listen_port(&l.addr) == Some(80))
+        let has_plaintext_http01_listener = config.http.servers.iter().any(|srv| {
+            srv.listens.iter().any(|l| {
+                !l.ssl
+                    && (extract_listen_port(&l.addr) == Some(80)
+                        || is_loopback_listen_addr(&l.addr))
+            })
         });
 
-        if !has_plaintext_port_80 {
+        if !has_plaintext_http01_listener {
             diagnostics.push(Diagnostic::error(
                 DiagnosticCode::E0145,
-                "ACME 'challenge http-01' is configured without any plaintext port-80 'listen' directive",
+                "ACME 'challenge http-01' is configured without any plaintext port-80 (or loopback) 'listen' directive",
                 meta.acme_span,
                 Some(
                     "add a 'server { listen 80; ... }' block or switch ACME challenge to 'tls-alpn-01' or 'dns-01'"
