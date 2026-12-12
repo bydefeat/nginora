@@ -1,6 +1,54 @@
 #![forbid(unsafe_code)]
+#![deny(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing
+)]
 
 //! Automated TLS (`instant-acme`) supporting HTTP-01, TLS-ALPN-01, and DNS-01 challenges,
-//! `0600` atomic certificate storage, and background renewal scheduling.
+//! `0600` atomic certificate storage with [`nginora_config::SecretString`] redaction, and
+//! non-blocking background renewal scheduling.
+//!
+//! Layer-2 crate: depends only on `nginora-config` (never on sibling Layer-2 crates).
 
+pub mod challenge;
+pub mod client;
+pub mod dns;
+pub mod error;
+pub mod manager;
+pub mod scheduler;
+pub mod storage;
+pub mod x509;
+
+pub use challenge::{
+    ACME_HTTP01_PREFIX, ACME_TLS_ALPN_NAME, ACME_TLS_ALPN_PROTOCOL, Alpn01ChallengeMap,
+    Alpn01ValidationCert, Http01ChallengeMap, ID_PE_ACME_IDENTIFIER_OID, extract_http01_token,
+    generate_tls_alpn01_cert, generate_tls_alpn01_cert_async, is_valid_acme_token,
+    normalize_sni_domain,
+};
+pub use client::{
+    AcmeOrderClient, InstantAcmeClient, MockAcmeCaClient, base64url_no_pad, sha256_pure,
+    sign_mock_certificate_chain,
+};
+pub use dns::{
+    BoxFuture, CloudflareDnsProvider, Dns01Provider, DnsHttpRequest, DnsHttpResponse,
+    DnsHttpTransport, InMemoryDns01Provider, Route53DnsProvider, WebhookDnsPayload,
+    WebhookDnsProvider, dns01_record_fqdn,
+};
+pub use error::AcmeError;
+pub use manager::{
+    AcmeCertRegistry, AcmeManager, AcmeManagerBuilder, AcmeMetricsSnapshot, CertStoreUpdateSink,
+    FnCertUpdateSink, extract_acme_domain_groups, validate_acme_config,
+};
 pub use nginora_config::{AcmeChallenge, AcmeConfig};
+pub use scheduler::{RenewalBackoff, RenewalConfig, RenewalHandle, RenewalScheduler};
+pub use storage::{
+    CertPersistence, CertificateSummary, DomainLeaseGuard, IssuedCertificate, StoredCertMeta,
+    current_unix_timestamp, sanitize_domain_dir_name, verify_secret_file_mode_0600,
+};
+pub use x509::{
+    AcmeKeyType, GeneratedCsr, ParsedCertMetadata, extract_first_cert_der_from_pem,
+    extract_tls_alpn01_acme_identifier, generate_csr, generate_csr_async,
+    parse_leaf_cert_metadata_from_der, parse_leaf_cert_metadata_from_pem,
+};
