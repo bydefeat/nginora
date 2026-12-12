@@ -1,0 +1,66 @@
+[package]
+name = "nginora-fuzz"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.85"
+publish = false
+description = "Continuous fuzzing targets (cargo-fuzz / libFuzzer + offline corpus replay) for Nginora"
+
+[package.metadata]
+cargo-fuzz = true
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+indexing_slicing = "deny"
+
+[features]
+default = []
+# When running under `cargo-fuzz` with crates.io access, uncomment `libfuzzer-sys` below
+# and change this line to `libfuzzer = ["dep:libfuzzer-sys"]`, then run:
+#   cargo fuzz run <target> --features libfuzzer
+libfuzzer = []
+
+[dependencies]
+bytes = "1"
+http = "1"
+# libfuzzer-sys = { version = "0.4", optional = true }
+nginora-ast = { path = "../crates/nginora-ast" }
+nginora-config = { path = "../crates/nginora-config" }
+nginora-router = { path = "../crates/nginora-router" }
+nginora-waf = { path = "../crates/nginora-waf" }
+
+[[bin]]
+name = "conf_parser"
+path = "fuzz_targets/conf_parser.rs"
+test = true
+doc = false
+bench = false
+
+[[bin]]
+name = "uri_proxy_pass"
+path = "fuzz_targets/uri_proxy_pass.rs"
+test = true
+doc = false
+bench = false
+
+[[bin]]
+name = "waf_engine"
+path = "fuzz_targets/waf_engine.rs"
+test = true
+doc = false
+bench = false
+
+[[bin]]
+name = "var_expansion"
+path = "fuzz_targets/var_expansion.rs"
+test = true
+doc = false
+bench = false
+
+[workspace]
+members = ["."]
