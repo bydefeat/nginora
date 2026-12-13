@@ -1258,3 +1258,69 @@ async fn tier2_listener_change_rejected_on_soft_reload() -> TestResult {
     let _: &BTreeMap<_, _> = &snap.load().config.http.upstreams;
     Ok(())
 }
+
+#[tokio::test]
+async fn unix_socket_handoff_preserves_replacement_inode_on_old_shutdown() -> TestResult {
+    let dir = std::env::temp_dir().join(format!(
+        "nginora-admin-uds-handoff-{}",
+        TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::create_dir_all(&dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o750))?;
+    }
+    let sock_path = dir.join("admin.sock");
+
+    let snap = RuntimeSnapshot::bootstrap(1, sample_config()).into_shared();
+    let admin_cfg = sample_admin_config(Some(sock_path.clone()), None);
+    let coord1 = Arc::new(ControlPlaneCoordinator::new(
+        Arc::clone(&snap),
+        admin_cfg.clone(),
+        None,
+    ));
+    let coord2 = Arc::new(ControlPlaneCoordinator::new(snap, admin_cfg, None));
+
+    let handle1 = match AdminServer::new(coord1)
+        .spawn_unix(sock_path.clone(), 0o660)
+        .await
+    {
+        Ok(h) => h,
+        Err(err) if is_sandbox_perm_err(&err.to_string()) => {
+            let _ = std::fs::remove_dir_all(&dir);
+            return Ok(());
+        }
+        Err(err) => return Err(err.into()),
+    };
+
+    // Simulate Tier-2 `-u` replacement rebinding the same Unix socket path before predecessor drains.
+    let handle2 = AdminServer::new(coord2)
+        .spawn_unix(sock_path.clone(), 0o660)
+        .await?;
+
+    // Shutting down the old server MUST NOT unlink the new server's live socket inode.
+    handle1.shutdown();
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+
+    assert!(
+        std::fs::symlink_metadata(&sock_path).is_ok(),
+        "old server shutdown unlinked replacement server's live UDS socket"
+    );
+
+    let mut stream = UnixStream::connect(&sock_path).await?;
+    stream
+        .write_all(b"GET /v1/health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .await?;
+    let mut resp = Vec::new();
+    stream.read_to_end(&mut resp).await?;
+    assert!(
+        String::from_utf8(resp)?.starts_with("HTTP/1.1 200 OK"),
+        "expected replacement UDS server to remain reachable after old shutdown"
+    );
+
+    handle2.shutdown();
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}

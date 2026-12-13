@@ -23,13 +23,15 @@ use nginora_acme::{
 use nginora_admin::{
     AcmeRenewResponse, AdminApiConfig, AdminError, CachePurgeRequest,
     CertSummary as AdminCertSummary, CertUploadRequest, ControlPlaneCoordinator, DiagnosticItem,
-    IsolatedAdminRuntime, RuntimeHooks, spawn_isolated_admin_runtime,
+    IsolatedAdminRuntime, RuntimeHooks, spawn_isolated_admin_runtime_with_upgrade,
 };
 use nginora_config::{CompileOutput, NginoraConfig, ReloadTier, RuntimeOverlay};
 use nginora_proxy::{
     CertSource, CompiledCert, ProxyRuntimeEngine, RuntimeSnapshot, SnapshotCompiler,
 };
-use nginora_telemetry::{MetricsServer, TelemetryHandle, TelemetryRuntimeActivator};
+use nginora_telemetry::{
+    MetricsServer, TelemetryError, TelemetryHandle, TelemetryRuntimeActivator,
+};
 use nginora_waf::WafEngine;
 use pingora_core::prelude::background_service;
 use pingora_core::server::{RunArgs, Server, ShutdownWatch};
@@ -777,12 +779,64 @@ impl BackgroundService for PostBootstrapLifecycleService {
         }
 
         // 4. Bind semaphore-gated Prometheus `/metrics` scrape listener if `metrics {}` is present
+        //    (during Tier-2 upgrades, asynchronously retry transient `AddrInUse` while the draining
+        //    predecessor exits after `CLOSE_TIMEOUT`, without blocking `sd_notify` readiness).
         if let Some(ref metrics_cfg) = self.config.metrics {
             match MetricsServer::bind(metrics_cfg, Arc::clone(&self.telemetry.metrics)).await {
                 Ok(metrics_srv) => {
                     let metrics_shutdown = shutdown.clone();
                     tokio::spawn(async move {
                         let _ = metrics_srv.serve(metrics_shutdown).await;
+                    });
+                }
+                Err(TelemetryError::Io(io_err))
+                    if self.upgrade_mode && io_err.kind() == std::io::ErrorKind::AddrInUse =>
+                {
+                    let retry_cfg = metrics_cfg.clone();
+                    let retry_registry = Arc::clone(&self.telemetry.metrics);
+                    let mut retry_shutdown = shutdown.clone();
+                    tracing::debug!(
+                        listen = %retry_cfg.listen,
+                        "Prometheus metrics listener busy during Tier-2 upgrade; retrying in background"
+                    );
+                    tokio::spawn(async move {
+                        const MAX_UPGRADE_BIND_ATTEMPTS: usize = 40;
+                        const UPGRADE_RETRY_INTERVAL: Duration = Duration::from_millis(200);
+
+                        for _ in 0..MAX_UPGRADE_BIND_ATTEMPTS {
+                            tokio::select! {
+                                changed = retry_shutdown.changed() => {
+                                    if changed.is_err() || *retry_shutdown.borrow() {
+                                        return;
+                                    }
+                                }
+                                () = tokio::time::sleep(UPGRADE_RETRY_INTERVAL) => {}
+                            }
+                            match MetricsServer::bind(&retry_cfg, Arc::clone(&retry_registry)).await
+                            {
+                                Ok(metrics_srv) => {
+                                    let _ = metrics_srv.serve(retry_shutdown).await;
+                                    return;
+                                }
+                                Err(TelemetryError::Io(retry_io))
+                                    if retry_io.kind() == std::io::ErrorKind::AddrInUse =>
+                                {
+                                    continue;
+                                }
+                                Err(retry_err) => {
+                                    tracing::error!(
+                                        listen = %retry_cfg.listen,
+                                        error = %retry_err,
+                                        "failed to bind Prometheus metrics scrape listener"
+                                    );
+                                    return;
+                                }
+                            }
+                        }
+                        tracing::error!(
+                            listen = %retry_cfg.listen,
+                            "timed out waiting to bind Prometheus metrics scrape listener after Tier-2 upgrade"
+                        );
                     });
                 }
                 Err(err) => {
@@ -798,7 +852,10 @@ impl BackgroundService for PostBootstrapLifecycleService {
         // 5. Launch isolated 2-thread Control Plane Admin API runtime sharing the SINGLE unified
         // `ControlPlaneCoordinator` (`NGN-SEC-015`).
         let isolated_admin: Option<IsolatedAdminRuntime> = if self.admin_enabled {
-            match spawn_isolated_admin_runtime(Arc::clone(&self.coordinator)) {
+            match spawn_isolated_admin_runtime_with_upgrade(
+                Arc::clone(&self.coordinator),
+                self.upgrade_mode,
+            ) {
                 Ok(rt) => Some(rt),
                 Err(err) => {
                     tracing::error!(
@@ -1097,9 +1154,16 @@ pub fn run_server_process(cli: &Cli) -> Result<(), CliError> {
     let mut server = Server::new_with_opt_and_conf(Some(pingora_opt), pingora_conf);
     let bootstrap_handle = server.bootstrap_as_a_service();
 
-    engine
+    let attached_services = engine
         .attach_to_pingora_server(&mut server)
         .map_err(|e| CliError::Io(format!("failed to attach proxy listeners: {e}")))?;
+    for handle in attached_services
+        .listener_handles
+        .iter()
+        .chain(attached_services.background_handles.iter())
+    {
+        handle.add_dependency(&bootstrap_handle);
+    }
 
     let lifecycle_svc = background_service(
         "Nginora Post-Bootstrap Lifecycle",
@@ -1128,6 +1192,7 @@ pub fn run_server_process(cli: &Cli) -> Result<(), CliError> {
     );
     let lifecycle_handle = server.add_service(lifecycle_svc);
     lifecycle_handle.add_dependency(&bootstrap_handle);
+    lifecycle_handle.add_dependencies(&attached_services.listener_handles);
 
     let signal_watch = NginoraSignalWatch::new(orchestrator);
     let run_args = RunArgs {

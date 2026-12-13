@@ -33,7 +33,7 @@ use crate::diagnostics::{
 };
 use crate::lifecycle::{
     LifecycleError, OverlayHandoff, RollbackRingBuffer, SdNotify, apply_global_directives,
-    validate_runtime_security_paths,
+    resolve_prefix_path, validate_runtime_security_paths,
 };
 
 /// POSIX and synthetic lifecycle events handled by [`SignalOrchestrator`] and
@@ -852,6 +852,15 @@ impl SignalOrchestrator {
         })?;
 
         // 3. Resolve replacement binary executable and spawn with `-u` (+ `--strict` per NGN-SEC-032)
+        let upgrade_sock_path =
+            resolve_prefix_path(&self.options.prefix, &validated_cfg.main.upgrade_sock);
+        if cfg!(target_os = "linux")
+            && let Ok(meta) = std::fs::symlink_metadata(&upgrade_sock_path)
+            && !meta.file_type().is_symlink()
+        {
+            let _ = std::fs::remove_file(&upgrade_sock_path);
+        }
+
         let exe = match &self.options.binary_path {
             Some(p) => p.clone(),
             None => std::env::current_exe().map_err(|err| ReloadError::UpgradeFailed {
@@ -872,11 +881,47 @@ impl SignalOrchestrator {
             ),
         })?;
 
-        // 4. Brief health window check: if child fails validation/cert/port bind before handoff,
-        // abort upgrade and keep old process serving traffic uninterrupted!
+        // 4. Poll early child status + Linux `upgrade_sock` bind readiness in 5ms steps up to
+        // `upgrade_child_check_delay`: catches immediate boot failures cleanly while avoiding
+        // Pingora's 1s `No incoming socket transfer` stall once `upgrade_sock` is bound.
         let check_delay = self.options.upgrade_child_check_delay;
         if !check_delay.is_zero() {
-            tokio::time::sleep(check_delay).await;
+            let poll_step = Duration::from_millis(5);
+            let deadline = Instant::now() + check_delay;
+            loop {
+                match child.try_wait() {
+                    Ok(Some(status)) => {
+                        let _ = std::fs::remove_file(&handoff_path);
+                        return Err(ReloadError::UpgradeFailed {
+                            code: DiagnosticCode::E0402,
+                            reason: format!(
+                                "replacement process (PID {}) exited prematurely with status {status}",
+                                child.id()
+                            ),
+                        });
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        return Err(ReloadError::UpgradeFailed {
+                            code: DiagnosticCode::E0402,
+                            reason: format!("failed to inspect replacement process status: {err}"),
+                        });
+                    }
+                }
+
+                if cfg!(target_os = "linux")
+                    && std::fs::symlink_metadata(&upgrade_sock_path).is_ok()
+                {
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                    break;
+                }
+
+                let now = Instant::now();
+                if now >= deadline {
+                    break;
+                }
+                tokio::time::sleep((deadline - now).min(poll_step)).await;
+            }
         }
 
         match child.try_wait() {

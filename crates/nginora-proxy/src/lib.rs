@@ -12,6 +12,7 @@
 
 pub mod cache;
 pub mod proxy;
+pub mod proxy_protocol;
 pub mod response;
 pub mod snapshot;
 pub mod tls;
@@ -26,8 +27,11 @@ pub use cache::{
 pub use nginora_config::{ConfigDiff, NginoraConfig, ReloadTier, RuntimeOverlay};
 pub use nginora_router::{LocationId, ServerId};
 pub use proxy::{
-    DEFAULT_MIRROR_QUEUE_CAPACITY, MirrorTask, NginoraCtx, NginoraProxy, ProxyProtocolClientMeta,
-    ProxyRuntimeEngine,
+    AttachedProxyServices, DEFAULT_MIRROR_QUEUE_CAPACITY, MirrorTask, NginoraCtx, NginoraProxy,
+    ProxyProtocolClientMeta, ProxyRuntimeEngine,
+};
+pub use proxy_protocol::{
+    PreTlsConnectionHook, ProxyProtocolScan, consume_proxy_protocol_l4, scan_proxy_protocol,
 };
 pub use response::{
     CompiledExpires, CompiledHeaderTemplate, CompiledResponsePolicy, ContentEncoding,

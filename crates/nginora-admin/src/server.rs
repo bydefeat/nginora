@@ -216,8 +216,15 @@ impl AdminServer {
         let configured_group = self.coordinator.admin_config().group.clone();
         let path_for_bind = path.clone();
 
-        let std_listener = tokio::task::spawn_blocking(move || {
-            bind_unix_socket_atomic(&path_for_bind, mode, configured_group.as_deref())
+        let (std_listener, bound_inode_id) = tokio::task::spawn_blocking(move || {
+            use std::os::unix::fs::MetadataExt as _;
+
+            let listener =
+                bind_unix_socket_atomic(&path_for_bind, mode, configured_group.as_deref())?;
+            let inode_id = std::fs::symlink_metadata(&path_for_bind)
+                .ok()
+                .map(|meta| (meta.dev(), meta.ino()));
+            Ok::<_, AdminError>((listener, inode_id))
         })
         .await
         .map_err(|err| AdminError::internal(format!("socket setup worker failed: {err}")))??;
@@ -275,9 +282,18 @@ impl AdminServer {
                     }
                 }
             }
-            // NGN-SEC-075: Offload filesystem unlink on shutdown off async Tokio workers.
+            // NGN-SEC-075 & Tier-2 handoff safety: only unlink the UDS path on shutdown if its
+            // `(dev, ino)` still matches the socket bound by this process (never delete a live
+            // replacement process's rebound UDS socket!).
             let _ = tokio::task::spawn_blocking(move || {
-                let _ = std::fs::remove_file(&sock_cleanup);
+                use std::os::unix::fs::MetadataExt as _;
+
+                if let Some(expected_id) = bound_inode_id
+                    && let Ok(cur_meta) = std::fs::symlink_metadata(&sock_cleanup)
+                    && (cur_meta.dev(), cur_meta.ino()) == expected_id
+                {
+                    let _ = std::fs::remove_file(&sock_cleanup);
+                }
             })
             .await;
         });
@@ -323,7 +339,14 @@ impl AdminServer {
         };
 
         let listener = TcpListener::bind(addr).await.map_err(|err| {
-            AdminError::internal(format!("failed to bind admin TCP listener '{addr}': {err}"))
+            let suffix = if err.kind() == std::io::ErrorKind::AddrInUse {
+                " (address already in use)"
+            } else {
+                ""
+            };
+            AdminError::internal(format!(
+                "failed to bind admin TCP listener '{addr}'{suffix}: {err}"
+            ))
         })?;
         let local_addr = listener.local_addr().map_err(|err| {
             AdminError::internal(format!("failed to read bound TCP address: {err}"))
@@ -408,6 +431,16 @@ impl AdminServer {
 pub fn spawn_isolated_admin_runtime(
     coordinator: Arc<ControlPlaneCoordinator>,
 ) -> Result<IsolatedAdminRuntime, AdminError> {
+    spawn_isolated_admin_runtime_with_upgrade(coordinator, false)
+}
+
+/// Launches [`AdminServer`] on an **isolated 2-thread Tokio runtime**, optionally retrying
+/// transient `AddrInUse` TCP binds during Tier-2 upgrades (`upgrade_mode == true`) while the
+/// draining predecessor releases its non-transferred admin port after Pingora's `CLOSE_TIMEOUT`.
+pub fn spawn_isolated_admin_runtime_with_upgrade(
+    coordinator: Arc<ControlPlaneCoordinator>,
+    upgrade_mode: bool,
+) -> Result<IsolatedAdminRuntime, AdminError> {
     let cfg = coordinator.admin_config();
     let target = AdminBindTarget::from_config(&cfg.listen, cfg.mode, cfg.ssl)?;
     // Eagerly validate TLS acceptor configuration before spawning the background thread (`NGN-SEC-001`).
@@ -433,14 +466,37 @@ pub fn spawn_isolated_admin_runtime(
             };
 
             rt.block_on(async move {
-                let server = AdminServer::new(coordinator);
-                match server.spawn_from_config().await {
-                    Ok(handle) => {
-                        let _ = shutdown_rx.changed().await;
-                        handle.shutdown();
-                    }
-                    Err(err) => {
-                        error!(error = %err, "nginora-admin failed to start");
+                const MAX_UPGRADE_BIND_ATTEMPTS: usize = 40;
+                const UPGRADE_RETRY_INTERVAL: Duration = Duration::from_millis(200);
+
+                let mut attempt = 0usize;
+                loop {
+                    let server = AdminServer::new(Arc::clone(&coordinator));
+                    match server.spawn_from_config().await {
+                        Ok(handle) => {
+                            let _ = shutdown_rx.changed().await;
+                            handle.shutdown();
+                            break;
+                        }
+                        Err(err)
+                            if upgrade_mode
+                                && attempt < MAX_UPGRADE_BIND_ATTEMPTS
+                                && is_admin_addr_in_use_error(&err) =>
+                        {
+                            attempt = attempt.saturating_add(1);
+                            tokio::select! {
+                                changed = shutdown_rx.changed() => {
+                                    if changed.is_err() || *shutdown_rx.borrow() {
+                                        break;
+                                    }
+                                }
+                                () = tokio::time::sleep(UPGRADE_RETRY_INTERVAL) => {}
+                            }
+                        }
+                        Err(err) => {
+                            error!(error = %err, "nginora-admin failed to start");
+                            break;
+                        }
                     }
                 }
             });
@@ -453,6 +509,11 @@ pub fn spawn_isolated_admin_runtime(
         shutdown_tx,
         thread: Some(thread),
     })
+}
+
+fn is_admin_addr_in_use_error(err: &AdminError) -> bool {
+    let lower = err.to_string().to_ascii_lowercase();
+    lower.contains("address already in use") || lower.contains("addrinuse")
 }
 
 async fn serve_tls_stream<S>(

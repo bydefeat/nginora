@@ -850,3 +850,282 @@ async fn tier2_listener_upgrade_zero_dropped_connections() -> Result<(), Conform
     up_slow.shutdown().await;
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tier2_upgrade_without_reuseport_preserves_listeners_admin_and_metrics()
+-> Result<(), ConformanceError> {
+    use tokio::net::UnixStream;
+
+    let nginora_bin = ensure_nginora_binary()?;
+
+    let up_fast = RunningMockUpstream::spawn(
+        "fast-no-reuseport".to_owned(),
+        MockUpstreamSpec {
+            protocol: UpstreamProtocol::Http1,
+            mode: UpstreamMode::StaticStatus,
+            status: Some(200),
+            body: Some("fast-no-reuseport-ok".to_owned()),
+            delay_ms: None,
+            ..MockUpstreamSpec::default()
+        },
+    )
+    .await?;
+
+    let up_slow = RunningMockUpstream::spawn(
+        "slow-no-reuseport".to_owned(),
+        MockUpstreamSpec {
+            protocol: UpstreamProtocol::Http1,
+            mode: UpstreamMode::StaticStatus,
+            status: Some(200),
+            body: Some("slow-no-reuseport-ok".to_owned()),
+            delay_ms: Some(250),
+            ..MockUpstreamSpec::default()
+        },
+    )
+    .await?;
+
+    let listen_addr = allocate_ephemeral_loopback_addr()?;
+    let metrics_addr = allocate_ephemeral_loopback_addr()?;
+    let runtime_dir = tempfile::TempDir::new()?;
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(runtime_dir.path(), std::fs::Permissions::from_mode(0o750))?;
+    }
+    let upgrade_sock = runtime_dir.path().join("upgrade.sock");
+    let admin_sock = runtime_dir.path().join("admin.sock");
+
+    // Intentionally omit `reuseport` on `listen` (exact standard Nginx syntax) to exercise
+    // Pingora `BootstrapService` -> `ReadyAwareListeningService` `SCM_RIGHTS` FD inheritance!
+    let conf = format!(
+        r#"worker_processes 1;
+daemon off;
+grace_period_seconds 1;
+graceful_shutdown_timeout_seconds 5;
+upgrade_sock {upgrade_sock};
+
+events {{ worker_connections 256; }}
+
+admin_api {{
+    listen unix:{admin_sock} mode=0600;
+}}
+
+metrics {{
+    listen {metrics_addr};
+    path /metrics;
+}}
+
+http {{
+    upstream fast_pool {{ server {fast_up}; }}
+    upstream slow_pool {{ server {slow_up}; }}
+
+    server {{
+        listen {listen_addr};
+        server_name localhost;
+
+        location /slow/ {{
+            proxy_pass http://slow_pool;
+        }}
+
+        location / {{
+            proxy_pass http://fast_pool;
+        }}
+    }}
+}}
+"#,
+        upgrade_sock = upgrade_sock.display(),
+        admin_sock = admin_sock.display(),
+        fast_up = up_fast.addr,
+        slow_up = up_slow.addr,
+    );
+
+    let mut proc = RunningNginoraProcess::start(
+        &nginora_bin,
+        "tier2-no-reuseport",
+        &conf,
+        listen_addr,
+        &BTreeMap::new(),
+    )
+    .await?;
+    let old_pid = proc.pid();
+
+    // Launch slow in-flight requests right before triggering `SIGUSR2`
+    let mut slow_tasks = Vec::new();
+    for _ in 0..8_usize {
+        slow_tasks.push(tokio::spawn(async move {
+            let req = CaseRequest {
+                method: "GET".to_owned(),
+                host: Some("localhost".to_owned()),
+                raw_uri: "/slow/inflight".to_owned(),
+                http_version: None,
+                client_ip: None,
+                headers: BTreeMap::new(),
+                body: None,
+                tls_sni: None,
+            };
+            send_raw_http1(listen_addr, &req, Duration::from_secs(6)).await
+        }));
+    }
+
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    send_posix_signal(old_pid, "USR2").await?;
+
+    // Wait for predecessor (`old_pid`) to complete Pingora's 5s CLOSE_TIMEOUT + 1s grace period and exit
+    let drain_deadline = Instant::now() + Duration::from_secs(12);
+    let mut old_exited = false;
+    while Instant::now() < drain_deadline {
+        if proc.try_wait()?.is_some() {
+            old_exited = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    if !old_exited {
+        return Err(ConformanceError::AssertionFailed {
+            suite: "reload_zero_drop".to_owned(),
+            case_id: "tier2-no-reuseport-old-exit".to_owned(),
+            detail: format!("predecessor PID {old_pid} did not exit within 12s after SIGUSR2"),
+        });
+    }
+
+    // 1. All slow in-flight requests must have completed cleanly
+    for task in slow_tasks {
+        let res = task
+            .await
+            .map_err(|e| ConformanceError::Process(format!("slow task join failed: {e}")))??;
+        if res.status != 200 || res.body_text() != "slow-no-reuseport-ok" {
+            return Err(ConformanceError::AssertionFailed {
+                suite: "reload_zero_drop".to_owned(),
+                case_id: "tier2-no-reuseport-slow-drain".to_owned(),
+                detail: format!(
+                    "expected 200 slow-no-reuseport-ok, got status={} body={:?}",
+                    res.status,
+                    res.body_text()
+                ),
+            });
+        }
+    }
+
+    // 2. PID file must now point to a different, live successor PID
+    let new_pid_txt = tokio::fs::read_to_string(&proc.pid_path).await?;
+    let new_pid: u32 =
+        new_pid_txt
+            .trim()
+            .parse()
+            .map_err(|e| ConformanceError::AssertionFailed {
+                suite: "reload_zero_drop".to_owned(),
+                case_id: "tier2-no-reuseport-pid-handoff".to_owned(),
+                detail: format!("invalid pid file '{new_pid_txt}': {e}"),
+            })?;
+    if new_pid == old_pid {
+        return Err(ConformanceError::AssertionFailed {
+            suite: "reload_zero_drop".to_owned(),
+            case_id: "tier2-no-reuseport-pid-handoff".to_owned(),
+            detail: format!("expected PID file to switch from {old_pid}, still {new_pid}"),
+        });
+    }
+
+    // 3. Zero bind-retry loops and zero panics in stderr across both processes
+    let stderr_dump = tokio::fs::read_to_string(proc.tempdir.path().join("nginora-stderr.log"))
+        .await
+        .unwrap_or_default();
+    if stderr_dump.contains("is in use, will try again") || stderr_dump.contains("panicked") {
+        let _ = send_posix_signal(new_pid, "TERM").await;
+        return Err(ConformanceError::AssertionFailed {
+            suite: "reload_zero_drop".to_owned(),
+            case_id: "tier2-no-reuseport-zero-bind-race".to_owned(),
+            detail: format!("unexpected bind retry/panic during Tier-2 upgrade:\n{stderr_dump}"),
+        });
+    }
+
+    // 4. Successor listener continues serving HTTP traffic cleanly after predecessor exited
+    let post_req = CaseRequest {
+        method: "GET".to_owned(),
+        host: Some("localhost".to_owned()),
+        raw_uri: "/".to_owned(),
+        http_version: None,
+        client_ip: None,
+        headers: BTreeMap::new(),
+        body: None,
+        tls_sni: None,
+    };
+    let post_resp = send_raw_http1(listen_addr, &post_req, Duration::from_secs(3)).await?;
+    if post_resp.status != 200 || post_resp.body_text() != "fast-no-reuseport-ok" {
+        let _ = send_posix_signal(new_pid, "TERM").await;
+        return Err(ConformanceError::AssertionFailed {
+            suite: "reload_zero_drop".to_owned(),
+            case_id: "tier2-no-reuseport-post-exit-http".to_owned(),
+            detail: format!(
+                "expected 200 fast-no-reuseport-ok after old exit, got status={} body={:?}",
+                post_resp.status,
+                post_resp.body_text()
+            ),
+        });
+    }
+
+    // 5. Admin UDS socket was NOT unlinked by predecessor shutdown and answers `/v1/health`
+    if std::fs::symlink_metadata(&admin_sock).is_err() {
+        let _ = send_posix_signal(new_pid, "TERM").await;
+        return Err(ConformanceError::AssertionFailed {
+            suite: "reload_zero_drop".to_owned(),
+            case_id: "tier2-no-reuseport-admin-uds-preserved".to_owned(),
+            detail: format!(
+                "admin UDS socket '{}' disappeared after predecessor exited",
+                admin_sock.display()
+            ),
+        });
+    }
+    let mut uds_stream = UnixStream::connect(&admin_sock).await?;
+    uds_stream
+        .write_all(b"GET /v1/health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .await?;
+    let mut admin_raw = Vec::new();
+    uds_stream.read_to_end(&mut admin_raw).await?;
+    let admin_str = String::from_utf8_lossy(&admin_raw);
+    if !admin_str.starts_with("HTTP/1.1 200 OK") {
+        let _ = send_posix_signal(new_pid, "TERM").await;
+        return Err(ConformanceError::AssertionFailed {
+            suite: "reload_zero_drop".to_owned(),
+            case_id: "tier2-no-reuseport-admin-uds-health".to_owned(),
+            detail: format!("unexpected admin UDS /v1/health reply: {admin_str}"),
+        });
+    }
+
+    // 6. Metrics listener rebound cleanly on successor after predecessor released port
+    let metrics_deadline = Instant::now() + Duration::from_secs(4);
+    let mut metrics_ok = false;
+    while Instant::now() < metrics_deadline {
+        let m_req = CaseRequest {
+            method: "GET".to_owned(),
+            host: Some("localhost".to_owned()),
+            raw_uri: "/metrics".to_owned(),
+            http_version: None,
+            client_ip: None,
+            headers: BTreeMap::new(),
+            body: None,
+            tls_sni: None,
+        };
+        if let Ok(m_resp) = send_raw_http1(metrics_addr, &m_req, Duration::from_secs(1)).await
+            && m_resp.status == 200
+        {
+            metrics_ok = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    if !metrics_ok {
+        let _ = send_posix_signal(new_pid, "TERM").await;
+        return Err(ConformanceError::AssertionFailed {
+            suite: "reload_zero_drop".to_owned(),
+            case_id: "tier2-no-reuseport-metrics-rebound".to_owned(),
+            detail: format!("metrics endpoint {metrics_addr}/metrics did not recover on successor"),
+        });
+    }
+
+    let _ = send_posix_signal(new_pid, "TERM").await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    drop(proc);
+    up_fast.shutdown().await;
+    up_slow.shutdown().await;
+    Ok(())
+}

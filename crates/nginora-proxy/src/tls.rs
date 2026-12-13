@@ -1665,59 +1665,11 @@ impl pingora_core::listeners::PreTlsProcess for ClientHelloFingerprinter {
         &self,
         stream: &mut pingora_core::protocols::l4::stream::Stream,
     ) -> pingora_error::Result<()> {
-        use nginora_waf::tls_fingerprint::{
-            ClientHelloScanRef, MAX_CLIENT_HELLO_BYTES, TlsFingerprint, parse_client_hello,
-            scan_client_hello_cow,
-        };
-        use pingora_core::protocols::GetProxyDigest as _;
-        use tokio::io::AsyncReadExt as _;
-
-        let mut buf = Vec::with_capacity(2048);
-        let fingerprint = loop {
-            match scan_client_hello_cow(&buf) {
-                ClientHelloScanRef::Complete(msg) => {
-                    break parse_client_hello(&msg)
-                        .ok()
-                        .map(|hello| TlsFingerprint::compute(&hello, 't'));
-                }
-                ClientHelloScanRef::Invalid => break None,
-                ClientHelloScanRef::NeedMore if buf.len() > MAX_CLIENT_HELLO_BYTES + 1024 => {
-                    break None;
-                }
-                ClientHelloScanRef::NeedMore => {}
-            }
-            buf.reserve(4096);
-            match stream.read_buf(&mut buf).await {
-                Ok(0) | Err(_) => break None,
-                Ok(_) => {}
-            }
-        };
-        if !buf.is_empty() {
-            stream.rewind(&buf);
+        crate::proxy_protocol::PreTlsConnectionHook {
+            expect_proxy_protocol: false,
         }
-
-        if let Some(fp) = fingerprint
-            && let Ok(placeholder) = pingora_http::ResponseHeader::build(200, Some(0))
-        {
-            let existing_pp = stream.get_proxy_digest().and_then(|pd| {
-                let ud = pd.user_data.as_deref()?;
-                ud.downcast_ref::<PreTlsConnectionMeta>()
-                    .and_then(|meta| meta.proxy_protocol)
-                    .or_else(|| {
-                        ud.downcast_ref::<crate::proxy::ProxyProtocolClientMeta>()
-                            .copied()
-                    })
-            });
-            let combined = PreTlsConnectionMeta {
-                proxy_protocol: existing_pp,
-                tls_fingerprint: Some(Arc::new(fp)),
-            };
-            stream.set_proxy_digest(pingora_core::protocols::raw_connect::ProxyDigest::new(
-                Box::new(placeholder),
-                Some(Box::new(combined)),
-            ));
-        }
-        Ok(())
+        .process(stream)
+        .await
     }
 }
 

@@ -73,6 +73,118 @@ use crate::upstream::{
 /// Default bounded capacity for fire-and-forget `mirror` shadow traffic (`docs/ARCHITECTURE.md` §7).
 pub const DEFAULT_MIRROR_QUEUE_CAPACITY: usize = 4_096;
 
+/// Handles to Pingora services registered by [`ProxyRuntimeEngine::attach_to_pingora_server`],
+/// enabling callers to wire strict DAG startup ordering (`BootstrapService` -> Proxy Listeners ->
+/// Post-Bootstrap Lifecycle).
+#[derive(Debug, Clone)]
+pub struct AttachedProxyServices {
+    /// Listening HTTP/HTTPS/UDS proxy service handles (signal ready only after all sockets are
+    /// bound or inherited from the predecessor).
+    pub listener_handles: Vec<pingora_core::services::ServiceHandle>,
+    /// Shared Active Health Checker and Async DNS Discovery background service handles.
+    pub background_handles: Vec<pingora_core::services::ServiceHandle>,
+}
+
+/// Wraps a Pingora [`pingora_core::services::Service`] so its `ServiceReadyNotifier` signals
+/// readiness strictly AFTER every configured listening socket has been bound or adopted into
+/// `ListenFds` (`BootstrapService` -> `ReadyAwareListeningService` -> `PostBootstrapLifecycleService`).
+struct ReadyAwareListeningService<S> {
+    inner: S,
+}
+
+impl<S> ReadyAwareListeningService<S> {
+    const fn new(inner: S) -> Self {
+        Self { inner }
+    }
+}
+
+#[async_trait]
+impl<S> pingora_core::services::ServiceWithDependents for ReadyAwareListeningService<S>
+where
+    S: pingora_core::services::Service + Send + Sync,
+{
+    async fn start_service(
+        &mut self,
+        #[cfg(unix)] fds: Option<pingora_core::server::ListenFds>,
+        shutdown: pingora_core::server::ShutdownWatch,
+        listeners_per_fd: usize,
+        ready_notifier: pingora_core::services::ServiceReadyNotifier,
+    ) {
+        let expected =
+            pingora_core::services::Service::listen_addresses(&self.inner).unwrap_or_default();
+        #[cfg(unix)]
+        let fds_for_ready = fds.clone();
+        let mut shutdown_for_ready = shutdown.clone();
+
+        let start_fut = pingora_core::services::Service::start_service(
+            &mut self.inner,
+            #[cfg(unix)]
+            fds,
+            shutdown,
+            listeners_per_fd,
+        );
+
+        let notify_fut = async move {
+            // Ensure `start_fut` runs its first poll first so inherited/newly-bound FDs enter
+            // `ListenFds` and endpoint acceptors spawn before signaling downstream readiness.
+            tokio::task::yield_now().await;
+
+            #[cfg(unix)]
+            if let Some(ref fds_ref) = fds_for_ready
+                && !expected.is_empty()
+            {
+                loop {
+                    let all_ready = {
+                        let table = fds_ref.lock();
+                        expected.iter().all(|addr| table.get(addr).is_some())
+                    };
+                    if all_ready {
+                        break;
+                    }
+                    tokio::select! {
+                        _ = shutdown_for_ready.changed() => break,
+                        () = tokio::time::sleep(Duration::from_millis(2)) => {}
+                    }
+                }
+            }
+
+            #[cfg(not(unix))]
+            {
+                let _ = expected;
+                let _ = shutdown_for_ready.borrow();
+            }
+
+            tokio::task::yield_now().await;
+            ready_notifier.notify_ready();
+        };
+
+        futures::future::join(start_fut, notify_fut).await;
+    }
+
+    fn name(&self) -> &str {
+        pingora_core::services::Service::name(&self.inner)
+    }
+
+    fn threads(&self) -> Option<usize> {
+        pingora_core::services::Service::threads(&self.inner)
+    }
+
+    fn runtime_opts_override(
+        &self,
+        global: &pingora_core::server::RuntimeOpts,
+    ) -> Option<pingora_core::server::RuntimeOpts> {
+        pingora_core::services::Service::runtime_opts_override(&self.inner, global)
+    }
+
+    fn on_startup_delay(&self, time_waited: Duration) {
+        pingora_core::services::Service::on_startup_delay(&self.inner, time_waited);
+    }
+
+    fn listen_addresses(&self) -> Option<Vec<String>> {
+        pingora_core::services::Service::listen_addresses(&self.inner)
+    }
+}
+
 /// Maximum concurrent in-flight `mirror` shadow requests across the background drain pool (`NGN-SEC-055`).
 const MAX_CONCURRENT_MIRROR_REQUESTS: usize = 64;
 
@@ -4072,6 +4184,27 @@ struct TcpServiceGroupKey {
     max_header_bytes: u32,
 }
 
+fn configure_http_proxy_instance(
+    http_proxy: &mut pingora_proxy::HttpProxy<NginoraProxy, ()>,
+    keepalive_idle: Duration,
+    max_h2_streams: u32,
+    max_header_bytes: u32,
+) {
+    // NGN-SEC-019: Configure bounded keep-alive request limit, H2 idle timeout,
+    // `http2_max_concurrent_streams`, and `max_header_list_size`!
+    let mut srv_opts = HttpServerOptions::default();
+    srv_opts.keepalive_request_limit = Some(DEFAULT_KEEPALIVE_REQUEST_LIMIT);
+    if !keepalive_idle.is_zero() {
+        srv_opts.h2_idle_timeout = Some(keepalive_idle);
+    }
+    http_proxy.server_options = Some(srv_opts);
+
+    let mut h2_opts = default_h2_options();
+    h2_opts.max_concurrent_streams(max_h2_streams);
+    h2_opts.max_header_list_size(max_header_bytes);
+    http_proxy.h2_options = Some(h2_opts);
+}
+
 fn configure_http_proxy_options(
     svc: &mut pingora_core::services::listening::Service<
         pingora_proxy::HttpProxy<NginoraProxy, ()>,
@@ -4080,20 +4213,76 @@ fn configure_http_proxy_options(
     max_h2_streams: u32,
     max_header_bytes: u32,
 ) {
-    // NGN-SEC-019: Configure bounded keep-alive request limit, H2 idle timeout,
-    // `http2_max_concurrent_streams`, and `max_header_list_size`!
     if let Some(http_proxy) = svc.app_logic_mut() {
-        let mut srv_opts = HttpServerOptions::default();
-        srv_opts.keepalive_request_limit = Some(DEFAULT_KEEPALIVE_REQUEST_LIMIT);
-        if !keepalive_idle.is_zero() {
-            srv_opts.h2_idle_timeout = Some(keepalive_idle);
-        }
-        http_proxy.server_options = Some(srv_opts);
+        configure_http_proxy_instance(http_proxy, keepalive_idle, max_h2_streams, max_header_bytes);
+    }
+}
 
-        let mut h2_opts = default_h2_options();
-        h2_opts.max_concurrent_streams(max_h2_streams);
-        h2_opts.max_header_list_size(max_header_bytes);
-        http_proxy.h2_options = Some(h2_opts);
+/// Cleartext `ServerApp` wrapper that strips and validates mandatory HAProxy PROXY protocol v1/v2
+/// headers once per accepted connection before handing the L4 stream to Pingora's HTTP state machine.
+struct ProxyProtocolCleartextApp<A> {
+    inner: Arc<A>,
+    header_timeout: Duration,
+}
+
+impl<A> ProxyProtocolCleartextApp<A> {
+    fn new(inner: A, header_timeout: Duration) -> Self {
+        Self {
+            inner: Arc::new(inner),
+            header_timeout,
+        }
+    }
+}
+
+#[async_trait]
+impl<A> pingora_core::apps::ServerApp for ProxyProtocolCleartextApp<A>
+where
+    A: pingora_core::apps::ServerApp + Send + Sync + 'static,
+{
+    async fn process_new(
+        self: &Arc<Self>,
+        session: pingora_core::protocols::Stream,
+        shutdown: &pingora_core::server::ShutdownWatch,
+    ) -> Option<pingora_core::protocols::Stream> {
+        let Ok(mut l4) = session
+            .into_any()
+            .downcast::<pingora_core::protocols::l4::stream::Stream>()
+        else {
+            tracing::warn!(
+                "expected raw L4 stream on cleartext proxy_protocol listener; closing connection"
+            );
+            return None;
+        };
+
+        match tokio::time::timeout(
+            self.header_timeout,
+            crate::proxy_protocol::consume_proxy_protocol_l4(&mut l4),
+        )
+        .await
+        {
+            Ok(Ok(_meta)) => {}
+            Ok(Err(err)) => {
+                tracing::warn!(
+                    error = %err,
+                    "rejected invalid or missing PROXY protocol header on HTTP listener"
+                );
+                return None;
+            }
+            Err(_) => {
+                tracing::warn!("timed out waiting for PROXY protocol header on HTTP listener");
+                return None;
+            }
+        }
+
+        let mut current: pingora_core::protocols::Stream = Box::new(*l4);
+        while let Some(next_stream) = self.inner.process_new(current, shutdown).await {
+            current = next_stream;
+        }
+        None
+    }
+
+    async fn cleanup(&self) {
+        self.inner.cleanup().await;
     }
 }
 
@@ -4179,14 +4368,16 @@ impl ProxyRuntimeEngine {
     }
 
     /// Registers all unique `listen` HTTP/HTTPS/UDS services AND the single shared Active Health
-    /// Check + DNS Discovery background services onto `server`.
+    /// Check + DNS Discovery background services onto `server`, returning [`AttachedProxyServices`]
+    /// so callers can enforce `BootstrapService` -> Proxy Listeners -> Post-Bootstrap Lifecycle
+    /// startup ordering during Tier-2 FD handoff upgrades.
     ///
     /// Enforces `NGN-SEC-002` (never degrades `ssl` listeners to plaintext TCP under `tls-rustls`)
     /// and `NGN-SEC-019` (`HttpServerOptions` keep-alive limits & `H2Options` stream/header caps).
     pub fn attach_to_pingora_server(
         &self,
         server: &mut pingora_core::server::Server,
-    ) -> PingoraResult<()> {
+    ) -> PingoraResult<AttachedProxyServices> {
         let snap = self.snapshot.load_full();
         let http_cfg = &snap.config.http;
         let default_h2_streams = http_cfg.http2_max_concurrent_streams.max(1);
@@ -4249,11 +4440,17 @@ impl ProxyRuntimeEngine {
         }
 
         let keepalive_idle = http_cfg.keepalive_timeout.as_duration();
+        let header_timeout = http_cfg
+            .client_header_timeout
+            .as_duration()
+            .max(Duration::from_secs(5));
         let ipv4_ports = collect_ipv4_listener_ports(&unique_listeners);
         let mut tcp_groups: std::collections::BTreeMap<
             TcpServiceGroupKey,
             Vec<(String, ListenerSpec)>,
         > = std::collections::BTreeMap::new();
+        let mut listener_handles = Vec::new();
+        let mut background_handles = Vec::new();
 
         for (addr, spec) in unique_listeners {
             #[cfg(unix)]
@@ -4265,15 +4462,31 @@ impl ProxyRuntimeEngine {
                     ));
                 }
                 let app = self.proxy_for_listener(addr.clone(), spec.is_ssl, spec.proxy_proto);
-                let mut svc = http_proxy_service(&server.configuration, app);
-                configure_http_proxy_options(
-                    &mut svc,
-                    keepalive_idle,
-                    spec.max_h2_streams,
-                    spec.max_header_bytes,
-                );
-                svc.add_uds(uds_path, None);
-                server.add_service(svc);
+                if spec.proxy_proto {
+                    let mut proxy = pingora_proxy::http_proxy(&server.configuration, app);
+                    configure_http_proxy_instance(
+                        &mut proxy,
+                        keepalive_idle,
+                        spec.max_h2_streams,
+                        spec.max_header_bytes,
+                    );
+                    let mut svc = pingora_core::services::listening::Service::new(
+                        "Pingora HTTP Proxy Service".to_owned(),
+                        ProxyProtocolCleartextApp::new(proxy, header_timeout),
+                    );
+                    svc.add_uds(uds_path, None);
+                    listener_handles.push(server.add_service(ReadyAwareListeningService::new(svc)));
+                } else {
+                    let mut svc = http_proxy_service(&server.configuration, app);
+                    configure_http_proxy_options(
+                        &mut svc,
+                        keepalive_idle,
+                        spec.max_h2_streams,
+                        spec.max_header_bytes,
+                    );
+                    svc.add_uds(uds_path, None);
+                    listener_handles.push(server.add_service(ReadyAwareListeningService::new(svc)));
+                }
                 continue;
             }
 
@@ -4296,6 +4509,30 @@ impl ProxyRuntimeEngine {
                 group_key.proxy_proto,
             );
             app.multi_listener = endpoints.len() > 1;
+            if !group_key.is_ssl && group_key.proxy_proto {
+                let mut proxy = pingora_proxy::http_proxy(&server.configuration, app);
+                configure_http_proxy_instance(
+                    &mut proxy,
+                    keepalive_idle,
+                    group_key.max_h2_streams,
+                    group_key.max_header_bytes,
+                );
+                let mut svc = pingora_core::services::listening::Service::new(
+                    "Pingora HTTP Proxy Service".to_owned(),
+                    ProxyProtocolCleartextApp::new(proxy, header_timeout),
+                );
+                for (addr, spec) in endpoints {
+                    let sock_opts = build_tcp_socket_options(&addr, spec.reuseport, &ipv4_ports);
+                    if let Some(opts) = sock_opts {
+                        svc.add_tcp_with_settings(&addr, opts);
+                    } else {
+                        svc.add_tcp(&addr);
+                    }
+                }
+                listener_handles.push(server.add_service(ReadyAwareListeningService::new(svc)));
+                continue;
+            }
+
             let mut svc = http_proxy_service(&server.configuration, app);
             configure_http_proxy_options(
                 &mut svc,
@@ -4304,11 +4541,14 @@ impl ProxyRuntimeEngine {
                 group_key.max_header_bytes,
             );
 
-            // JA3/JA4: Pingora only runs pre-TLS hooks on TLS stacks, so plaintext listeners in
-            // the same service are unaffected.
+            // Unified pre-TLS hook: enforces PROXY protocol v1/v2 (`proxy_protocol`) if enabled
+            // and computes passive JA3/JA4 fingerprints in one read/rewind pass.
             if group_key.is_ssl {
-                svc.endpoints()
-                    .set_pre_tls_callback(Arc::new(crate::tls::ClientHelloFingerprinter));
+                svc.endpoints().set_pre_tls_callback(Arc::new(
+                    crate::proxy_protocol::PreTlsConnectionHook {
+                        expect_proxy_protocol: group_key.proxy_proto,
+                    },
+                ));
             }
             for (addr, spec) in endpoints {
                 let sock_opts = build_tcp_socket_options(&addr, spec.reuseport, &ipv4_ports);
@@ -4338,7 +4578,7 @@ impl ProxyRuntimeEngine {
                     svc.add_tcp(&addr);
                 }
             }
-            server.add_service(svc);
+            listener_handles.push(server.add_service(ReadyAwareListeningService::new(svc)));
         }
 
         let hc_svc = background_service(
@@ -4348,7 +4588,7 @@ impl ProxyRuntimeEngine {
                 Duration::from_secs(2),
             ),
         );
-        server.add_service(hc_svc);
+        background_handles.push(server.add_service(hc_svc));
 
         let dns_svc = background_service(
             "Nginora Async DNS Discovery",
@@ -4358,9 +4598,12 @@ impl ProxyRuntimeEngine {
                 Duration::from_secs(5),
             ),
         );
-        server.add_service(dns_svc);
+        background_handles.push(server.add_service(dns_svc));
 
-        Ok(())
+        Ok(AttachedProxyServices {
+            listener_handles,
+            background_handles,
+        })
     }
 }
 

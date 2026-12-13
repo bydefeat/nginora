@@ -56,4 +56,5 @@ pub use server::{
     ADMIN_HEADER_AND_TLS_TIMEOUT, ADMIN_HTTP2_MAX_CONCURRENT_STREAMS, AdminBindTarget, AdminServer,
     AdminServerHandle, IsolatedAdminRuntime, MAX_CONCURRENT_ADMIN_CONNECTIONS,
     build_admin_ssl_acceptor, spawn_isolated_admin_runtime,
+    spawn_isolated_admin_runtime_with_upgrade,
 };

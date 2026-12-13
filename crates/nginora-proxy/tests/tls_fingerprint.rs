@@ -709,3 +709,449 @@ http {{
     let _ = std::fs::remove_dir_all(dir);
     Ok(())
 }
+
+struct TestShutdownWatch(Arc<tokio::sync::Notify>);
+
+#[async_trait::async_trait]
+impl pingora_core::server::ShutdownSignalWatch for TestShutdownWatch {
+    async fn recv(&self) -> pingora_core::server::ShutdownSignal {
+        self.0.notified().await;
+        pingora_core::server::ShutdownSignal::FastShutdown
+    }
+}
+
+async fn spawn_proxy_protocol_bridge(
+    target: std::net::SocketAddr,
+    pp_header: Vec<u8>,
+    coalesced: bool,
+) -> Result<(std::net::SocketAddr, tokio::task::JoinHandle<()>), BoxError> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let local_addr = listener.local_addr()?;
+    let handle = tokio::spawn(async move {
+        while let Ok(Ok((mut inbound, _))) =
+            tokio::time::timeout(Duration::from_secs(10), listener.accept()).await
+        {
+            let hdr = pp_header.clone();
+            tokio::spawn(async move {
+                let Ok(mut outbound) = TcpStream::connect(target).await else {
+                    return;
+                };
+                if coalesced {
+                    let mut first = vec![0_u8; 4096];
+                    let Ok(n) = inbound.read(&mut first).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    let mut combined = Vec::with_capacity(hdr.len() + n);
+                    combined.extend_from_slice(&hdr);
+                    combined.extend_from_slice(first.get(..n).unwrap_or(&[]));
+                    if outbound.write_all(&combined).await.is_err() {
+                        return;
+                    }
+                } else if outbound.write_all(&hdr).await.is_err() {
+                    return;
+                }
+                let _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
+            });
+        }
+    });
+    Ok((local_addr, handle))
+}
+
+fn build_pp2_v4_test_header(
+    src_ip: [u8; 4],
+    dst_ip: [u8; 4],
+    src_port: u16,
+    dst_port: u16,
+    tlv: &[u8],
+) -> Vec<u8> {
+    let payload_len = 12 + tlv.len();
+    let mut out = Vec::with_capacity(16 + payload_len);
+    out.extend_from_slice(b"\r\n\r\n\x00\r\nQUIT\n");
+    out.push(0x21); // v2 + PROXY
+    out.push(0x11); // AF_INET + STREAM
+    out.extend_from_slice(&u16::try_from(payload_len).unwrap_or(u16::MAX).to_be_bytes());
+    out.extend_from_slice(&src_ip);
+    out.extend_from_slice(&dst_ip);
+    out.extend_from_slice(&src_port.to_be_bytes());
+    out.extend_from_slice(&dst_port.to_be_bytes());
+    out.extend_from_slice(tlv);
+    out
+}
+
+fn build_pp2_v6_test_header(
+    src_ip: std::net::Ipv6Addr,
+    dst_ip: std::net::Ipv6Addr,
+    src_port: u16,
+    dst_port: u16,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(16 + 36);
+    out.extend_from_slice(b"\r\n\r\n\x00\r\nQUIT\n");
+    out.push(0x21); // v2 + PROXY
+    out.push(0x21); // AF_INET6 + STREAM
+    out.extend_from_slice(&36_u16.to_be_bytes());
+    out.extend_from_slice(&src_ip.octets());
+    out.extend_from_slice(&dst_ip.octets());
+    out.extend_from_slice(&src_port.to_be_bytes());
+    out.extend_from_slice(&dst_port.to_be_bytes());
+    out
+}
+
+/// Full-stack `ProxyRuntimeEngine::attach_to_pingora_server` E2E test verifying
+/// `listen ... ssl http2 proxy_protocol;` with both PROXY protocol v1 (split & coalesced)
+/// and PROXY protocol v2 (+ TLV), coexisting with passive JA3/JA4 and `real_ip_header proxy_protocol;`,
+/// plus fail-closed rejection when the PROXY header is absent.
+#[cfg(any(feature = "tls-openssl", feature = "tls-rustls"))]
+#[tokio::test]
+async fn full_https_proxy_protocol_v1_and_v2_with_ja3_ja4_e2e() -> TestResult {
+    use nginora_config::{RuntimeOverlay, compile_from_str};
+    use nginora_proxy::ProxyRuntimeEngine;
+    use nginora_telemetry::TelemetryHandle;
+    use pingora_core::server::{RunArgs, Server, configuration::ServerConf};
+
+    let ck = rcgen::generate_simple_self_signed(vec!["pp.example.test".to_owned()])?;
+    let dir = std::env::temp_dir().join(format!(
+        "nginora-pp-https-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+    ));
+    std::fs::create_dir_all(&dir)?;
+    let (cert_path, key_path) = (dir.join("cert.pem"), dir.join("key.pem"));
+    std::fs::write(&cert_path, ck.cert.pem())?;
+    std::fs::write(&key_path, ck.key_pair.serialize_pem())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600))?;
+    }
+
+    let probe_listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let tls_addr = probe_listener.local_addr()?;
+    drop(probe_listener);
+
+    let conf = format!(
+        r#"
+events {{ worker_connections 1024; }}
+http {{
+    set_real_ip_from 127.0.0.1/32;
+    real_ip_header proxy_protocol;
+
+    server {{
+        listen {tls_addr} ssl http2 proxy_protocol;
+        server_name pp.example.test;
+        ssl_certificate {cert};
+        ssl_certificate_key {key};
+
+        location / {{
+            return 200 "$remote_addr|$proxy_protocol_addr:$proxy_protocol_port|$ssl_ja4";
+        }}
+    }}
+}}
+"#,
+        cert = cert_path.display(),
+        key = key_path.display(),
+    );
+
+    let compiled = compile_from_str(&conf).map_err(|e| format!("{e:?}"))?;
+    let telemetry = Arc::new(TelemetryHandle::minimal()?);
+    let engine = ProxyRuntimeEngine::bootstrap(
+        1,
+        &compiled.config,
+        &RuntimeOverlay::default(),
+        telemetry,
+        nginora_acme::Http01ChallengeMap::default(),
+    )?;
+    engine
+        .compiler
+        .reload_certificates_with_prefix_sync(&compiled.config, None)?;
+
+    let srv_conf = ServerConf {
+        threads: 1,
+        work_stealing: false,
+        pid_file: dir.join("nginora.pid").to_string_lossy().into_owned(),
+        upgrade_sock: dir.join("upgrade.sock").to_string_lossy().into_owned(),
+        ..ServerConf::default()
+    };
+
+    let mut server = Server::new_with_opt_and_conf(None, srv_conf);
+    let bootstrap_handle = server.bootstrap_as_a_service();
+    let attached = engine.attach_to_pingora_server(&mut server)?;
+    for h in attached
+        .listener_handles
+        .iter()
+        .chain(attached.background_handles.iter())
+    {
+        h.add_dependency(&bootstrap_handle);
+    }
+
+    let shutdown_notify = Arc::new(tokio::sync::Notify::new());
+    let notify_for_srv = Arc::clone(&shutdown_notify);
+    let srv_thread = std::thread::spawn(move || {
+        server.run(RunArgs {
+            shutdown_signal: Box::new(TestShutdownWatch(notify_for_srv)),
+        });
+    });
+
+    // Wait until Pingora binds `tls_addr`
+    let ready_deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while std::time::Instant::now() < ready_deadline {
+        if let Ok(s) = TcpStream::connect(tls_addr).await {
+            drop(s);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // 1. PROXY protocol v1 (split write) + HTTPS HTTP/1.1 + JA4
+    let (v1_split_addr, v1_split_bridge) = spawn_proxy_protocol_bridge(
+        tls_addr,
+        b"PROXY TCP4 203.0.113.42 198.51.100.7 54321 443\r\n".to_vec(),
+        false,
+    )
+    .await?;
+    let c_h1 = reqwest::Client::builder()
+        .no_proxy()
+        .danger_accept_invalid_certs(true)
+        .http1_only()
+        .resolve("pp.example.test", v1_split_addr)
+        .timeout(Duration::from_secs(5))
+        .build()?;
+    let r_v1_split = c_h1
+        .get(format!("https://pp.example.test:{}/", v1_split_addr.port()))
+        .send()
+        .await?;
+    assert_eq!(r_v1_split.status().as_u16(), 200);
+    let body_v1_split = r_v1_split.text().await?;
+    assert!(
+        body_v1_split.starts_with("203.0.113.42|203.0.113.42:54321|t13d"),
+        "unexpected v1 split body: {body_v1_split}"
+    );
+    v1_split_bridge.abort();
+
+    // 2. PROXY protocol v1 (coalesced with TLS ClientHello) + HTTPS HTTP/2 + JA4
+    let (v1_coal_addr, v1_coal_bridge) = spawn_proxy_protocol_bridge(
+        tls_addr,
+        b"PROXY TCP4 203.0.113.43 198.51.100.7 54322 443\r\n".to_vec(),
+        true,
+    )
+    .await?;
+    let c_h2 = reqwest::Client::builder()
+        .no_proxy()
+        .danger_accept_invalid_certs(true)
+        .resolve("pp.example.test", v1_coal_addr)
+        .timeout(Duration::from_secs(5))
+        .build()?;
+    let r_v1_coal = c_h2
+        .get(format!("https://pp.example.test:{}/", v1_coal_addr.port()))
+        .send()
+        .await?;
+    assert_eq!(r_v1_coal.status().as_u16(), 200);
+    assert_eq!(r_v1_coal.version(), reqwest::Version::HTTP_2);
+    let body_v1_coal = r_v1_coal.text().await?;
+    assert!(
+        body_v1_coal.starts_with("203.0.113.43|203.0.113.43:54322|t13d")
+            && body_v1_coal.contains("h2_"),
+        "unexpected v1 coalesced H2 body: {body_v1_coal}"
+    );
+    v1_coal_bridge.abort();
+
+    // 3. PROXY protocol v2 binary (+ TLV) + HTTPS HTTP/2 + JA4
+    let pp2_hdr = build_pp2_v4_test_header(
+        [198, 51, 100, 88],
+        [10, 0, 0, 1],
+        60123,
+        443,
+        &[0x01, 0x00, 0x02, 0xaa, 0xbb],
+    );
+    let (v2_addr, v2_bridge) = spawn_proxy_protocol_bridge(tls_addr, pp2_hdr, true).await?;
+    let c_v2 = reqwest::Client::builder()
+        .no_proxy()
+        .danger_accept_invalid_certs(true)
+        .resolve("pp.example.test", v2_addr)
+        .timeout(Duration::from_secs(5))
+        .build()?;
+    let r_v2 = c_v2
+        .get(format!("https://pp.example.test:{}/", v2_addr.port()))
+        .send()
+        .await?;
+    assert_eq!(r_v2.status().as_u16(), 200);
+    assert_eq!(r_v2.version(), reqwest::Version::HTTP_2);
+    let body_v2 = r_v2.text().await?;
+    assert!(
+        body_v2.starts_with("198.51.100.88|198.51.100.88:60123|t13d") && body_v2.contains("h2_"),
+        "unexpected v2 HTTPS H2 body: {body_v2}"
+    );
+    v2_bridge.abort();
+
+    // 4. Direct TLS client WITHOUT PROXY protocol header MUST fail closed!
+    let c_direct = reqwest::Client::builder()
+        .no_proxy()
+        .danger_accept_invalid_certs(true)
+        .resolve("pp.example.test", tls_addr)
+        .timeout(Duration::from_secs(3))
+        .build()?;
+    let direct_res = c_direct
+        .get(format!("https://pp.example.test:{}/", tls_addr.port()))
+        .send()
+        .await;
+    assert!(
+        direct_res.is_err(),
+        "direct TLS connection without PROXY protocol header MUST be rejected"
+    );
+
+    shutdown_notify.notify_one();
+    let _ = srv_thread.join();
+    let _ = std::fs::remove_dir_all(dir);
+    Ok(())
+}
+
+/// Full-stack cleartext HTTP `listen ... proxy_protocol;` E2E test covering PROXY protocol v1
+/// (keep-alive across multiple HTTP requests), PROXY protocol v2 (IPv6), and fail-closed rejection
+/// when a raw HTTP request arrives without a PROXY header.
+#[tokio::test]
+async fn cleartext_http_proxy_protocol_v1_v2_and_keepalive_e2e() -> TestResult {
+    use nginora_config::{RuntimeOverlay, compile_from_str};
+    use nginora_proxy::ProxyRuntimeEngine;
+    use nginora_telemetry::TelemetryHandle;
+    use pingora_core::server::{RunArgs, Server, configuration::ServerConf};
+
+    let dir = std::env::temp_dir().join(format!(
+        "nginora-pp-http-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+    ));
+    std::fs::create_dir_all(&dir)?;
+
+    let probe_listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let http_addr = probe_listener.local_addr()?;
+    drop(probe_listener);
+
+    let conf = format!(
+        r#"
+events {{ worker_connections 1024; }}
+http {{
+    set_real_ip_from 127.0.0.1/32;
+    real_ip_header proxy_protocol;
+
+    server {{
+        listen {http_addr} proxy_protocol;
+        server_name pp.http.test;
+
+        location / {{
+            return 200 "$remote_addr|$proxy_protocol_addr:$proxy_protocol_port";
+        }}
+    }}
+}}
+"#
+    );
+
+    let compiled = compile_from_str(&conf).map_err(|e| format!("{e:?}"))?;
+    let telemetry = Arc::new(TelemetryHandle::minimal()?);
+    let engine = ProxyRuntimeEngine::bootstrap(
+        1,
+        &compiled.config,
+        &RuntimeOverlay::default(),
+        telemetry,
+        nginora_acme::Http01ChallengeMap::default(),
+    )?;
+
+    let srv_conf = ServerConf {
+        threads: 1,
+        work_stealing: false,
+        pid_file: dir.join("nginora.pid").to_string_lossy().into_owned(),
+        upgrade_sock: dir.join("upgrade.sock").to_string_lossy().into_owned(),
+        ..ServerConf::default()
+    };
+
+    let mut server = Server::new_with_opt_and_conf(None, srv_conf);
+    let bootstrap_handle = server.bootstrap_as_a_service();
+    let attached = engine.attach_to_pingora_server(&mut server)?;
+    for h in attached
+        .listener_handles
+        .iter()
+        .chain(attached.background_handles.iter())
+    {
+        h.add_dependency(&bootstrap_handle);
+    }
+
+    let shutdown_notify = Arc::new(tokio::sync::Notify::new());
+    let notify_for_srv = Arc::clone(&shutdown_notify);
+    let srv_thread = std::thread::spawn(move || {
+        server.run(RunArgs {
+            shutdown_signal: Box::new(TestShutdownWatch(notify_for_srv)),
+        });
+    });
+
+    let ready_deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while std::time::Instant::now() < ready_deadline {
+        if let Ok(s) = TcpStream::connect(http_addr).await {
+            drop(s);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // 1. PROXY v1 + 2 HTTP/1.1 keep-alive requests on one socket
+    let mut s1 = TcpStream::connect(http_addr).await?;
+    s1.write_all(b"PROXY TCP4 203.0.113.99 10.0.0.1 41111 80\r\n")
+        .await?;
+    s1.write_all(b"GET /one HTTP/1.1\r\nHost: pp.http.test\r\nConnection: keep-alive\r\n\r\n")
+        .await?;
+    let mut buf1 = [0_u8; 2048];
+    let n1 = tokio::time::timeout(Duration::from_secs(3), s1.read(&mut buf1)).await??;
+    let rep1 = String::from_utf8_lossy(buf1.get(..n1).unwrap_or(&[]));
+    assert!(
+        rep1.contains("200 OK") && rep1.contains("203.0.113.99|203.0.113.99:41111"),
+        "unexpected v1 req1 reply: {rep1}"
+    );
+
+    s1.write_all(b"GET /two HTTP/1.1\r\nHost: pp.http.test\r\nConnection: close\r\n\r\n")
+        .await?;
+    let mut rest1 = Vec::new();
+    tokio::time::timeout(Duration::from_secs(3), s1.read_to_end(&mut rest1)).await??;
+    let rep2 = String::from_utf8_lossy(&rest1);
+    assert!(
+        rep2.contains("200 OK") && rep2.contains("203.0.113.99|203.0.113.99:41111"),
+        "unexpected v1 keepalive req2 reply: {rep2}"
+    );
+
+    // 2. PROXY v2 IPv6 + HTTP/1.1
+    let src6: std::net::Ipv6Addr = "2001:db8::42".parse()?;
+    let pp2_v6 = build_pp2_v6_test_header(src6, std::net::Ipv6Addr::LOCALHOST, 52222, 80);
+    let mut s2 = TcpStream::connect(http_addr).await?;
+    let mut payload2 = Vec::with_capacity(pp2_v6.len() + 64);
+    payload2.extend_from_slice(&pp2_v6);
+    payload2
+        .extend_from_slice(b"GET /v2 HTTP/1.1\r\nHost: pp.http.test\r\nConnection: close\r\n\r\n");
+    s2.write_all(&payload2).await?;
+    let mut resp2 = Vec::new();
+    tokio::time::timeout(Duration::from_secs(3), s2.read_to_end(&mut resp2)).await??;
+    let rep_v2 = String::from_utf8_lossy(&resp2);
+    assert!(
+        rep_v2.contains("200 OK") && rep_v2.contains("2001:db8::42|2001:db8::42:52222"),
+        "unexpected v2 IPv6 reply: {rep_v2}"
+    );
+
+    // 3. Direct cleartext HTTP WITHOUT PROXY header MUST be dropped without HTTP response!
+    let mut s3 = TcpStream::connect(http_addr).await?;
+    s3.write_all(b"GET / HTTP/1.1\r\nHost: pp.http.test\r\nConnection: close\r\n\r\n")
+        .await?;
+    let mut resp3 = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(2), s3.read_to_end(&mut resp3)).await;
+    assert!(
+        resp3.is_empty(),
+        "expected dropped connection without HTTP reply when PROXY header missing, got: {:?}",
+        String::from_utf8_lossy(&resp3)
+    );
+
+    shutdown_notify.notify_one();
+    let _ = srv_thread.join();
+    let _ = std::fs::remove_dir_all(dir);
+    Ok(())
+}
