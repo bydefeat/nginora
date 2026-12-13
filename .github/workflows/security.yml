@@ -107,6 +107,7 @@ jobs:
           - waf_engine
           - var_expansion
           - fastcgi_codec
+          - tls_client_hello
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
