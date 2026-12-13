@@ -7,7 +7,7 @@ set -eu
 #   curl -fsSL https://nginora.com/install.sh | sudo sh -s -- --version v0.1.0
 #   curl -fsSL https://nginora.com/install.sh | sh -s -- --no-systemd
 
-NGINORA_BASE_URL="${NGINORA_BASE_URL:-https://nginora.com/releases}"
+NGINORA_BASE_URL="${NGINORA_BASE_URL:-}"
 NGINORA_GITHUB_REPO="${NGINORA_GITHUB_REPO:-dev2k6/nginora}"
 NGINORA_VERSION="${NGINORA_VERSION:-}"
 NGINORA_METHOD="${NGINORA_METHOD:-auto}"
@@ -212,14 +212,16 @@ resolve_version() {
         return
     fi
 
-    if resolved="$(fetch_text "${NGINORA_BASE_URL}/latest" 2>/dev/null || true)"; then
-        resolved="$(printf '%s' "$resolved" | tr -d '[:space:]')"
-        case "$resolved" in
-            v[0-9]*)
-                NGINORA_VERSION="$resolved"
-                return
-                ;;
-        esac
+    if [ -n "$NGINORA_BASE_URL" ]; then
+        if resolved="$(fetch_text "${NGINORA_BASE_URL}/latest" 2>/dev/null || true)"; then
+            resolved="$(printf '%s' "$resolved" | tr -d '[:space:]')"
+            case "$resolved" in
+                v[0-9]*)
+                    NGINORA_VERSION="$resolved"
+                    return
+                    ;;
+            esac
+        fi
     fi
 
     if command -v curl >/dev/null 2>&1; then
@@ -231,9 +233,18 @@ resolve_version() {
                 return
                 ;;
         esac
+    elif command -v wget >/dev/null 2>&1; then
+        gh_loc="$(wget --spider --max-redirect=0 "https://github.com/${NGINORA_GITHUB_REPO}/releases/latest" 2>&1 | sed -n 's/^[Ll]ocation: *//p' | head -n 1 || true)"
+        gh_tag="${gh_loc##*/}"
+        case "$gh_tag" in
+            v[0-9]*)
+                NGINORA_VERSION="$gh_tag"
+                return
+                ;;
+        esac
     fi
 
-    die "Failed to resolve latest Nginora release tag; pass --version v0.1.0 explicitly"
+    die "Failed to resolve latest release from https://github.com/${NGINORA_GITHUB_REPO}/releases (verify the repo is public and has a published release, or pass --version v0.1.0)"
 }
 
 sha256_file() {
@@ -290,21 +301,21 @@ verify_checksum_and_sig() {
 download_with_mirror_fallback() {
     artifact_name="$1"
     dest_file="${TMP_DIR}/${artifact_name}"
-    primary_base="${NGINORA_BASE_URL}/${NGINORA_VERSION}"
     gh_base="https://github.com/${NGINORA_GITHUB_REPO}/releases/download/${NGINORA_VERSION}"
 
-    if fetch_to_file "${primary_base}/${artifact_name}" "$dest_file" 2>/dev/null; then
-        ACTIVE_BASE_URL="$primary_base"
-        DOWNLOADED_PATH="$dest_file"
-        return 0
-    fi
-
-    if [ "$primary_base" != "$gh_base" ]; then
-        if fetch_to_file "${gh_base}/${artifact_name}" "$dest_file" 2>/dev/null; then
-            ACTIVE_BASE_URL="$gh_base"
+    if [ -n "$NGINORA_BASE_URL" ]; then
+        mirror_base="${NGINORA_BASE_URL}/${NGINORA_VERSION}"
+        if fetch_to_file "${mirror_base}/${artifact_name}" "$dest_file" 2>/dev/null; then
+            ACTIVE_BASE_URL="$mirror_base"
             DOWNLOADED_PATH="$dest_file"
             return 0
         fi
+    fi
+
+    if fetch_to_file "${gh_base}/${artifact_name}" "$dest_file" 2>/dev/null; then
+        ACTIVE_BASE_URL="$gh_base"
+        DOWNLOADED_PATH="$dest_file"
+        return 0
     fi
 
     return 1
@@ -379,7 +390,7 @@ trigger_zero_downtime_upgrade_if_running() {
 
 install_from_tar() {
     tar_name="nginora-${NGINORA_VERSION}-${ARCH}-unknown-linux-${LIBC}.tar.gz"
-    download_with_mirror_fallback "$tar_name" || die "Could not download ${tar_name} from ${NGINORA_BASE_URL} or GitHub Releases"
+    download_with_mirror_fallback "$tar_name" || die "Could not download ${tar_name} from GitHub Releases (https://github.com/${NGINORA_GITHUB_REPO}/releases)"
     verify_checksum_and_sig "$ACTIVE_BASE_URL" "$DOWNLOADED_PATH"
 
     extract_dir="${TMP_DIR}/extract"
