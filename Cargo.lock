@@ -1896,9 +1896,13 @@ name = "nginora-acme"
 version = "0.1.1"
 dependencies = [
  "arc-swap",
+ "base64 0.22.1",
+ "hex",
+ "hmac",
  "instant-acme",
  "nginora-config",
  "nix 0.29.0",
+ "openssl",
  "rcgen 0.13.2",
  "serde",
  "serde_json",
@@ -2052,9 +2056,12 @@ dependencies = [
  "crossbeam-utils",
  "flate2",
  "futures",
+ "hex",
  "hickory-resolver",
+ "hmac",
  "http",
  "ipnet",
+ "md-5",
  "nginora-acme",
  "nginora-config",
  "nginora-fastcgi",
@@ -2072,10 +2079,13 @@ dependencies = [
  "pingora-openssl",
  "pingora-proxy",
  "pingora-rustls",
+ "quinn",
  "rcgen 0.13.2",
  "reqwest",
+ "rustls",
  "serde",
  "serde_json",
+ "sha1",
  "sha2",
  "smallvec",
  "subtle",
@@ -2083,6 +2093,7 @@ dependencies = [
  "time",
  "tokio",
  "tracing",
+ "x509-parser 0.18.1",
  "zeroize",
  "zstd 0.13.6",
 ]
@@ -2107,6 +2118,7 @@ dependencies = [
 name = "nginora-telemetry"
 version = "0.1.1"
 dependencies = [
+ "arc-swap",
  "nginora-config",
  "nix 0.29.0",
  "prometheus",
@@ -2117,6 +2129,7 @@ dependencies = [
  "time",
  "tokio",
  "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
@@ -2138,6 +2151,8 @@ dependencies = [
  "pingora-limits",
  "regex",
  "serde",
+ "serde_json",
+ "serde_yaml",
  "sha2",
  "subtle",
  "thiserror 2.0.21",

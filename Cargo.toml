@@ -147,6 +147,7 @@ crossbeam-utils = "0.8"
 # Cryptography & constant-time helpers
 getrandom = "0.3"
 hmac = "0.12"
+sha1 = "0.10.7"
 sha2 = "0.10"
 md-5 = "0.10"
 subtle = "2"
@@ -156,6 +157,9 @@ base64 = "0.22"
 # ACME & TLS certificates
 instant-acme = { version = "0.8", default-features = false, features = ["ring", "hyper-rustls"] }
 rcgen = "0.13"
+rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12"] }
+x509-parser = "0.18.1"
+quinn = { version = "0.11.12", default-features = false, features = ["log", "runtime-tokio", "rustls-ring"] }
 
 # Async runtime, HTTP, compression & DNS
 tokio = { version = "1", features = ["full"] }
