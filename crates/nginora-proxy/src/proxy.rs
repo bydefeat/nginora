@@ -3982,6 +3982,7 @@ impl ProxyHttp for NginoraProxy {
         let normalized_uri =
             (!ctx.normalized_uri.is_empty()).then(|| std::mem::take(&mut ctx.normalized_uri));
 
+        let need_raw_fp = self.telemetry.logs_raw_tls_fingerprint();
         let request_id = ctx.ensure_request_id(&self.telemetry, session);
         let record = AccessLogRecord {
             timestamp: SystemTime::now(),
@@ -4014,7 +4015,17 @@ impl ProxyHttp for NginoraProxy {
             tls_proto: ctx.tls_meta.as_ref().map(|m| m.protocol_version.clone()),
             ssl_cipher: ctx.tls_meta.as_ref().map(|m| m.cipher.clone()),
             ssl_ja3: ctx.tls_fingerprint.as_ref().map(|f| f.ja3.clone()),
+            ssl_ja3_string: if need_raw_fp {
+                ctx.tls_fingerprint.as_ref().map(|f| f.ja3_string.clone())
+            } else {
+                None
+            },
             ssl_ja4: ctx.tls_fingerprint.as_ref().map(|f| f.ja4.clone()),
+            ssl_ja4_r: if need_raw_fp {
+                ctx.tls_fingerprint.as_ref().map(|f| f.ja4_r.clone())
+            } else {
+                None
+            },
             referer: session
                 .req_header()
                 .headers
@@ -4556,8 +4567,10 @@ fn extract_tls_meta(digest: Option<&Digest>) -> Option<TlsConnectionMeta> {
 }
 
 fn extract_proxy_protocol_meta(digest: Option<&Digest>) -> Option<ProxyProtocolClientMeta> {
-    let proxy_digest = digest?.proxy_digest.as_ref()?;
-    let user_data = proxy_digest.user_data.as_ref()?;
+    let user_data = digest?.proxy_digest.as_ref()?.user_data.as_deref()?;
+    if let Some(meta) = user_data.downcast_ref::<crate::tls::PreTlsConnectionMeta>() {
+        return meta.proxy_protocol;
+    }
     user_data.downcast_ref::<ProxyProtocolClientMeta>().copied()
 }
 

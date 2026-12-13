@@ -43,9 +43,9 @@ pub use snapshot::{
 pub use tls::configure_tls_acceptor_builder;
 pub use tls::{
     CertSource, CertStore, CertSummary, ClientHelloFingerprinter, CompiledCert,
-    CompiledDownstreamSslPolicy, DownstreamVerifyMode, NginoraTlsAccept, TlsCertError,
-    TlsConnectionMeta, cert_covers_domain, extract_tls_fingerprint, normalize_sni_host,
-    read_private_key_zeroizing, verify_private_key_permissions,
+    CompiledDownstreamSslPolicy, DownstreamVerifyMode, NginoraTlsAccept, PreTlsConnectionMeta,
+    TlsCertError, TlsConnectionMeta, cert_covers_domain, extract_tls_fingerprint,
+    normalize_sni_host, read_private_key_zeroizing, verify_private_key_permissions,
 };
 #[cfg(any(feature = "tls-openssl", feature = "tls-rustls"))]
 pub use tls::{build_tls_settings, build_tls_settings_for_listener};

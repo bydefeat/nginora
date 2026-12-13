@@ -319,6 +319,13 @@ impl TelemetryHandle {
         self.access_logs.len() + self.deferred_access_logs.get().map_or(0, Vec::len)
     }
 
+    /// Returns `true` if any active `access_log` pipeline references `$ssl_ja3_string` or `$ssl_ja4_r`.
+    #[must_use]
+    pub fn logs_raw_tls_fingerprint(&self) -> bool {
+        self.all_pipelines()
+            .any(AccessLogPipeline::uses_raw_tls_fingerprint)
+    }
+
     /// Generates or resolves the per-request `$request_id`.
     #[inline]
     #[must_use]

@@ -56,7 +56,8 @@ pub use rate_limit::{
     RateLimitZoneRegistry, VolumetricFloodDetector, format_distributed_rate_limit_key,
 };
 pub use tls_fingerprint::{
-    ClientHello, ClientHelloScan, TlsFingerprint, parse_client_hello, scan_client_hello,
+    ClientHello, ClientHelloScan, ClientHelloScanRef, TlsFingerprint, parse_client_hello,
+    scan_client_hello, scan_client_hello_cow,
 };
 
 /// Errors emitted while compiling WAF configurations, CIDR tables, CRS signatures, or secrets.

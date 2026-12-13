@@ -1,3 +1,11 @@
+#![forbid(unsafe_code)]
+#![deny(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing
+)]
+
 //! JA3/JA4 regression corpus: real `ClientHello`s captured from Chromium, Go `crypto/tls`, Java
 //! JSSE, Node/OpenSSL, OpenSSL 3.5 `s_client` (incl. X25519MLKEM768), Python `ssl`, rustls and
 //! Windows Schannel, plus synthetic edge cases.

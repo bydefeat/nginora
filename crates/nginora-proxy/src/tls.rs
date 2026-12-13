@@ -1633,11 +1633,23 @@ pub fn build_tls_settings(
     build_tls_settings_for_listener(cert_store, None, enable_h2)
 }
 
+/// Combined pre-TLS L4 connection metadata carried inside Pingora's `ProxyDigest::user_data`.
+///
+/// Sharing one wrapper ensures [`ClientHelloFingerprinter`] preserves any
+/// [`crate::ProxyProtocolClientMeta`] (`NGN-SEC-020`) already attached before TLS.
+#[derive(Debug, Clone)]
+pub struct PreTlsConnectionMeta {
+    /// Optional PROXY protocol client address captured before TLS.
+    pub proxy_protocol: Option<crate::proxy::ProxyProtocolClientMeta>,
+    /// Optional passive JA3/JA4 `ClientHello` fingerprint captured before TLS.
+    pub tls_fingerprint: Option<Arc<nginora_waf::TlsFingerprint>>,
+}
+
 /// Pingora pre-TLS hook that reads the raw `ClientHello`, computes JA3/JA4
 /// ([`nginora_waf::TlsFingerprint`]) and rewinds every byte it read, so the TLS backend sees
 /// the untouched stream. Works for both `tls-openssl` and `tls-rustls`.
 ///
-/// The fingerprint travels to the HTTP layer as `Arc<TlsFingerprint>` in the L4 stream's
+/// The fingerprint travels to the HTTP layer inside [`PreTlsConnectionMeta`] in the L4 stream's
 /// `ProxyDigest::user_data` (Pingora forwards it through `SslStream`/`TlsStream` into the
 /// session `Digest` for H1 and H2). Read it back with [`extract_tls_fingerprint`].
 ///
@@ -1654,42 +1666,55 @@ impl pingora_core::listeners::PreTlsProcess for ClientHelloFingerprinter {
         stream: &mut pingora_core::protocols::l4::stream::Stream,
     ) -> pingora_error::Result<()> {
         use nginora_waf::tls_fingerprint::{
-            ClientHelloScan, MAX_CLIENT_HELLO_BYTES, TlsFingerprint, parse_client_hello,
-            scan_client_hello,
+            ClientHelloScanRef, MAX_CLIENT_HELLO_BYTES, TlsFingerprint, parse_client_hello,
+            scan_client_hello_cow,
         };
         use pingora_core::protocols::GetProxyDigest as _;
         use tokio::io::AsyncReadExt as _;
 
         let mut buf = Vec::with_capacity(2048);
-        let mut chunk = vec![0_u8; 4096];
         let fingerprint = loop {
-            match scan_client_hello(&buf) {
-                ClientHelloScan::Complete(msg) => {
+            match scan_client_hello_cow(&buf) {
+                ClientHelloScanRef::Complete(msg) => {
                     break parse_client_hello(&msg)
                         .ok()
                         .map(|hello| TlsFingerprint::compute(&hello, 't'));
                 }
-                ClientHelloScan::Invalid => break None,
-                ClientHelloScan::NeedMore if buf.len() > MAX_CLIENT_HELLO_BYTES + 1024 => {
+                ClientHelloScanRef::Invalid => break None,
+                ClientHelloScanRef::NeedMore if buf.len() > MAX_CLIENT_HELLO_BYTES + 1024 => {
                     break None;
                 }
-                ClientHelloScan::NeedMore => {}
+                ClientHelloScanRef::NeedMore => {}
             }
-            match stream.read(&mut chunk).await {
-                Ok(n) if n > 0 => buf.extend_from_slice(chunk.get(..n).unwrap_or_default()),
-                _ => break None,
+            buf.reserve(4096);
+            match stream.read_buf(&mut buf).await {
+                Ok(0) | Err(_) => break None,
+                Ok(_) => {}
             }
         };
-        stream.rewind(&buf);
+        if !buf.is_empty() {
+            stream.rewind(&buf);
+        }
 
-        if let Some(fp) = fingerprint {
-            // ponytail: `ProxyDigest` is the only per-connection slot Pingora forwards from L4 to
-            // the HTTP `Digest`; `response` is a required dummy. `user_data` holds one value, so a
-            // future pre-TLS PROXY-protocol hook must share it (one struct with both fields).
-            let placeholder = pingora_http::ResponseHeader::build(200, Some(0))?;
+        if let Some(fp) = fingerprint
+            && let Ok(placeholder) = pingora_http::ResponseHeader::build(200, Some(0))
+        {
+            let existing_pp = stream.get_proxy_digest().and_then(|pd| {
+                let ud = pd.user_data.as_deref()?;
+                ud.downcast_ref::<PreTlsConnectionMeta>()
+                    .and_then(|meta| meta.proxy_protocol)
+                    .or_else(|| {
+                        ud.downcast_ref::<crate::proxy::ProxyProtocolClientMeta>()
+                            .copied()
+                    })
+            });
+            let combined = PreTlsConnectionMeta {
+                proxy_protocol: existing_pp,
+                tls_fingerprint: Some(Arc::new(fp)),
+            };
             stream.set_proxy_digest(pingora_core::protocols::raw_connect::ProxyDigest::new(
                 Box::new(placeholder),
-                Some(Box::new(Arc::new(fp))),
+                Some(Box::new(combined)),
             ));
         }
         Ok(())
@@ -1701,12 +1726,11 @@ impl pingora_core::listeners::PreTlsProcess for ClientHelloFingerprinter {
 pub fn extract_tls_fingerprint(
     digest: Option<&pingora_core::protocols::Digest>,
 ) -> Option<Arc<nginora_waf::TlsFingerprint>> {
-    digest?
-        .proxy_digest
-        .as_ref()?
-        .user_data
-        .as_ref()?
-        .downcast_ref::<Arc<nginora_waf::TlsFingerprint>>()
+    let ud = digest?.proxy_digest.as_ref()?.user_data.as_deref()?;
+    if let Some(meta) = ud.downcast_ref::<PreTlsConnectionMeta>() {
+        return meta.tls_fingerprint.clone();
+    }
+    ud.downcast_ref::<Arc<nginora_waf::TlsFingerprint>>()
         .cloned()
 }
 

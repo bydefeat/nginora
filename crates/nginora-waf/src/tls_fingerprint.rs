@@ -14,6 +14,7 @@
 //! Only the TLS-client JA4 is implemented; the other JA4+ variants (JA4S/JA4H/JA4T/...) are
 //! under the FoxIO License 1.1 and are intentionally out of scope.
 
+use std::borrow::Cow;
 use std::fmt::Write as _;
 
 use md5::Md5;
@@ -47,45 +48,134 @@ pub enum ClientHelloScan {
     Invalid,
 }
 
+/// Borrow-or-owned result of scanning the first bytes of a TLS connection.
+///
+/// Returning [`Cow::Borrowed`] for single-record `ClientHello`s (and performing zero heap
+/// allocations on [`Self::NeedMore`]) keeps pre-TLS trickle scanning $O(N)$ without transient
+/// reassembly allocations.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClientHelloScanRef<'a> {
+    /// More bytes are needed to reassemble the `ClientHello`.
+    NeedMore,
+    /// The complete `ClientHello` handshake message (zero-copy for single-record hellos).
+    Complete(Cow<'a, [u8]>),
+    /// Not a TLS `ClientHello` (plaintext on a TLS port, PROXY protocol, SSLv2, oversized, ...).
+    Invalid,
+}
+
+/// Scans the `ClientHello` handshake message from one or more TLS records at the start of `buf`,
+/// borrowing directly when the message fits in a single TLS record and allocating only once
+/// when reassembling multi-record `ClientHello`s.
+#[must_use]
+pub fn scan_client_hello_cow(buf: &[u8]) -> ClientHelloScanRef<'_> {
+    let mut rest = buf;
+    let mut header_bytes = [0_u8; 4];
+    let mut header_len: usize = 0;
+    let mut total_payload: usize = 0;
+    let mut target_len: Option<usize> = None;
+    let mut record_count: usize = 0;
+    let mut first_fragment: &[u8] = &[];
+
+    loop {
+        let Some(header) = rest.get(..5) else {
+            return ClientHelloScanRef::NeedMore;
+        };
+        let (content_type, major, frag_len) = match *header {
+            [ct, major, _minor, hi, lo] => (ct, major, usize::from(u16::from_be_bytes([hi, lo]))),
+            _ => return ClientHelloScanRef::NeedMore,
+        };
+        if content_type != CONTENT_TYPE_HANDSHAKE || major != 0x03 || frag_len == 0 {
+            return ClientHelloScanRef::Invalid;
+        }
+        if frag_len > MAX_RECORD_FRAGMENT {
+            return ClientHelloScanRef::Invalid;
+        }
+        let Some(fragment) = rest.get(5..5 + frag_len) else {
+            return ClientHelloScanRef::NeedMore;
+        };
+
+        record_count = record_count.saturating_add(1);
+        if record_count == 1 {
+            first_fragment = fragment;
+        }
+
+        let need_hdr = 4_usize.saturating_sub(header_len);
+        if need_hdr > 0 {
+            let take = need_hdr.min(fragment.len());
+            if let (Some(dst), Some(src)) = (
+                header_bytes.get_mut(header_len..header_len + take),
+                fragment.get(..take),
+            ) {
+                dst.copy_from_slice(src);
+                header_len += take;
+            }
+        }
+        total_payload = total_payload.saturating_add(fragment.len());
+
+        let expected_len = match target_len {
+            Some(len) => len,
+            None if header_len == 4 => {
+                let [msg_type, l0, l1, l2] = header_bytes;
+                if msg_type != HANDSHAKE_CLIENT_HELLO {
+                    return ClientHelloScanRef::Invalid;
+                }
+                let msg_len =
+                    4 + ((usize::from(l0) << 16) | (usize::from(l1) << 8) | usize::from(l2));
+                if msg_len > MAX_CLIENT_HELLO_BYTES {
+                    return ClientHelloScanRef::Invalid;
+                }
+                target_len = Some(msg_len);
+                msg_len
+            }
+            None => {
+                rest = rest.get(5 + frag_len..).unwrap_or_default();
+                continue;
+            }
+        };
+
+        if total_payload >= expected_len {
+            if record_count == 1 {
+                if let Some(slice) = first_fragment.get(..expected_len) {
+                    return ClientHelloScanRef::Complete(Cow::Borrowed(slice));
+                }
+                return ClientHelloScanRef::Invalid;
+            }
+
+            let mut handshake = Vec::with_capacity(expected_len);
+            let mut copy_rest = buf;
+            while handshake.len() < expected_len {
+                let Some(hdr) = copy_rest.get(..5) else {
+                    break;
+                };
+                let frag = match *hdr {
+                    [_, _, _, hi, lo] => usize::from(u16::from_be_bytes([hi, lo])),
+                    _ => break,
+                };
+                let Some(payload) = copy_rest.get(5..5 + frag) else {
+                    break;
+                };
+                let remaining = expected_len.saturating_sub(handshake.len());
+                let take = remaining.min(payload.len());
+                if let Some(slice) = payload.get(..take) {
+                    handshake.extend_from_slice(slice);
+                }
+                copy_rest = copy_rest.get(5 + frag..).unwrap_or_default();
+            }
+            return ClientHelloScanRef::Complete(Cow::Owned(handshake));
+        }
+
+        rest = rest.get(5 + frag_len..).unwrap_or_default();
+    }
+}
+
 /// Reassembles the `ClientHello` handshake message from one or more TLS records at the start of
 /// `buf`. Trailing bytes after the message are ignored.
 #[must_use]
 pub fn scan_client_hello(buf: &[u8]) -> ClientHelloScan {
-    let mut handshake = Vec::new();
-    let mut rest = buf;
-    loop {
-        let Some(header) = rest.get(..5) else {
-            return ClientHelloScan::NeedMore;
-        };
-        let (content_type, major, frag_len) = match *header {
-            [ct, major, _minor, hi, lo] => (ct, major, usize::from(u16::from_be_bytes([hi, lo]))),
-            _ => return ClientHelloScan::NeedMore,
-        };
-        if content_type != CONTENT_TYPE_HANDSHAKE || major != 0x03 || frag_len == 0 {
-            return ClientHelloScan::Invalid;
-        }
-        if frag_len > MAX_RECORD_FRAGMENT {
-            return ClientHelloScan::Invalid;
-        }
-        let Some(fragment) = rest.get(5..5 + frag_len) else {
-            return ClientHelloScan::NeedMore;
-        };
-        handshake.extend_from_slice(fragment);
-        rest = rest.get(5 + frag_len..).unwrap_or_default();
-
-        if let &[msg_type, l0, l1, l2, ..] = handshake.as_slice() {
-            if msg_type != HANDSHAKE_CLIENT_HELLO {
-                return ClientHelloScan::Invalid;
-            }
-            let msg_len = 4 + (usize::from(l0) << 16 | usize::from(l1) << 8 | usize::from(l2));
-            if msg_len > MAX_CLIENT_HELLO_BYTES {
-                return ClientHelloScan::Invalid;
-            }
-            if handshake.len() >= msg_len {
-                handshake.truncate(msg_len);
-                return ClientHelloScan::Complete(handshake);
-            }
-        }
+    match scan_client_hello_cow(buf) {
+        ClientHelloScanRef::NeedMore => ClientHelloScan::NeedMore,
+        ClientHelloScanRef::Complete(msg) => ClientHelloScan::Complete(msg.into_owned()),
+        ClientHelloScanRef::Invalid => ClientHelloScan::Invalid,
     }
 }
 
@@ -250,11 +340,11 @@ impl TlsFingerprint {
     /// Scans, parses and fingerprints the first bytes of a TCP TLS connection.
     #[must_use]
     pub fn from_tcp_prefix(buf: &[u8]) -> Option<Self> {
-        match scan_client_hello(buf) {
-            ClientHelloScan::Complete(msg) => parse_client_hello(&msg)
+        match scan_client_hello_cow(buf) {
+            ClientHelloScanRef::Complete(msg) => parse_client_hello(&msg)
                 .ok()
                 .map(|h| Self::compute(&h, 't')),
-            ClientHelloScan::NeedMore | ClientHelloScan::Invalid => None,
+            ClientHelloScanRef::NeedMore | ClientHelloScanRef::Invalid => None,
         }
     }
 }
@@ -364,7 +454,7 @@ fn ja4(h: &ClientHello, transport: char) -> (String, String) {
     // connection, so keeping it (as Wireshark 4.6 and FoxIO's `packet-ja4.c` still do) would make
     // Chrome's JA4 change per connection. Hellos without sigalg GREASE match those tools exactly.
     let sigs: Vec<u16> = non_grease(&h.signature_algorithms).collect();
-    if !sigs.is_empty() {
+    if !exts.is_empty() && !sigs.is_empty() {
         ext_part.push('_');
         ext_part.push_str(&hex4_list(&sigs));
     }
@@ -752,5 +842,43 @@ mod tests {
     fn grease_detection() {
         assert!(is_grease(0x0a0a) && is_grease(0xfafa) && is_grease(0x3a3a));
         assert!(!is_grease(0x0a1a) && !is_grease(0x1301) && !is_grease(0x0000));
+    }
+
+    #[test]
+    fn cow_scanner_borrows_single_record_and_reassembles_multi_record() {
+        let single = encode(&chrome_like(), None);
+        match scan_client_hello_cow(&single) {
+            ClientHelloScanRef::Complete(Cow::Borrowed(slice)) => {
+                assert_eq!(slice, &single[5..]);
+            }
+            other => panic!("expected borrowed single record, got {other:?}"),
+        }
+
+        // Split across 2 records (first fragment only 2 bytes so handshake header spans records).
+        let split_hdr = encode(&chrome_like(), Some(2));
+        assert_eq!(
+            scan_client_hello_cow(&split_hdr[..7]),
+            ClientHelloScanRef::NeedMore
+        );
+        match scan_client_hello_cow(&split_hdr) {
+            ClientHelloScanRef::Complete(Cow::Owned(msg)) => {
+                assert_eq!(msg, &single[5..]);
+            }
+            other => panic!("expected owned multi-record message, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn empty_extensions_ignore_signature_algorithms_consistently_for_ja4_r() {
+        let h = ClientHello {
+            legacy_version: 0x0303,
+            cipher_suites: vec![0x1301],
+            extensions: Vec::new(),
+            signature_algorithms: vec![0x0403],
+            ..ClientHello::default()
+        };
+        let fp = TlsFingerprint::compute(&h, 't');
+        assert_eq!(fp.ja4, "t12i010000_0f2cb44170f4_000000000000");
+        assert_eq!(fp.ja4_r, "t12i010000_1301_");
     }
 }

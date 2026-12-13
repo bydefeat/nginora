@@ -104,8 +104,12 @@ pub struct AccessLogRecord {
     pub ssl_cipher: Option<String>,
     /// JA3 TLS client fingerprint, MD5 hex (`$ssl_ja3`).
     pub ssl_ja3: Option<String>,
+    /// Raw JA3 TLS client fingerprint string (`$ssl_ja3_string`), populated when logged.
+    pub ssl_ja3_string: Option<String>,
     /// JA4 TLS client fingerprint (`$ssl_ja4`).
     pub ssl_ja4: Option<String>,
+    /// Raw JA4 TLS client fingerprint string (`$ssl_ja4_r`), populated when logged.
+    pub ssl_ja4_r: Option<String>,
     /// Incoming `Referer` header (`$http_referer`).
     pub referer: Option<String>,
     /// Incoming `User-Agent` header (`$http_user_agent`).
@@ -139,7 +143,9 @@ impl AccessLogRecord {
             .saturating_add(self.tls_proto.as_ref().map_or(0, String::len))
             .saturating_add(self.ssl_cipher.as_ref().map_or(0, String::len))
             .saturating_add(self.ssl_ja3.as_ref().map_or(0, String::len))
+            .saturating_add(self.ssl_ja3_string.as_ref().map_or(0, String::len))
             .saturating_add(self.ssl_ja4.as_ref().map_or(0, String::len))
+            .saturating_add(self.ssl_ja4_r.as_ref().map_or(0, String::len))
             .saturating_add(self.referer.as_ref().map_or(0, String::len))
             .saturating_add(self.user_agent.as_ref().map_or(0, String::len))
             .saturating_add(self.x_forwarded_for.as_ref().map_or(0, String::len));
@@ -185,7 +191,9 @@ impl Default for AccessLogRecord {
             tls_proto: None,
             ssl_cipher: None,
             ssl_ja3: None,
+            ssl_ja3_string: None,
             ssl_ja4: None,
+            ssl_ja4_r: None,
             referer: None,
             user_agent: None,
             x_forwarded_for: None,
@@ -333,7 +341,9 @@ enum CompiledLogVar {
     SslProtocol,
     SslCipher,
     SslJa3,
+    SslJa3String,
     SslJa4,
+    SslJa4R,
     WafAction,
     WafScore,
     SnapshotEpoch,
@@ -376,7 +386,9 @@ impl CompiledLogVar {
             "ssl_protocol" => Self::SslProtocol,
             "ssl_cipher" => Self::SslCipher,
             "ssl_ja3" => Self::SslJa3,
+            "ssl_ja3_string" => Self::SslJa3String,
             "ssl_ja4" => Self::SslJa4,
+            "ssl_ja4_r" => Self::SslJa4R,
             "nginora_waf_action" => Self::WafAction,
             "nginora_waf_score" => Self::WafScore,
             "nginora_epoch" => Self::SnapshotEpoch,
@@ -591,6 +603,20 @@ impl AccessLogFormatter {
         self.format_into(record, &mut buf)?;
         Ok(String::from_utf8(buf)?)
     }
+
+    /// Returns `true` when this formatter references `$ssl_ja3_string` or `$ssl_ja4_r`.
+    #[must_use]
+    pub fn uses_raw_tls_fingerprint(&self) -> bool {
+        match self {
+            Self::Json => false,
+            Self::NginxTemplate(tpl) => tpl.segments.iter().any(|seg| {
+                matches!(
+                    seg,
+                    CompiledLogSegment::Var(CompiledLogVar::SslJa3String | CompiledLogVar::SslJa4R)
+                )
+            }),
+        }
+    }
 }
 
 #[inline]
@@ -724,7 +750,11 @@ fn render_nginx_var(var: &CompiledLogVar, record: &AccessLogRecord, out: &mut Ve
         CompiledLogVar::SslProtocol => write_opt_nginx_escaped(out, record.tls_proto.as_deref()),
         CompiledLogVar::SslCipher => write_opt_nginx_escaped(out, record.ssl_cipher.as_deref()),
         CompiledLogVar::SslJa3 => write_opt_nginx_escaped(out, record.ssl_ja3.as_deref()),
+        CompiledLogVar::SslJa3String => {
+            write_opt_nginx_escaped(out, record.ssl_ja3_string.as_deref());
+        }
         CompiledLogVar::SslJa4 => write_opt_nginx_escaped(out, record.ssl_ja4.as_deref()),
+        CompiledLogVar::SslJa4R => write_opt_nginx_escaped(out, record.ssl_ja4_r.as_deref()),
         CompiledLogVar::WafAction => write_nginx_escaped(out, &record.waf_action),
         CompiledLogVar::WafScore => {
             out.extend_from_slice(record.waf_score.to_string().as_bytes());
@@ -1192,6 +1222,13 @@ impl AccessLogPipeline {
     #[must_use]
     pub fn formatter(&self) -> &AccessLogFormatter {
         &self.formatter
+    }
+
+    /// Returns `true` if this active pipeline logs raw `$ssl_ja3_string` or `$ssl_ja4_r` variables.
+    #[inline]
+    #[must_use]
+    pub fn uses_raw_tls_fingerprint(&self) -> bool {
+        self.enabled && self.formatter.uses_raw_tls_fingerprint()
     }
 
     /// Enqueues an [`AccessLogRecord`] non-blockingly from the Data Plane (`ProxyHttp::logging`).
