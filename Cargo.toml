@@ -155,7 +155,7 @@ hex = "0.4"
 base64 = "0.22"
 
 # ACME & TLS certificates
-instant-acme = "0.8"
+instant-acme = { version = "0.8", default-features = false, features = ["ring", "hyper-rustls"] }
 rcgen = "0.13"
 
 # Async runtime, HTTP, compression & DNS
