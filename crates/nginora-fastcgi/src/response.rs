@@ -8,18 +8,52 @@ use crate::protocol::ProtocolStatus;
 /// Default maximum CGI response header block size (`64 KiB`).
 pub const DEFAULT_MAX_HEADER_BYTES: usize = 64 * 1024;
 
-/// Parsed CGI response head extracted from the start of `FCGI_STDOUT`.
+/// Parsed `X-Accel-Buffering` upstream control header (`yes` / `no`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AccelBuffering {
+    /// `X-Accel-Buffering: yes` (default buffered response delivery).
+    Yes,
+    /// `X-Accel-Buffering: no` (unbuffered immediate chunk flushing).
+    No,
+}
+
+/// Parsed `X-Accel-Expires` upstream cache expiration control header.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AccelExpires {
+    /// `X-Accel-Expires: off` (disables proxy caching of this response).
+    Off,
+    /// Relative cache TTL in seconds (`0` disables caching).
+    Seconds(u64),
+    /// Absolute Unix epoch expiration timestamp in seconds (`@<timestamp>`).
+    AtEpoch(u64),
+}
+
+/// Parsed CGI response headers and upstream control directives extracted from the start of
+/// `FCGI_STDOUT`.
+///
+/// Control headers (`Status`, `X-Accel-Redirect`, `X-Accel-Buffering`, `X-Accel-Expires`) are
+/// parsed into typed fields and stripped from [`Self::headers`] so internal directives are not
+/// leaked verbatim to downstream HTTP clients.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FastCgiResponseHead {
+pub struct FastCgiResponseHeaders {
     /// HTTP status code (`200` by default, `302` if `Location:` is present without `Status:`, or
     /// parsed from the CGI `Status:` header).
     pub status: u16,
     /// Optional status reason phrase parsed from `Status: <code> <reason>`.
     pub reason: Option<String>,
-    /// HTTP response headers with the CGI pseudo-header `Status` stripped (order and multi-value
+    /// Optional internal redirect URI parsed from `X-Accel-Redirect`.
+    pub x_accel_redirect: Option<String>,
+    /// Optional response buffering control parsed from `X-Accel-Buffering` (`no` / `yes`).
+    pub x_accel_buffering: Option<AccelBuffering>,
+    /// Optional cache expiration directive parsed from `X-Accel-Expires`.
+    pub x_accel_expires: Option<AccelExpires>,
+    /// HTTP response headers with CGI/Nginx control headers stripped (order and multi-value
     /// headers such as `Set-Cookie` preserved).
     pub headers: Vec<(String, String)>,
 }
+
+/// Backwards-compatible alias for [`FastCgiResponseHeaders`].
+pub type FastCgiResponseHead = FastCgiResponseHeaders;
 
 /// Complete buffered FastCGI response (convenient for small responses and testing).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,7 +62,13 @@ pub struct FastCgiResponse {
     pub status: u16,
     /// Optional status reason phrase from `Status:`.
     pub reason: Option<String>,
-    /// Parsed HTTP response headers (`Status` stripped).
+    /// Optional internal redirect URI from `X-Accel-Redirect`.
+    pub x_accel_redirect: Option<String>,
+    /// Optional buffering control from `X-Accel-Buffering`.
+    pub x_accel_buffering: Option<AccelBuffering>,
+    /// Optional cache expiration directive from `X-Accel-Expires`.
+    pub x_accel_expires: Option<AccelExpires>,
+    /// Parsed HTTP response headers (`Status` and `X-Accel-*` control headers stripped).
     pub headers: Vec<(String, String)>,
     /// Response body bytes from `FCGI_STDOUT` after the header separator.
     pub body: Bytes,
@@ -175,6 +215,9 @@ pub fn parse_cgi_headers(raw: &[u8]) -> Result<FastCgiResponseHead, FastCgiError
     })?;
 
     let mut explicit_status: Option<(u16, Option<String>)> = None;
+    let mut x_accel_redirect: Option<String> = None;
+    let mut x_accel_buffering: Option<AccelBuffering> = None;
+    let mut x_accel_expires: Option<AccelExpires> = None;
     let mut seen_content_length: Option<u64> = None;
     let mut has_location = false;
     let mut headers: Vec<(String, String)> = Vec::new();
@@ -217,6 +260,27 @@ pub fn parse_cgi_headers(raw: &[u8]) -> Result<FastCgiResponseHead, FastCgiError
             let (code, reason) = parse_status_value(value)?;
             explicit_status = Some((code, reason));
             // CGI `Status:` is a pseudo-header and MUST NOT be forwarded verbatim to HTTP clients.
+            continue;
+        }
+
+        if raw_name.eq_ignore_ascii_case("x-accel-redirect") {
+            if !value.is_empty() {
+                x_accel_redirect = Some(value.to_owned());
+            }
+            continue;
+        }
+
+        if raw_name.eq_ignore_ascii_case("x-accel-buffering") {
+            if let Some(parsed) = parse_accel_buffering(value) {
+                x_accel_buffering = Some(parsed);
+            }
+            continue;
+        }
+
+        if raw_name.eq_ignore_ascii_case("x-accel-expires") {
+            if let Some(parsed) = parse_accel_expires(value) {
+                x_accel_expires = Some(parsed);
+            }
             continue;
         }
 
@@ -273,11 +337,45 @@ pub fn parse_cgi_headers(raw: &[u8]) -> Result<FastCgiResponseHead, FastCgiError
         None => (200, None),
     };
 
-    Ok(FastCgiResponseHead {
+    Ok(FastCgiResponseHeaders {
         status,
         reason,
+        x_accel_redirect,
+        x_accel_buffering,
+        x_accel_expires,
         headers,
     })
+}
+
+/// Parses an `X-Accel-Buffering` value (`no` or `yes`, ASCII case-insensitive).
+fn parse_accel_buffering(value: &str) -> Option<AccelBuffering> {
+    if value.eq_ignore_ascii_case("no") {
+        Some(AccelBuffering::No)
+    } else if value.eq_ignore_ascii_case("yes") {
+        Some(AccelBuffering::Yes)
+    } else {
+        None
+    }
+}
+
+/// Parses an `X-Accel-Expires` value (`off`, `@<epoch_seconds>`, or `<ttl_seconds>`).
+fn parse_accel_expires(value: &str) -> Option<AccelExpires> {
+    if value.is_empty() {
+        return None;
+    }
+    if value.eq_ignore_ascii_case("off") {
+        return Some(AccelExpires::Off);
+    }
+    if let Some(epoch_str) = value.strip_prefix('@') {
+        if epoch_str.is_empty() || !epoch_str.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        return epoch_str.parse::<u64>().ok().map(AccelExpires::AtEpoch);
+    }
+    if !value.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    value.parse::<u64>().ok().map(AccelExpires::Seconds)
 }
 
 /// Parses a strict RFC 9110 `Content-Length` integer (ASCII digits only).
