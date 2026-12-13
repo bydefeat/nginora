@@ -190,6 +190,8 @@ pub struct CompiledLocation {
     pub proxy_pass: Option<CompiledProxyPass>,
     /// Optional compiled `grpc_pass` target rule.
     pub grpc_pass: Option<CompiledProxyPass>,
+    /// Optional compiled `fastcgi_pass` target template.
+    pub fastcgi_pass: Option<TemplateString>,
     /// Effective `add_header` templates (inheritance already resolved!).
     pub add_headers: Box<[HeaderTemplate]>,
     /// Effective `proxy_set_header` templates (inheritance already resolved!).
@@ -254,9 +256,9 @@ pub struct RouteExplanation {
     pub short_circuit_status: Option<u16>,
     /// Redirect `Location` target if short-circuited by 3xx redirect.
     pub redirect_location: Option<String>,
-    /// Computed upstream target if `proxy_pass` applies.
+    /// Computed upstream target if `proxy_pass`, `grpc_pass`, or `fastcgi_pass` applies.
     pub upstream_authority: Option<String>,
-    /// Computed upstream URI if `proxy_pass` applies.
+    /// Computed upstream URI if `proxy_pass`, `grpc_pass`, or `fastcgi_pass` applies.
     pub upstream_uri: Option<String>,
     /// Step-by-step human-readable trace.
     pub steps: Vec<String>,
@@ -684,6 +686,26 @@ impl HttpRouter {
                     uri_str
                 ));
                 (Some(resolved.authority), Some(uri_str))
+            } else if let Some(ref gp) = compiled_loc.grpc_pass {
+                let resolved = ProxyPassRewriter::rewrite(
+                    gp,
+                    raw_request_uri,
+                    &mut vars,
+                    uri_rewritten_by_break,
+                )?;
+                let uri_str = String::from_utf8_lossy(&resolved.upstream_uri).into_owned();
+                steps.push(format!(
+                    "grpc_pass -> {}://{}{}",
+                    resolved.scheme.as_str(),
+                    resolved.authority,
+                    uri_str
+                ));
+                (Some(resolved.authority), Some(uri_str))
+            } else if let Some(ref fc) = compiled_loc.fastcgi_pass {
+                let target = vars.render_string(fc);
+                let uri_str = vars.current_uri().to_owned();
+                steps.push(format!("fastcgi_pass -> {target}"));
+                (Some(target), Some(uri_str))
             } else {
                 (None, None)
             };
@@ -797,13 +819,29 @@ fn compile_locations_flat(
             None => None,
         };
         let grpc_pass = match cfg.grpc_pass.as_deref() {
-            Some(target) => Some(ProxyPassRewriter::compile(
-                target,
-                cfg.modifier,
-                &cfg.pattern,
-            )?),
+            Some(target) => {
+                let trimmed = target.trim();
+                if trimmed.contains("://") {
+                    Some(ProxyPassRewriter::compile(
+                        trimmed,
+                        cfg.modifier,
+                        &cfg.pattern,
+                    )?)
+                } else {
+                    let normalized = format!("grpc://{trimmed}");
+                    Some(ProxyPassRewriter::compile(
+                        &normalized,
+                        cfg.modifier,
+                        &cfg.pattern,
+                    )?)
+                }
+            }
             None => None,
         };
+        let fastcgi_pass = cfg
+            .fastcgi
+            .as_ref()
+            .map(|fc| TemplateString::compile(&fc.pass));
 
         let rewrite_phase = CompiledRewritePhase::compile_with_options(
             &cfg.set_vars,
@@ -820,6 +858,7 @@ fn compile_locations_flat(
             internal: cfg.internal,
             proxy_pass,
             grpc_pass,
+            fastcgi_pass,
             add_headers: compile_header_templates(&eff_add)?,
             proxy_set_headers: compile_header_templates(&eff_proxy)?,
             rewrite_phase,

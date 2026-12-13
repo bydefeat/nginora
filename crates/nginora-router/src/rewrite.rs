@@ -300,15 +300,15 @@ pub enum CompiledIfCondition {
     Equals {
         /// Variable template.
         var: TemplateString,
-        /// Expected literal value.
-        value: Box<str>,
+        /// Expected value template (supports `$var` interpolation as well as literals).
+        value: TemplateString,
     },
     /// `($var != value)`.
     NotEquals {
         /// Variable template.
         var: TemplateString,
-        /// Disallowed literal value.
-        value: Box<str>,
+        /// Disallowed value template (supports `$var` interpolation as well as literals).
+        value: TemplateString,
     },
     /// `($var ~ pattern)`, `~*`, `!~`, `!~*`.
     RegexMatch {
@@ -330,11 +330,11 @@ impl CompiledIfCondition {
             IfCondition::Truthy { var } => Ok(Self::Truthy(TemplateString::compile(var))),
             IfCondition::Equals { var, value } => Ok(Self::Equals {
                 var: TemplateString::compile(var),
-                value: value.as_str().into(),
+                value: TemplateString::compile(value),
             }),
             IfCondition::NotEquals { var, value } => Ok(Self::NotEquals {
                 var: TemplateString::compile(var),
-                value: value.as_str().into(),
+                value: TemplateString::compile(value),
             }),
             IfCondition::RegexMatch {
                 var,
@@ -367,8 +367,22 @@ impl CompiledIfCondition {
                 let val = vars.render_string(tpl);
                 is_nginx_truthy(&val)
             }
-            Self::Equals { var, value } => vars.render_string(var) == value.as_ref(),
-            Self::NotEquals { var, value } => vars.render_string(var) != value.as_ref(),
+            Self::Equals { var, value } => {
+                let lhs = vars.render_string(var);
+                if let Some(rhs) = value.as_static() {
+                    lhs == rhs
+                } else {
+                    lhs == vars.render_string(value)
+                }
+            }
+            Self::NotEquals { var, value } => {
+                let lhs = vars.render_string(var);
+                if let Some(rhs) = value.as_static() {
+                    lhs != rhs
+                } else {
+                    lhs != vars.render_string(value)
+                }
+            }
             Self::RegexMatch {
                 var,
                 regex,
