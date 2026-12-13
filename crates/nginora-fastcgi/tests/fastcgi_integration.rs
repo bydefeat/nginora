@@ -10,17 +10,19 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use bytes::{Bytes, BytesMut};
 use nginora_config::{DurationSpec, FastCgiConfig};
 use nginora_fastcgi::{
-    BeginRequestBody, CgiHeaderParser, CompiledFastCgiConfig, DEFAULT_REQUEST_ID, EndRequestBody,
-    FCGI_KEEP_CONN, FCGI_MAX_CONTENT_LEN, FastCgiClient, FastCgiEndpoint, FastCgiError,
+    AccelBuffering, AccelExpires, AsyncReadBody, BeginRequestBody, CgiHeaderParser,
+    CompiledFastCgiConfig, DEFAULT_REQUEST_ID, EndRequestBody, FCGI_KEEP_CONN,
+    FCGI_MAX_CONTENT_LEN, FastCgiClient, FastCgiEndpoint, FastCgiError, FastCgiNextUpstreamPolicy,
     FastCgiPool, FastCgiPoolConfig, FastCgiRequestMeta, FastCgiRequestOptions, HeaderParseStep,
     ProtocolStatus, RecordHeader, RecordType, Role, decode_name_value_pairs, encode_name_value,
     parse_cgi_headers, read_record, write_begin_request, write_empty_record, write_params_records,
-    write_record, write_stream_records,
+    write_record, write_stream_records, write_stream_records_async,
 };
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpListener;
 #[cfg(unix)]
 use tokio::net::UnixListener;
+use tokio::sync::{Notify, mpsc};
 
 type TestResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
 
@@ -1341,5 +1343,606 @@ async fn sec_068_streams_large_stdin_chunks_and_caps_active_connections() -> Tes
     assert_eq!(capped_client.pool().stats().active_connections, 0);
 
     slow_task.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn x_accel_control_headers_and_status_parsing() -> TestResult {
+    let head = parse_cgi_headers(
+        b"Status: 200 OK\r\n\
+          X-Accel-Redirect: /protected/archive.tar.gz?token=abc\r\n\
+          X-Accel-Buffering: no\r\n\
+          X-Accel-Expires: 300\r\n\
+          Content-Type: application/octet-stream\r\n\
+          Set-Cookie: a=1",
+    )?;
+    assert_eq!(head.status, 200);
+    assert_eq!(head.reason.as_deref(), Some("OK"));
+    assert_eq!(
+        head.x_accel_redirect.as_deref(),
+        Some("/protected/archive.tar.gz?token=abc")
+    );
+    assert_eq!(head.x_accel_buffering, Some(AccelBuffering::No));
+    assert_eq!(head.x_accel_expires, Some(AccelExpires::Seconds(300)));
+    assert_eq!(
+        head.headers,
+        vec![
+            (
+                "Content-Type".to_owned(),
+                "application/octet-stream".to_owned()
+            ),
+            ("Set-Cookie".to_owned(), "a=1".to_owned()),
+        ]
+    );
+
+    let head_yes_off = parse_cgi_headers(
+        b"X-Accel-Buffering: YES\r\nX-Accel-Expires: OFF\r\nContent-Type: text/plain",
+    )?;
+    assert_eq!(head_yes_off.status, 200);
+    assert_eq!(head_yes_off.x_accel_buffering, Some(AccelBuffering::Yes));
+    assert_eq!(head_yes_off.x_accel_expires, Some(AccelExpires::Off));
+
+    let head_epoch = parse_cgi_headers(
+        b"Status: 206 Partial Content\r\n\
+          X-Accel-Expires: @1735689600\r\n\
+          X-Accel-Buffering: invalid-value\r\n\
+          Content-Type: video/mp4",
+    )?;
+    assert_eq!(head_epoch.status, 206);
+    assert_eq!(head_epoch.x_accel_buffering, None);
+    assert_eq!(
+        head_epoch.x_accel_expires,
+        Some(AccelExpires::AtEpoch(1_735_689_600))
+    );
+
+    let head_invalid_expires =
+        parse_cgi_headers(b"X-Accel-Expires: -10\r\nContent-Type: text/plain")?;
+    assert_eq!(head_invalid_expires.x_accel_expires, None);
+
+    // Verify end-to-end through an in-process mock FastCGI server
+    let (addr, _accepts, server_task) = spawn_tcp_mock(|_req| MockReply {
+        stdout_chunks: vec![Bytes::from_static(
+            b"Status: 200 OK\r\n\
+              X-Accel-Redirect: /internal/private-report.pdf\r\n\
+              X-Accel-Buffering: no\r\n\
+              X-Accel-Expires: @1800000000\r\n\
+              Content-Type: application/pdf\r\n\r\n",
+        )],
+        stderr: Bytes::new(),
+        app_status: 0,
+        protocol_status: ProtocolStatus::RequestComplete,
+        delay_before_reply: None,
+        close_after_reply: false,
+    })
+    .await?;
+
+    let client = FastCgiClient::default();
+    let ep = FastCgiEndpoint::parse(&addr)?;
+    let resp = client
+        .execute_with_params(&ep, &[], b"", FastCgiRequestOptions::default())
+        .await?;
+    assert_eq!(resp.status, 200);
+    assert_eq!(
+        resp.x_accel_redirect.as_deref(),
+        Some("/internal/private-report.pdf")
+    );
+    assert_eq!(resp.x_accel_buffering, Some(AccelBuffering::No));
+    assert_eq!(
+        resp.x_accel_expires,
+        Some(AccelExpires::AtEpoch(1_800_000_000))
+    );
+    assert_eq!(
+        resp.headers,
+        vec![("Content-Type".to_owned(), "application/pdf".to_owned())]
+    );
+
+    server_task.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn streaming_body_multi_megabyte_stdin_and_full_duplex_echo() -> TestResult {
+    // Full-duplex streaming mock FastCGI server:
+    // - Reads BeginRequest + Params
+    // - Immediately sends response headers (with X-Accel-Buffering: no) BEFORE STDIN finishes
+    // - Echoes every incoming FCGI_STDIN chunk back immediately as FCGI_STDOUT
+    // - Loops on the same TCP connection when FCGI_KEEP_CONN is set
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?.to_string();
+    let recorded_stdin_lens = Arc::new(tokio::sync::Mutex::new(Vec::<usize>::new()));
+    let recorded_bg = Arc::clone(&recorded_stdin_lens);
+
+    let server_task = tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let recorded_bg = Arc::clone(&recorded_bg);
+            tokio::spawn(async move {
+                loop {
+                    let first = match read_record(&mut socket).await {
+                        Ok(r) => r,
+                        Err(_) => break,
+                    };
+                    if first.header.record_type != RecordType::BeginRequest {
+                        break;
+                    }
+                    let Ok(begin) = BeginRequestBody::decode(&first.content) else {
+                        break;
+                    };
+                    let req_id = first.header.request_id;
+                    let keep_conn = (begin.flags & FCGI_KEEP_CONN) != 0;
+
+                    loop {
+                        let Ok(rec) = read_record(&mut socket).await else {
+                            return;
+                        };
+                        if rec.header.record_type == RecordType::Params && rec.content.is_empty() {
+                            break;
+                        }
+                    }
+
+                    // Send response headers immediately (full duplex before STDIN EOF!).
+                    let mut head_buf = BytesMut::new();
+                    write_stream_records(
+                        &mut head_buf,
+                        RecordType::Stdout,
+                        req_id,
+                        b"Status: 200 OK\r\nX-Accel-Buffering: no\r\nContent-Type: application/octet-stream\r\n\r\n",
+                        false,
+                    );
+                    if socket.write_all(&head_buf).await.is_err() {
+                        break;
+                    }
+
+                    loop {
+                        let Ok(rec) = read_record(&mut socket).await else {
+                            return;
+                        };
+                        if rec.header.record_type != RecordType::Stdin {
+                            return;
+                        }
+                        if rec.content.is_empty() {
+                            break;
+                        }
+                        recorded_bg.lock().await.push(rec.content.len());
+                        if write_stream_records_async(
+                            &mut socket,
+                            RecordType::Stdout,
+                            req_id,
+                            &rec.content,
+                            false,
+                        )
+                        .await
+                        .is_err()
+                        {
+                            return;
+                        }
+                    }
+
+                    let mut tail = BytesMut::new();
+                    write_empty_record(&mut tail, RecordType::Stdout, req_id);
+                    let end = EndRequestBody {
+                        app_status: 0,
+                        protocol_status: ProtocolStatus::RequestComplete,
+                    };
+                    if write_record(&mut tail, RecordType::EndRequest, req_id, &end.encode())
+                        .is_err()
+                    {
+                        break;
+                    }
+                    if socket.write_all(&tail).await.is_err() || socket.flush().await.is_err() {
+                        break;
+                    }
+                    if !keep_conn {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+
+    // ~3.66 MiB upload streamed through a small 4-slot bounded mpsc channel (chunks > 65,535 bytes)
+    let chunk_count = 48usize;
+    let chunk_size = 80_000usize;
+    let total_bytes = chunk_count * chunk_size;
+
+    let (tx, rx) = mpsc::channel::<Result<Bytes, FastCgiError>>(4);
+    let producer = tokio::spawn(async move {
+        for idx in 0..chunk_count {
+            let fill = ((idx * 37) % 251) as u8;
+            let chunk = Bytes::from(vec![fill; chunk_size]);
+            if tx.send(Ok(chunk)).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    let cfg = CompiledFastCgiConfig::compile(&FastCgiConfig {
+        pass: addr.clone(),
+        keep_conn: true,
+        ..FastCgiConfig::default()
+    })?;
+    let meta = FastCgiRequestMeta {
+        method: "POST".to_owned(),
+        uri: "/upload.php".to_owned(),
+        request_uri: "/upload.php".to_owned(),
+        document_root: "/var/www/html".to_owned(),
+        content_length: Some(total_bytes as u64),
+        ..FastCgiRequestMeta::default()
+    };
+
+    let client = FastCgiClient::default();
+    let mut stream = client.execute_streaming_body(&cfg, &meta, None, rx).await?;
+    assert_eq!(stream.status(), 200);
+    assert_eq!(stream.x_accel_buffering(), Some(AccelBuffering::No));
+
+    let mut received = Vec::with_capacity(total_bytes);
+    while let Some(chunk) = stream.next_body_chunk().await? {
+        received.extend_from_slice(&chunk);
+    }
+    producer.await?;
+
+    assert_eq!(received.len(), total_bytes);
+    for idx in 0..chunk_count {
+        let expected_fill = ((idx * 37) % 251) as u8;
+        let start = idx * chunk_size;
+        let slice = received
+            .get(start..start + chunk_size)
+            .ok_or("missing echoed chunk slice")?;
+        assert!(slice.iter().all(|&b| b == expected_fill));
+    }
+
+    let stdin_lens = recorded_stdin_lens.lock().await;
+    assert_eq!(stdin_lens.len(), chunk_count * 2);
+    assert!(stdin_lens.iter().all(|&len| len <= FCGI_MAX_CONTENT_LEN));
+    assert_eq!(stdin_lens.first().copied(), Some(FCGI_MAX_CONTENT_LEN));
+    assert_eq!(
+        stdin_lens.get(1).copied(),
+        Some(chunk_size - FCGI_MAX_CONTENT_LEN)
+    );
+    drop(stdin_lens);
+
+    // Connection was reunited and returned cleanly to the keepalive pool for reuse!
+    let stats_after_first = client.pool().stats();
+    assert_eq!(stats_after_first.connections_returned, 1);
+    assert_eq!(stats_after_first.active_connections, 0);
+
+    let (tx2, rx2) = mpsc::channel::<Bytes>(1);
+    drop(tx2);
+    let mut stream2 = client
+        .execute_streaming_body(&cfg, &meta, None, rx2)
+        .await?;
+    assert_eq!(stream2.status(), 200);
+    assert!(stream2.next_body_chunk().await?.is_none());
+    assert_eq!(client.pool().stats().pool_hits, 1);
+    assert_eq!(client.pool().stats().connections_returned, 2);
+
+    server_task.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn streaming_body_async_read_adapter_multi_megabyte() -> TestResult {
+    let (addr, _accepts, server_task) = spawn_tcp_mock(|req| {
+        assert!(
+            req.stdin_chunk_lens
+                .iter()
+                .all(|&len| len <= FCGI_MAX_CONTENT_LEN)
+        );
+        let header = format!(
+            "Status: 201 Created\r\nX-Total-Stdin: {}\r\nContent-Type: application/octet-stream\r\n\r\n",
+            req.stdin.len()
+        );
+        MockReply {
+            stdout_chunks: vec![Bytes::from(header), req.stdin],
+            stderr: Bytes::new(),
+            app_status: 0,
+            protocol_status: ProtocolStatus::RequestComplete,
+            delay_before_reply: None,
+            close_after_reply: false,
+        }
+    })
+    .await?;
+
+    let total_bytes = 2_600_000usize;
+    let (mut writer, reader) = tokio::io::duplex(32 * 1024);
+    let writer_task = tokio::spawn(async move {
+        let block = vec![0xA5u8; 65_000];
+        let mut remaining = total_bytes;
+        while remaining > 0 {
+            let n = remaining.min(block.len());
+            if let Some(slice) = block.get(..n) {
+                writer.write_all(slice).await?;
+            }
+            remaining -= n;
+        }
+        writer.shutdown().await?;
+        Ok::<(), std::io::Error>(())
+    });
+
+    let client = FastCgiClient::default();
+    let ep = FastCgiEndpoint::parse(&addr)?;
+    let mut stream = client
+        .execute_streaming_body_with_params(
+            &ep,
+            &[("REQUEST_METHOD".to_owned(), "PUT".to_owned())],
+            AsyncReadBody::new(reader),
+            FastCgiRequestOptions::default(),
+        )
+        .await?;
+    assert_eq!(stream.status(), 201);
+    assert!(
+        stream
+            .head()
+            .headers
+            .iter()
+            .any(|(k, v)| k == "X-Total-Stdin" && v == "2600000")
+    );
+
+    let mut received = 0usize;
+    while let Some(chunk) = stream.next_body_chunk().await? {
+        assert!(chunk.iter().all(|&b| b == 0xA5));
+        received += chunk.len();
+    }
+    writer_task.await??;
+    assert_eq!(received, total_bytes);
+
+    server_task.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn unbuffered_stdout_progressive_chunks_with_x_accel_buffering_no() -> TestResult {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?.to_string();
+
+    let gate_chunk2 = Arc::new(Notify::new());
+    let gate_chunk3 = Arc::new(Notify::new());
+    let gate_chunk2_srv = Arc::clone(&gate_chunk2);
+    let gate_chunk3_srv = Arc::clone(&gate_chunk3);
+
+    let server_task = tokio::spawn(async move {
+        if let Ok((mut socket, _)) = listener.accept().await {
+            let Ok(Some(req)) = read_fcgi_request(&mut socket).await else {
+                return;
+            };
+            let req_id = req.request_id;
+
+            let mut part1 = BytesMut::new();
+            write_stream_records(
+                &mut part1,
+                RecordType::Stdout,
+                req_id,
+                b"Status: 200 OK\r\nX-Accel-Buffering: no\r\nContent-Type: text/event-stream\r\n\r\ndata: 1\n\n",
+                false,
+            );
+            let _ = socket.write_all(&part1).await;
+            let _ = socket.flush().await;
+
+            // Server blocks here until client proves it already yielded chunk 1!
+            gate_chunk2_srv.notified().await;
+            let mut part2 = BytesMut::new();
+            write_stream_records(
+                &mut part2,
+                RecordType::Stdout,
+                req_id,
+                b"data: 2\n\n",
+                false,
+            );
+            let _ = socket.write_all(&part2).await;
+            let _ = socket.flush().await;
+
+            // Server blocks here until client proves it already yielded chunk 2!
+            gate_chunk3_srv.notified().await;
+            let mut part3 = BytesMut::new();
+            write_stream_records(&mut part3, RecordType::Stdout, req_id, b"data: 3\n\n", true);
+            let end = EndRequestBody {
+                app_status: 0,
+                protocol_status: ProtocolStatus::RequestComplete,
+            };
+            if write_record(&mut part3, RecordType::EndRequest, req_id, &end.encode()).is_ok() {
+                let _ = socket.write_all(&part3).await;
+                let _ = socket.flush().await;
+            }
+        }
+    });
+
+    let client = FastCgiClient::default();
+    let ep = FastCgiEndpoint::parse(&addr)?;
+    let mut stream = client
+        .execute_streaming_with_params(&ep, &[], b"", FastCgiRequestOptions::default())
+        .await?;
+
+    assert_eq!(stream.status(), 200);
+    assert_eq!(stream.x_accel_buffering(), Some(AccelBuffering::No));
+
+    let c1 = stream.next_body_chunk().await?;
+    assert_eq!(c1, Some(Bytes::from_static(b"data: 1\n\n")));
+    gate_chunk2.notify_one();
+
+    let c2 = stream.next_body_chunk().await?;
+    assert_eq!(c2, Some(Bytes::from_static(b"data: 2\n\n")));
+    gate_chunk3.notify_one();
+
+    let c3 = stream.next_body_chunk().await?;
+    assert_eq!(c3, Some(Bytes::from_static(b"data: 3\n\n")));
+    assert!(stream.next_body_chunk().await?.is_none());
+
+    server_task.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn multi_endpoint_failover_next_upstream() -> TestResult {
+    // Allocate a closed TCP port that immediately fails connect.
+    let closed_listener = TcpListener::bind("127.0.0.1:0").await?;
+    let dead_addr = closed_listener.local_addr()?.to_string();
+    drop(closed_listener);
+    let dead_ep = FastCgiEndpoint::parse(&dead_addr)?;
+
+    // Backend emitting truncated invalid CGI headers (no header terminator).
+    let invalid_hdr_listener = TcpListener::bind("127.0.0.1:0").await?;
+    let invalid_hdr_addr = invalid_hdr_listener.local_addr()?.to_string();
+    let invalid_hdr_task = tokio::spawn(async move {
+        while let Ok((mut socket, _)) = invalid_hdr_listener.accept().await {
+            tokio::spawn(async move {
+                if let Ok(Some(req)) = read_fcgi_request(&mut socket).await {
+                    let mut out = BytesMut::new();
+                    write_stream_records(
+                        &mut out,
+                        RecordType::Stdout,
+                        req.request_id,
+                        b"Malformed-Header-Without-Terminator",
+                        true,
+                    );
+                    let end = EndRequestBody {
+                        app_status: 0,
+                        protocol_status: ProtocolStatus::RequestComplete,
+                    };
+                    if write_record(
+                        &mut out,
+                        RecordType::EndRequest,
+                        req.request_id,
+                        &end.encode(),
+                    )
+                    .is_ok()
+                    {
+                        let _ = socket.write_all(&out).await;
+                    }
+                }
+            });
+        }
+    });
+    let invalid_hdr_ep = FastCgiEndpoint::parse(&invalid_hdr_addr)?;
+
+    // Backend returning 503 Service Unavailable
+    let (addr_503, hits_503, task_503) = spawn_tcp_mock(|_req| MockReply {
+        stdout_chunks: vec![Bytes::from_static(
+            b"Status: 503 Service Unavailable\r\nContent-Type: text/plain\r\n\r\nbusy",
+        )],
+        stderr: Bytes::new(),
+        app_status: 0,
+        protocol_status: ProtocolStatus::RequestComplete,
+        delay_before_reply: None,
+        close_after_reply: false,
+    })
+    .await?;
+    let ep_503 = FastCgiEndpoint::parse(&addr_503)?;
+
+    // Backend returning 500 Internal Server Error
+    let (addr_500, hits_500, task_500) = spawn_tcp_mock(|_req| MockReply {
+        stdout_chunks: vec![Bytes::from_static(
+            b"Status: 500 Internal Server Error\r\nContent-Type: text/plain\r\n\r\nerr",
+        )],
+        stderr: Bytes::new(),
+        app_status: 0,
+        protocol_status: ProtocolStatus::RequestComplete,
+        delay_before_reply: None,
+        close_after_reply: false,
+    })
+    .await?;
+    let ep_500 = FastCgiEndpoint::parse(&addr_500)?;
+
+    // Healthy backend returning 200 OK
+    let (addr_ok, hits_ok, task_ok) =
+        spawn_tcp_mock(|_req| MockReply::ok_text("healthy-upstream")).await?;
+    let ep_ok = FastCgiEndpoint::parse(&addr_ok)?;
+
+    let client = FastCgiClient::default();
+    let opts = FastCgiRequestOptions::default();
+
+    // 1. Connect error failover (default policy: error + timeout)
+    let resp_connect = client
+        .execute_next_upstream(
+            &[dead_ep.clone(), ep_ok.clone()],
+            &[],
+            b"ping",
+            opts,
+            FastCgiNextUpstreamPolicy::default(),
+        )
+        .await?;
+    assert_eq!(resp_connect.status, 200);
+    assert_eq!(resp_connect.body, Bytes::from_static(b"healthy-upstream"));
+
+    // 2. Invalid header + 503 + 500 failover before body streaming begins
+    let resp_5xx = client
+        .execute_next_upstream(
+            &[
+                invalid_hdr_ep.clone(),
+                ep_503.clone(),
+                ep_500.clone(),
+                ep_ok.clone(),
+            ],
+            &[],
+            b"ping",
+            opts,
+            FastCgiNextUpstreamPolicy::on_errors_and_5xx(),
+        )
+        .await?;
+    assert_eq!(resp_5xx.status, 200);
+    assert_eq!(resp_5xx.body, Bytes::from_static(b"healthy-upstream"));
+    assert_eq!(hits_503.load(Ordering::SeqCst), 1);
+    assert_eq!(hits_500.load(Ordering::SeqCst), 1);
+    assert_eq!(hits_ok.load(Ordering::SeqCst), 2);
+    assert_eq!(client.pool().stats().active_connections, 0);
+
+    // 3. Exhausting all 5xx endpoints returns the final endpoint's 5xx response
+    let resp_exhausted = client
+        .execute_next_upstream(
+            &[ep_503.clone(), ep_500.clone()],
+            &[],
+            b"",
+            opts,
+            FastCgiNextUpstreamPolicy::on_errors_and_5xx(),
+        )
+        .await?;
+    assert_eq!(resp_exhausted.status, 500);
+    assert_eq!(resp_exhausted.body, Bytes::from_static(b"err"));
+
+    // 4. `max_tries(1)` and `off()` do NOT retry onto the next endpoint
+    let resp_one_try = client
+        .execute_next_upstream(
+            &[ep_503.clone(), ep_ok.clone()],
+            &[],
+            b"",
+            opts,
+            FastCgiNextUpstreamPolicy::on_errors_and_5xx().with_max_tries(1),
+        )
+        .await?;
+    assert_eq!(resp_one_try.status, 503);
+    assert_eq!(hits_ok.load(Ordering::SeqCst), 2);
+
+    let err_off = client
+        .execute_next_upstream(
+            &[dead_ep.clone(), ep_ok.clone()],
+            &[],
+            b"",
+            opts,
+            FastCgiNextUpstreamPolicy::off(),
+        )
+        .await;
+    assert!(matches!(err_off, Err(FastCgiError::Io(_))));
+
+    // 5. Streaming body connect-phase failover (`execute_streaming_body_next_upstream`)
+    let (tx, rx) = mpsc::channel::<Bytes>(2);
+    tx.send(Bytes::from_static(b"streamed-over-failover"))
+        .await?;
+    drop(tx);
+    let mut stream_failover = client
+        .execute_streaming_body_next_upstream(
+            &[dead_ep, ep_ok],
+            &[],
+            rx,
+            opts,
+            FastCgiNextUpstreamPolicy::default(),
+        )
+        .await?;
+    assert_eq!(stream_failover.status(), 200);
+    let body_chunk = stream_failover.next_body_chunk().await?;
+    assert_eq!(body_chunk, Some(Bytes::from_static(b"healthy-upstream")));
+    assert!(stream_failover.next_body_chunk().await?.is_none());
+
+    invalid_hdr_task.abort();
+    task_503.abort();
+    task_500.abort();
+    task_ok.abort();
     Ok(())
 }
