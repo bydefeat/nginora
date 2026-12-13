@@ -6,16 +6,18 @@ use std::path::PathBuf;
 use ipnet::IpNet;
 use nginora_ast::{ArgKind, Argument, SourceSpan, Statement};
 
+use crate::include::MAX_MERGED_BLOCK_DEPTH;
 use crate::units::{
     arg_full_text, extract_kv, normalize_listen_addr, parse_cidr_or_ip, parse_octal_mode,
-    parse_on_off,
+    parse_on_off, validate_upstream_peer_addr,
 };
 use crate::{
     AccessLogConfig, AccessRule, AcmeChallenge, AcmeConfig, AdminApiConfig, AuthRequestConfig,
-    CacheZoneConfig, CompressionConfig, Diagnostic, DiagnosticCode, DnsResolverConfig,
-    DurationSpec, ErrorLogConfig, ErrorPageDirective, EventsConfig, FastCgiConfig, GeoConfig,
-    HeaderDirective, HealthCheckConfig, HealthCheckType, HttpConfig, IfBlockConfig, IfCondition,
-    JsChallengeConfig, LbAlgorithm, LimitConnDirective, LimitConnZoneConfig, LimitReqDirective,
+    CacheZoneConfig, CompressionConfig, Diagnostic, DiagnosticCode, DisableSymlinks,
+    DnsResolverConfig, DurationSpec, ErrorLogConfig, ErrorPageDirective, EventsConfig,
+    FastCgiConfig, GeoConfig, HeaderDirective, HealthCheckConfig, HealthCheckType, HttpConfig,
+    IfBlockConfig, IfCondition, JsChallengeConfig, LargeClientHeaderBuffers, LbAlgorithm,
+    LimitConnDirective, LimitConnZoneConfig, LimitExceptConfig, LimitReqDirective,
     LimitReqZoneConfig, ListenConfig, LocationConfig, LocationModifier, MapConfig, MetricsConfig,
     MirrorConfig, NginoraConfig, OnBodyLimit, ProxySslConfig, RateLimitBackendConfig, RateSpec,
     ReturnDirective, RewriteFlag, RewriteRule, SecretString, ServerConfig, ShutdownSignalMode,
@@ -24,12 +26,14 @@ use crate::{
 };
 
 /// Options controlling configuration compilation, strictness, and CLI overrides.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct CompileOptions {
     /// Promote `NGN-Wxxxx` warnings to fatal errors (`--strict`).
     pub strict: bool,
     /// Downgrade unknown directives (`NGN-E0104`) to warnings (`--ignore-unknown-directives`).
     pub ignore_unknown_directives: bool,
+    /// Permit `include` directives (`true` for disk configs, `false` for untrusted API pushes).
+    pub allow_includes: bool,
     /// Optional Nginx `-p` prefix directory for relative paths.
     pub prefix_dir: Option<PathBuf>,
     /// Optional Nginx `-g "<directives>"` global directive injection.
@@ -38,12 +42,38 @@ pub struct CompileOptions {
     pub base_dir: Option<PathBuf>,
 }
 
+impl Default for CompileOptions {
+    fn default() -> Self {
+        Self {
+            strict: false,
+            ignore_unknown_directives: false,
+            allow_includes: true,
+            prefix_dir: None,
+            global_directives: None,
+            base_dir: None,
+        }
+    }
+}
+
+impl CompileOptions {
+    /// Hardened options for untrusted or Admin-API-pushed in-memory `.conf` bodies
+    /// (`allow_includes = false`, `NGN-SEC-048`).
+    #[must_use]
+    pub fn for_api_push() -> Self {
+        Self {
+            allow_includes: false,
+            ..Self::default()
+        }
+    }
+}
+
 /// Spanned metadata captured during AST lowering for cross-cutting validation and linting.
 #[derive(Debug, Default)]
 pub(crate) struct ValidationMeta {
     pub default_server_spans: Vec<(String, SourceSpan)>,
     pub admin_api_span: Option<SourceSpan>,
     pub acme_span: Option<SourceSpan>,
+    pub rate_limit_backend_span: Option<SourceSpan>,
     pub server_acme_spans: Vec<SourceSpan>,
     pub map_spans: Vec<SourceSpan>,
     pub geo_spans: Vec<SourceSpan>,
@@ -67,15 +97,18 @@ pub(crate) struct LocationCheckMeta {
 #[derive(Debug, Clone, Default)]
 struct InheritedProps {
     client_max_body_size: Option<SizeBytes>,
+    underscores_in_headers: bool,
     add_headers: Vec<HeaderDirective>,
     proxy_set_headers: Vec<HeaderDirective>,
     waf: Option<WafConfig>,
+    waf_allow_compressed_explicit: bool,
     ssl: SslConfig,
     http2: bool,
     static_root: Option<String>,
     static_index: Vec<String>,
     static_autoindex: bool,
     static_etag: Option<bool>,
+    static_disable_symlinks: DisableSymlinks,
     error_pages: Vec<ErrorPageDirective>,
     limit_reqs: Vec<LimitReqDirective>,
     limit_conns: Vec<LimitConnDirective>,
@@ -96,6 +129,8 @@ struct InheritedProps {
     proxy_cache: Option<String>,
     proxy_cache_key: Option<String>,
     proxy_cache_valid: Vec<(Vec<u16>, DurationSpec)>,
+    proxy_cache_bypass: Vec<String>,
+    proxy_no_cache: Vec<String>,
     expires: Option<String>,
     fastcgi_params: Vec<(String, String)>,
     fastcgi_index: Option<String>,
@@ -119,11 +154,18 @@ struct PartialWaf {
 }
 
 impl PartialWaf {
-    fn merge_over(self, parent: Option<&WafConfig>) -> WafConfig {
+    fn merge_over(
+        self,
+        parent: Option<&WafConfig>,
+        allow_compressed_explicit: &mut bool,
+        mode_explicit_in_scope: &mut bool,
+    ) -> WafConfig {
         let mut base = parent.cloned().unwrap_or_default();
         if let Some(m) = self.mode {
             base.mode = m;
+            *mode_explicit_in_scope = true;
         }
+        base.mode_explicit = *mode_explicit_in_scope;
         if let Some(r) = self.ruleset {
             base.ruleset = r;
         }
@@ -138,6 +180,9 @@ impl PartialWaf {
         }
         if let Some(allow_comp) = self.allow_compressed_request_body {
             base.allow_compressed_request_body = allow_comp;
+            *allow_compressed_explicit = true;
+        } else if !*allow_compressed_explicit {
+            base.allow_compressed_request_body = !matches!(base.ruleset, WafRuleset::CrsStrict);
         }
         for rule_id in self.exclude_rules {
             if !base.exclude_rules.contains(&rule_id) {
@@ -704,7 +749,21 @@ impl<'a> LoweringEngine<'a> {
                 "bearer_token" => {
                     if self.require_simple(stmt, 1, None) {
                         for arg in &stmt.args {
-                            cfg.bearer_tokens.push(SecretString::new(arg.as_str()));
+                            if arg.as_str().trim().is_empty()
+                                || arg
+                                    .as_str()
+                                    .chars()
+                                    .any(|c| c.is_control() || c.is_whitespace())
+                            {
+                                self.diagnostics.push(Diagnostic::error(
+                                    DiagnosticCode::E0103,
+                                    "admin_api 'bearer_token' cannot be empty or contain whitespace/control characters",
+                                    Some(arg.span),
+                                    None,
+                                ));
+                            } else {
+                                cfg.bearer_tokens.push(SecretString::new(arg.as_str()));
+                            }
                         }
                     }
                 }
@@ -1140,13 +1199,35 @@ impl<'a> LoweringEngine<'a> {
                     }
                 }
                 "secret_file" => {
-                    if self.require_simple(stmt, 1, Some(1)) {
-                        cfg.secret_file = stmt.args.first().map(|a| a.as_str().to_owned());
+                    if self.require_simple(stmt, 1, Some(1))
+                        && let Some(arg) = stmt.args.first()
+                    {
+                        if arg.as_str().trim().is_empty() {
+                            self.diagnostics.push(Diagnostic::error(
+                                DiagnosticCode::E0103,
+                                "js_challenge 'secret_file' path cannot be empty",
+                                Some(arg.span),
+                                None,
+                            ));
+                        } else {
+                            cfg.secret_file = Some(SecretString::new(arg.as_str()));
+                        }
                     }
                 }
                 "secret" => {
-                    if self.require_simple(stmt, 1, Some(1)) {
-                        cfg.secret = stmt.args.first().map(|a| SecretString::new(a.as_str()));
+                    if self.require_simple(stmt, 1, Some(1))
+                        && let Some(arg) = stmt.args.first()
+                    {
+                        if arg.as_str().is_empty() {
+                            self.diagnostics.push(Diagnostic::error(
+                                DiagnosticCode::E0103,
+                                "js_challenge 'secret' cannot be empty",
+                                Some(arg.span),
+                                None,
+                            ));
+                        } else {
+                            cfg.secret = Some(SecretString::new(arg.as_str()));
+                        }
                     }
                 }
                 _ => self.emit_unknown_or_misplaced(stmt, "js_challenge"),
@@ -1183,6 +1264,9 @@ impl<'a> LoweringEngine<'a> {
         let mut http = HttpConfig::default();
         let mut inherited = InheritedProps::default();
         let mut raw_server_stmts: Vec<&Statement> = Vec::new();
+        let mut own_upstream_deny_cidrs = false;
+        let mut waf_allow_compressed_explicit = false;
+        let mut waf_mode_explicit = false;
 
         for stmt in children {
             if !self.check_identifier_head(stmt, "http") {
@@ -1264,14 +1348,35 @@ impl<'a> LoweringEngine<'a> {
                 }
                 "rate_limit_backend" => {
                     if let Some(rlb) = self.parse_rate_limit_backend(stmt) {
+                        self.meta.rate_limit_backend_span = Some(stmt.span);
                         http.rate_limit_backend = Some(rlb);
                     }
                 }
                 "upstream_deny_cidrs" => {
                     if self.require_simple(stmt, 1, None) {
-                        for arg in &stmt.args {
-                            if let Some(net) = self.parse_ipnet(arg) {
-                                http.upstream_deny_cidrs.push(net);
+                        if !own_upstream_deny_cidrs {
+                            http.upstream_deny_cidrs.clear();
+                            own_upstream_deny_cidrs = true;
+                        }
+                        if stmt.args.len() == 1
+                            && stmt.args.first().is_some_and(|a| a.as_str() == "off")
+                        {
+                            http.upstream_deny_cidrs.clear();
+                        } else if stmt.args.iter().any(|a| a.as_str() == "off") {
+                            self.diagnostics.push(Diagnostic::error(
+                                DiagnosticCode::E0103,
+                                "'upstream_deny_cidrs off;' cannot be combined with CIDR arguments",
+                                Some(stmt.span),
+                                Some(
+                                    "use either 'upstream_deny_cidrs off;' alone or specify CIDR blocks"
+                                        .to_owned(),
+                                ),
+                            ));
+                        } else {
+                            for arg in &stmt.args {
+                                if let Some(net) = self.parse_ipnet(arg) {
+                                    http.upstream_deny_cidrs.push(net);
+                                }
                             }
                         }
                     }
@@ -1354,6 +1459,21 @@ impl<'a> LoweringEngine<'a> {
                         http.client_max_body_size = sz;
                     }
                 }
+                "large_client_header_buffers" => {
+                    if let Some(bufs) = self.parse_large_client_header_buffers(stmt) {
+                        http.large_client_header_buffers = bufs;
+                    }
+                }
+                "http2_max_concurrent_streams" => {
+                    if let Some(n) = self.parse_http2_max_concurrent_streams(stmt) {
+                        http.http2_max_concurrent_streams = n;
+                    }
+                }
+                "underscores_in_headers" => {
+                    if let Some(v) = self.parse_bool_directive(stmt) {
+                        http.underscores_in_headers = v;
+                    }
+                }
                 "merge_slashes" => {
                     if let Some(v) = self.parse_bool_directive(stmt) {
                         http.merge_slashes = v;
@@ -1410,16 +1530,22 @@ impl<'a> LoweringEngine<'a> {
                 "waf" => {
                     if let Some(waf_children) = self.require_block(stmt, 0, Some(0)) {
                         let partial = self.lower_waf_block(waf_children);
-                        http.waf = Some(partial.merge_over(http.waf.as_ref()));
+                        http.waf = Some(partial.merge_over(
+                            http.waf.as_ref(),
+                            &mut waf_allow_compressed_explicit,
+                            &mut waf_mode_explicit,
+                        ));
                     }
                 }
                 "waf_mode" => {
-                    if self.require_simple(stmt, 1, Some(1)) {
-                        if let Some(arg) = stmt.args.first() {
-                            if let Some(mode) = self.parse_waf_mode(arg) {
-                                http.waf.get_or_insert_with(WafConfig::default).mode = mode;
-                            }
-                        }
+                    if self.require_simple(stmt, 1, Some(1))
+                        && let Some(arg) = stmt.args.first()
+                        && let Some(mode) = self.parse_waf_mode(arg)
+                    {
+                        waf_mode_explicit = true;
+                        let waf = http.waf.get_or_insert_with(WafConfig::default);
+                        waf.mode = mode;
+                        waf.mode_explicit = true;
                     }
                 }
                 "http2" => {
@@ -1444,15 +1570,17 @@ impl<'a> LoweringEngine<'a> {
 
         // Seed `inherited` from finalized `http` settings before lowering all `server` blocks!
         inherited.client_max_body_size = Some(http.client_max_body_size);
+        inherited.underscores_in_headers = http.underscores_in_headers;
         inherited.add_headers.clone_from(&http.add_headers);
         inherited
             .proxy_set_headers
             .clone_from(&http.proxy_set_headers);
         inherited.waf.clone_from(&http.waf);
+        inherited.waf_allow_compressed_explicit = waf_allow_compressed_explicit;
 
         for server_stmt in raw_server_stmts {
             if let Some(server_children) = &server_stmt.block {
-                let srv = self.lower_server_block(server_children, &inherited, &mut http);
+                let srv = self.lower_server_block(server_children, &inherited);
                 http.servers.push(srv);
             }
         }
@@ -1468,11 +1596,11 @@ impl<'a> LoweringEngine<'a> {
         &mut self,
         children: &[Statement],
         parent: &InheritedProps,
-        http: &mut HttpConfig,
     ) -> ServerConfig {
         let mut srv = ServerConfig {
             http2: parent.http2,
             ssl: parent.ssl.clone(),
+            underscores_in_headers: parent.underscores_in_headers,
             ..ServerConfig::default()
         };
         let mut local_inherited = parent.clone();
@@ -1483,7 +1611,15 @@ impl<'a> LoweringEngine<'a> {
 
         let mut own_add_headers: Vec<(HeaderDirective, SourceSpan)> = Vec::new();
         let mut own_proxy_set_headers: Vec<(HeaderDirective, SourceSpan)> = Vec::new();
-        let mut own_waf: Option<WafConfig> = parent.waf.clone();
+        let mut own_waf: Option<WafConfig> = parent.waf.clone().map(|mut w| {
+            w.mode_explicit = false;
+            w
+        });
+        let mut waf_allow_compressed_explicit = parent.waf_allow_compressed_explicit;
+        let mut waf_mode_explicit = false;
+        let mut own_disable_symlinks: Option<DisableSymlinks> = None;
+        let mut own_proxy_cache_bypass = false;
+        let mut own_proxy_no_cache = false;
         let mut raw_location_stmts: Vec<&Statement> = Vec::new();
 
         for stmt in children {
@@ -1626,19 +1762,52 @@ impl<'a> LoweringEngine<'a> {
                             stmt.args.iter().map(|a| a.as_str().to_owned()).collect();
                     }
                 }
+                "disable_symlinks" => {
+                    if let Some(ds) = self.parse_disable_symlinks(stmt) {
+                        own_disable_symlinks = Some(ds);
+                    }
+                }
+                "proxy_cache_bypass" => {
+                    if self.require_simple(stmt, 1, None) {
+                        if !own_proxy_cache_bypass {
+                            local_inherited.proxy_cache_bypass.clear();
+                            own_proxy_cache_bypass = true;
+                        }
+                        local_inherited
+                            .proxy_cache_bypass
+                            .extend(stmt.args.iter().map(|a| a.as_str().to_owned()));
+                    }
+                }
+                "proxy_no_cache" => {
+                    if self.require_simple(stmt, 1, None) {
+                        if !own_proxy_no_cache {
+                            local_inherited.proxy_no_cache.clear();
+                            own_proxy_no_cache = true;
+                        }
+                        local_inherited
+                            .proxy_no_cache
+                            .extend(stmt.args.iter().map(|a| a.as_str().to_owned()));
+                    }
+                }
                 "waf" => {
                     if let Some(waf_children) = self.require_block(stmt, 0, Some(0)) {
                         let partial = self.lower_waf_block(waf_children);
-                        own_waf = Some(partial.merge_over(own_waf.as_ref()));
+                        own_waf = Some(partial.merge_over(
+                            own_waf.as_ref(),
+                            &mut waf_allow_compressed_explicit,
+                            &mut waf_mode_explicit,
+                        ));
                     }
                 }
                 "waf_mode" => {
-                    if self.require_simple(stmt, 1, Some(1)) {
-                        if let Some(arg) = stmt.args.first() {
-                            if let Some(mode) = self.parse_waf_mode(arg) {
-                                own_waf.get_or_insert_with(WafConfig::default).mode = mode;
-                            }
-                        }
+                    if self.require_simple(stmt, 1, Some(1))
+                        && let Some(arg) = stmt.args.first()
+                        && let Some(mode) = self.parse_waf_mode(arg)
+                    {
+                        waf_mode_explicit = true;
+                        let waf = own_waf.get_or_insert_with(WafConfig::default);
+                        waf.mode = mode;
+                        waf.mode_explicit = true;
                     }
                 }
                 "access_log" => {
@@ -1652,46 +1821,31 @@ impl<'a> LoweringEngine<'a> {
                 "error_log" => {
                     let _ = self.parse_error_log(stmt);
                 }
-                "default_type"
-                | "charset"
-                | "server_tokens"
-                | "keepalive_timeout"
-                | "keepalive_requests"
-                | "client_header_timeout"
-                | "client_body_timeout"
-                | "merge_slashes"
-                | "limit_req_status"
-                | "limit_conn_status" => {
-                    // Valid Nginx server-level overrides; validate arity/type cleanly
-                    self.validate_server_shared_http_directive(stmt, http);
-                }
-                "set_real_ip_from" => {
-                    if self.require_simple(stmt, 1, Some(1)) {
-                        if let Some(arg) = stmt.args.first() {
-                            if arg.as_str() == "unix:" || self.parse_ipnet(arg).is_some() {
-                                http.set_real_ip_from.push(arg.as_str().to_owned());
-                            }
-                        }
+                "underscores_in_headers" => {
+                    if let Some(v) = self.parse_bool_directive(stmt) {
+                        srv.underscores_in_headers = v;
+                        local_inherited.underscores_in_headers = v;
                     }
                 }
-                "real_ip_header" => {
-                    if self.require_simple(stmt, 1, Some(1)) && http.real_ip_header.is_none() {
-                        http.real_ip_header = stmt.args.first().map(|a| a.as_str().to_owned());
+                "merge_slashes" => {
+                    if let Some(v) = self.parse_bool_directive(stmt) {
+                        srv.merge_slashes = Some(v);
                     }
                 }
-                "real_ip_recursive" => {
-                    let _ = self.parse_bool_directive(stmt);
+                "server_tokens" => {
+                    if let Some(v) = self.parse_bool_directive(stmt) {
+                        srv.server_tokens = Some(v);
+                    }
                 }
-                "resolver" | "dns_resolver" => {
-                    self.apply_resolver_directive(stmt, &mut http.dns_resolver);
+                "large_client_header_buffers" => {
+                    if let Some(bufs) = self.parse_large_client_header_buffers(stmt) {
+                        srv.large_client_header_buffers = Some(bufs);
+                    }
                 }
-                "resolver_timeout" => {
-                    let _ = self.parse_duration_directive(stmt);
-                }
-                "gzip" | "gzip_min_length" | "gzip_comp_level" | "gzip_vary" | "gzip_types"
-                | "brotli" | "zstd" => {
-                    let mut tmp = http.compression.clone();
-                    self.apply_compression_directive(stmt, &mut tmp);
+                "http2_max_concurrent_streams" => {
+                    if let Some(n) = self.parse_http2_max_concurrent_streams(stmt) {
+                        srv.http2_max_concurrent_streams = Some(n);
+                    }
                 }
                 name if is_inheritable_location_directive(name) => {
                     self.apply_inheritable_prop(stmt, &mut local_inherited);
@@ -1722,6 +1876,14 @@ impl<'a> LoweringEngine<'a> {
         }
         if srv.static_files.etag.is_none() {
             srv.static_files.etag = parent.static_etag;
+        }
+        if let Some(ds) = own_disable_symlinks {
+            srv.static_files.disable_symlinks = ds.clone();
+            local_inherited.static_disable_symlinks = ds;
+        } else {
+            srv.static_files
+                .disable_symlinks
+                .clone_from(&parent.static_disable_symlinks);
         }
         if srv.error_pages.is_empty() {
             srv.error_pages.clone_from(&parent.error_pages);
@@ -1754,11 +1916,12 @@ impl<'a> LoweringEngine<'a> {
             .proxy_set_headers
             .clone_from(&srv.proxy_set_headers);
         local_inherited.waf.clone_from(&srv.waf);
+        local_inherited.waf_allow_compressed_explicit = waf_allow_compressed_explicit;
         local_inherited.error_pages.clone_from(&srv.error_pages);
 
         let mut sibling_group = Vec::new();
         for loc_stmt in raw_location_stmts {
-            if let Some(loc) = self.lower_location_block(loc_stmt, &local_inherited, false) {
+            if let Some(loc) = self.lower_location_block(loc_stmt, &local_inherited, false, 0) {
                 sibling_group.push((loc.modifier, loc.pattern.clone(), loc_stmt.span));
                 srv.locations.push(loc);
             }
@@ -1770,34 +1933,6 @@ impl<'a> LoweringEngine<'a> {
         srv
     }
 
-    fn validate_server_shared_http_directive(&mut self, stmt: &Statement, _http: &HttpConfig) {
-        match stmt.name() {
-            "default_type" | "charset" => {
-                let _ = self.require_simple(stmt, 1, Some(1));
-            }
-            "server_tokens" | "merge_slashes" => {
-                let _ = self.parse_bool_directive(stmt);
-            }
-            "keepalive_timeout" => {
-                if self.require_simple(stmt, 1, Some(2)) {
-                    if let Some(arg) = stmt.args.first() {
-                        let _ = self.parse_duration(arg);
-                    }
-                }
-            }
-            "keepalive_requests" => {
-                let _ = self.parse_usize_directive(stmt);
-            }
-            "client_header_timeout" | "client_body_timeout" => {
-                let _ = self.parse_duration_directive(stmt);
-            }
-            "limit_req_status" | "limit_conn_status" => {
-                let _ = self.parse_http_status_directive(stmt, 300, 599);
-            }
-            _ => {}
-        }
-    }
-
     // ========================================================================
     // `location {}` Context (including nested locations)
     // ========================================================================
@@ -1807,7 +1942,20 @@ impl<'a> LoweringEngine<'a> {
         loc_stmt: &Statement,
         parent: &InheritedProps,
         is_nested: bool,
+        depth: usize,
     ) -> Option<LocationConfig> {
+        if depth >= MAX_MERGED_BLOCK_DEPTH {
+            self.diagnostics.push(Diagnostic::error(
+                DiagnosticCode::E0006,
+                format!(
+                    "nested location depth ({}) exceeds maximum limit of {MAX_MERGED_BLOCK_DEPTH}",
+                    depth.saturating_add(1)
+                ),
+                Some(loc_stmt.span),
+                None,
+            ));
+            return None;
+        }
         let children = loc_stmt.block.as_deref()?;
         let (modifier, pattern, pattern_span) = self.parse_location_header(loc_stmt, is_nested)?;
 
@@ -1838,22 +1986,34 @@ impl<'a> LoweringEngine<'a> {
             proxy_cache: parent.proxy_cache.clone(),
             proxy_cache_key: parent.proxy_cache_key.clone(),
             proxy_cache_valid: parent.proxy_cache_valid.clone(),
+            proxy_cache_bypass: parent.proxy_cache_bypass.clone(),
+            proxy_no_cache: parent.proxy_no_cache.clone(),
             expires: parent.expires.clone(),
             client_max_body_size: parent.client_max_body_size,
             auth_request: parent.auth_request.clone(),
             mirror: parent.mirror.clone(),
             ..LocationConfig::default()
         };
+        loc.static_files
+            .disable_symlinks
+            .clone_from(&parent.static_disable_symlinks);
 
         let mut local_inherited = parent.clone();
         let mut own_add_headers: Vec<(HeaderDirective, SourceSpan)> = Vec::new();
         let mut own_proxy_set_headers: Vec<(HeaderDirective, SourceSpan)> = Vec::new();
-        let mut own_waf: Option<WafConfig> = parent.waf.clone();
+        let mut own_waf: Option<WafConfig> = parent.waf.clone().map(|mut w| {
+            w.mode_explicit = false;
+            w
+        });
+        let mut waf_allow_compressed_explicit = parent.waf_allow_compressed_explicit;
+        let mut waf_mode_explicit = false;
         let mut own_root_set = false;
         let mut own_proxy_hide = false;
         let mut own_proxy_pass_hdr = false;
         let mut own_proxy_redirects = false;
         let mut own_proxy_cache_valid = false;
+        let mut own_proxy_cache_bypass = false;
+        let mut own_proxy_no_cache = false;
         let mut proxy_pass_span: Option<SourceSpan> = None;
 
         // FastCGI builder (materialized onto `loc.fastcgi` if `fastcgi_pass` is configured)
@@ -2081,6 +2241,26 @@ impl<'a> LoweringEngine<'a> {
                         loc.proxy_cache_valid.push(entry);
                     }
                 }
+                "proxy_cache_bypass" => {
+                    if self.require_simple(stmt, 1, None) {
+                        if !own_proxy_cache_bypass {
+                            loc.proxy_cache_bypass.clear();
+                            own_proxy_cache_bypass = true;
+                        }
+                        loc.proxy_cache_bypass
+                            .extend(stmt.args.iter().map(|a| a.as_str().to_owned()));
+                    }
+                }
+                "proxy_no_cache" => {
+                    if self.require_simple(stmt, 1, None) {
+                        if !own_proxy_no_cache {
+                            loc.proxy_no_cache.clear();
+                            own_proxy_no_cache = true;
+                        }
+                        loc.proxy_no_cache
+                            .extend(stmt.args.iter().map(|a| a.as_str().to_owned()));
+                    }
+                }
                 "proxy_set_header" | "grpc_set_header" => {
                     if let Some(h) = self.parse_proxy_set_header(stmt) {
                         own_proxy_set_headers.push((h, stmt.span));
@@ -2223,6 +2403,11 @@ impl<'a> LoweringEngine<'a> {
                             stmt.args.iter().map(|a| a.as_str().to_owned()).collect();
                     }
                 }
+                "disable_symlinks" => {
+                    if let Some(ds) = self.parse_disable_symlinks(stmt) {
+                        loc.static_files.disable_symlinks = ds;
+                    }
+                }
                 "auth_request" => {
                     if self.require_simple(stmt, 1, Some(1)) {
                         if let Some(arg) = stmt.args.first() {
@@ -2268,71 +2453,36 @@ impl<'a> LoweringEngine<'a> {
                 "waf" => {
                     if let Some(waf_children) = self.require_block(stmt, 0, Some(0)) {
                         let partial = self.lower_waf_block(waf_children);
-                        own_waf = Some(partial.merge_over(own_waf.as_ref()));
+                        own_waf = Some(partial.merge_over(
+                            own_waf.as_ref(),
+                            &mut waf_allow_compressed_explicit,
+                            &mut waf_mode_explicit,
+                        ));
                     }
                 }
                 "waf_mode" => {
-                    if self.require_simple(stmt, 1, Some(1)) {
-                        if let Some(arg) = stmt.args.first() {
-                            if let Some(mode) = self.parse_waf_mode(arg) {
-                                own_waf.get_or_insert_with(WafConfig::default).mode = mode;
-                            }
-                        }
+                    if self.require_simple(stmt, 1, Some(1))
+                        && let Some(arg) = stmt.args.first()
+                        && let Some(mode) = self.parse_waf_mode(arg)
+                    {
+                        waf_mode_explicit = true;
+                        let waf = own_waf.get_or_insert_with(WafConfig::default);
+                        waf.mode = mode;
+                        waf.mode_explicit = true;
                     }
                 }
                 "access_log" => {
-                    let _ = self.parse_access_log(stmt);
+                    if let Some(al) = self.parse_access_log(stmt) {
+                        if al.off {
+                            loc.access_logs.clear();
+                        }
+                        loc.access_logs.push(al);
+                    }
                 }
                 "error_log" => {
                     let _ = self.parse_error_log(stmt);
                 }
-                "default_type" | "charset" => {
-                    let _ = self.require_simple(stmt, 1, Some(1));
-                }
-                "server_tokens" => {
-                    let _ = self.parse_bool_directive(stmt);
-                }
-                "keepalive_timeout" => {
-                    if self.require_simple(stmt, 1, Some(2)) {
-                        if let Some(arg) = stmt.args.first() {
-                            let _ = self.parse_duration(arg);
-                        }
-                    }
-                }
-                "keepalive_requests" => {
-                    let _ = self.parse_usize_directive(stmt);
-                }
-                "client_body_timeout" | "resolver_timeout" => {
-                    let _ = self.parse_duration_directive(stmt);
-                }
-                "limit_req_status" | "limit_conn_status" => {
-                    let _ = self.parse_http_status_directive(stmt, 300, 599);
-                }
-                "set_real_ip_from" => {
-                    if self.require_simple(stmt, 1, Some(1)) {
-                        if let Some(arg) = stmt.args.first() {
-                            if arg.as_str() != "unix:" {
-                                let _ = self.parse_ipnet(arg);
-                            }
-                        }
-                    }
-                }
-                "real_ip_header" => {
-                    let _ = self.require_simple(stmt, 1, Some(1));
-                }
-                "real_ip_recursive" => {
-                    let _ = self.parse_bool_directive(stmt);
-                }
-                "resolver" | "dns_resolver" => {
-                    let mut tmp = None;
-                    self.apply_resolver_directive(stmt, &mut tmp);
-                }
-                "gzip" | "gzip_min_length" | "gzip_comp_level" | "gzip_vary" | "gzip_types"
-                | "brotli" | "zstd" => {
-                    let mut tmp = CompressionConfig::default();
-                    self.apply_compression_directive(stmt, &mut tmp);
-                }
-                name if is_location_compat_directive(name) || is_http_tier3_directive(name) => {
+                name if is_http_tier3_directive(name) => {
                     if self.require_simple(stmt, 1, None) {
                         self.emit_tier3_noop(stmt, "managed automatically by Pingora data plane");
                     }
@@ -2408,6 +2558,10 @@ impl<'a> LoweringEngine<'a> {
             .proxy_set_headers
             .clone_from(&loc.proxy_set_headers);
         local_inherited.waf.clone_from(&loc.waf);
+        local_inherited.waf_allow_compressed_explicit = waf_allow_compressed_explicit;
+        local_inherited
+            .static_disable_symlinks
+            .clone_from(&loc.static_files.disable_symlinks);
         local_inherited.error_pages.clone_from(&loc.error_pages);
         local_inherited.proxy_ssl.clone_from(&loc.proxy_ssl);
         local_inherited.proxy_cache.clone_from(&loc.proxy_cache);
@@ -2417,6 +2571,12 @@ impl<'a> LoweringEngine<'a> {
         local_inherited
             .proxy_cache_valid
             .clone_from(&loc.proxy_cache_valid);
+        local_inherited
+            .proxy_cache_bypass
+            .clone_from(&loc.proxy_cache_bypass);
+        local_inherited
+            .proxy_no_cache
+            .clone_from(&loc.proxy_no_cache);
         local_inherited
             .proxy_hide_headers
             .clone_from(&loc.proxy_hide_headers);
@@ -2439,8 +2599,12 @@ impl<'a> LoweringEngine<'a> {
 
         let mut nested_group = Vec::new();
         for nested_stmt in raw_nested_locs {
-            if let Some(nested_loc) = self.lower_location_block(nested_stmt, &local_inherited, true)
-            {
+            if let Some(nested_loc) = self.lower_location_block(
+                nested_stmt,
+                &local_inherited,
+                true,
+                depth.saturating_add(1),
+            ) {
                 nested_group.push((
                     nested_loc.modifier,
                     nested_loc.pattern.clone(),
@@ -2533,9 +2697,23 @@ impl<'a> LoweringEngine<'a> {
         children: &[Statement],
         loc: &mut LocationConfig,
     ) {
+        if loc.limit_except.is_some() {
+            self.diagnostics.push(Diagnostic::error(
+                DiagnosticCode::E0103,
+                "duplicate 'limit_except' block in the same location",
+                Some(stmt.span),
+                Some(
+                    "combine all exempted HTTP methods into a single 'limit_except' block"
+                        .to_owned(),
+                ),
+            ));
+            return;
+        }
+
+        let mut methods: Vec<String> = Vec::with_capacity(stmt.args.len().saturating_add(1));
         for m_arg in &stmt.args {
             let m = m_arg.as_str();
-            if !matches!(
+            if matches!(
                 m,
                 "GET"
                     | "HEAD"
@@ -2552,6 +2730,10 @@ impl<'a> LoweringEngine<'a> {
                     | "UNLOCK"
                     | "PATCH"
             ) {
+                if !methods.iter().any(|existing| existing == m) {
+                    methods.push(m.to_owned());
+                }
+            } else {
                 self.diagnostics.push(Diagnostic::error(
                     DiagnosticCode::E0103,
                     format!("unknown HTTP method '{m}' in limit_except"),
@@ -2560,22 +2742,49 @@ impl<'a> LoweringEngine<'a> {
                 ));
             }
         }
+        if methods.iter().any(|m| m == "GET") && !methods.iter().any(|m| m == "HEAD") {
+            methods.push("HEAD".to_owned());
+        }
+
+        let mut access_rules = Vec::new();
+        let mut le_proxy_pass: Option<String> = None;
+        let mut le_proxy_pass_span: Option<SourceSpan> = None;
+
         for child in children {
             if !self.check_identifier_head(child, "limit_except") {
                 continue;
             }
             match child.name() {
                 "allow" | "deny" => {
-                    let _ = self.parse_access_rule(child);
+                    if let Some(rule) = self.parse_access_rule(child) {
+                        access_rules.push(rule);
+                    }
                 }
                 "proxy_pass" => {
-                    if self.require_simple(child, 1, Some(1)) && loc.proxy_pass.is_none() {
-                        loc.proxy_pass = child.args.first().map(|a| a.as_str().to_owned());
+                    if self.require_simple(child, 1, Some(1))
+                        && let Some(arg) = child.args.first()
+                    {
+                        le_proxy_pass = Some(arg.as_str().to_owned());
+                        le_proxy_pass_span = Some(arg.span);
                     }
                 }
                 _ => self.emit_unknown_or_misplaced(child, "limit_except"),
             }
         }
+
+        if let (Some(target), Some(sp)) = (&le_proxy_pass, le_proxy_pass_span) {
+            self.meta.location_checks.push(LocationCheckMeta {
+                modifier: loc.modifier,
+                pattern: loc.pattern.clone(),
+                proxy_pass: Some((target.clone(), sp)),
+            });
+        }
+
+        loc.limit_except = Some(LimitExceptConfig {
+            methods,
+            access_rules,
+            proxy_pass: le_proxy_pass,
+        });
     }
 
     // ========================================================================
@@ -2973,9 +3182,17 @@ impl<'a> LoweringEngine<'a> {
             }
             let key = entry.name();
             if entry.head.kind == ArgKind::Unquoted
-                && matches!(key, "ranges" | "proxy_recursive")
-                && entry.args.is_empty()
+                && matches!(key, "ranges" | "proxy_recursive" | "delete" | "proxy")
             {
+                self.diagnostics.push(Diagnostic::error(
+                    DiagnosticCode::E0199,
+                    format!("unsupported geo sub-directive '{key}'"),
+                    Some(entry.head.span),
+                    Some(
+                        "Nginora 'geo' blocks support CIDR/IP entries and 'default'; configure trusted proxy stripping via 'set_real_ip_from' and 'real_ip_header' in 'http'"
+                            .to_owned(),
+                    ),
+                ));
                 continue;
             }
             if entry.args.len() != 1 {
@@ -2995,10 +3212,6 @@ impl<'a> LoweringEngine<'a> {
             };
             if entry.head.kind == ArgKind::Unquoted && key == "default" {
                 cfg.default_value = Some(val_arg.as_str().to_owned());
-                continue;
-            }
-            if entry.head.kind == ArgKind::Unquoted && matches!(key, "delete" | "proxy") {
-                let _ = self.parse_ipnet(val_arg);
                 continue;
             }
             if self.parse_ipnet(&entry.head).is_some() {
@@ -3220,6 +3433,15 @@ impl<'a> LoweringEngine<'a> {
             return None;
         }
         let addr_arg = stmt.args.first()?;
+        if let Err(msg) = validate_upstream_peer_addr(addr_arg.as_str()) {
+            self.diagnostics.push(Diagnostic::error(
+                DiagnosticCode::E0103,
+                msg,
+                Some(addr_arg.span),
+                None,
+            ));
+            return None;
+        }
         let mut srv = UpstreamServerConfig {
             addr: addr_arg.as_str().to_owned(),
             ..UpstreamServerConfig::default()
@@ -3624,6 +3846,20 @@ impl<'a> LoweringEngine<'a> {
                     props.proxy_cache_valid.push(entry);
                 }
             }
+            "proxy_cache_bypass" => {
+                if self.require_simple(stmt, 1, None) {
+                    props
+                        .proxy_cache_bypass
+                        .extend(stmt.args.iter().map(|a| a.as_str().to_owned()));
+                }
+            }
+            "proxy_no_cache" => {
+                if self.require_simple(stmt, 1, None) {
+                    props
+                        .proxy_no_cache
+                        .extend(stmt.args.iter().map(|a| a.as_str().to_owned()));
+                }
+            }
             "expires" => {
                 if self.require_simple(stmt, 1, Some(2)) {
                     props.expires = Some(
@@ -3653,6 +3889,11 @@ impl<'a> LoweringEngine<'a> {
             "etag" => {
                 if let Some(v) = self.parse_bool_directive(stmt) {
                     props.static_etag = Some(v);
+                }
+            }
+            "disable_symlinks" => {
+                if let Some(ds) = self.parse_disable_symlinks(stmt) {
+                    props.static_disable_symlinks = ds;
                 }
             }
             "error_page" => {
@@ -4348,9 +4589,7 @@ impl<'a> LoweringEngine<'a> {
         {
             self.diagnostics.push(Diagnostic::error(
                 DiagnosticCode::E0103,
-                format!(
-                    "invalid rate_limit_backend URL '{raw_url}': expected redis://, rediss://, or unix:"
-                ),
+                "invalid rate_limit_backend URL scheme: expected 'redis://', 'rediss://', or 'unix:'",
                 Some(url_arg.span),
                 None,
             ));
@@ -4930,6 +5169,127 @@ impl<'a> LoweringEngine<'a> {
         }
     }
 
+    fn parse_disable_symlinks(&mut self, stmt: &Statement) -> Option<DisableSymlinks> {
+        if !self.require_simple(stmt, 1, Some(2)) {
+            return None;
+        }
+        let mode_arg = stmt.args.first()?;
+        let parse_from = |engine: &mut Self| -> Result<Option<String>, ()> {
+            let Some(second) = stmt.args.get(1) else {
+                return Ok(None);
+            };
+            if let Some(("from", v)) = extract_kv(second)
+                && !v.trim().is_empty()
+            {
+                return Ok(Some(v.to_owned()));
+            }
+            engine.diagnostics.push(Diagnostic::error(
+                DiagnosticCode::E0103,
+                format!(
+                    "invalid disable_symlinks parameter '{}': expected 'from=<path>'",
+                    arg_full_text(second)
+                ),
+                Some(second.span),
+                None,
+            ));
+            Err(())
+        };
+
+        match mode_arg.as_str() {
+            "off" => {
+                if let Some(second) = stmt.args.get(1) {
+                    self.diagnostics.push(Diagnostic::error(
+                        DiagnosticCode::E0102,
+                        "'disable_symlinks off;' does not accept a 'from=' parameter",
+                        Some(second.span),
+                        None,
+                    ));
+                    return None;
+                }
+                Some(DisableSymlinks::Off)
+            }
+            "on" => parse_from(self)
+                .ok()
+                .map(|from| DisableSymlinks::On { from }),
+            "if_not_owner" => parse_from(self)
+                .ok()
+                .map(|from| DisableSymlinks::IfNotOwner { from }),
+            other => {
+                self.diagnostics.push(Diagnostic::error(
+                    DiagnosticCode::E0103,
+                    format!(
+                        "invalid disable_symlinks value '{other}': expected 'off', 'on', or 'if_not_owner'"
+                    ),
+                    Some(mode_arg.span),
+                    None,
+                ));
+                None
+            }
+        }
+    }
+
+    fn parse_large_client_header_buffers(
+        &mut self,
+        stmt: &Statement,
+    ) -> Option<LargeClientHeaderBuffers> {
+        if !self.require_simple(stmt, 2, Some(2)) {
+            return None;
+        }
+        let count_arg = stmt.args.first()?;
+        let size_arg = stmt.args.get(1)?;
+        let count = match count_arg.as_str().parse::<usize>() {
+            Ok(c) if c >= 1 => c,
+            _ => {
+                self.diagnostics.push(Diagnostic::error(
+                    DiagnosticCode::E0103,
+                    format!(
+                        "invalid buffer count '{}' in large_client_header_buffers: expected integer >= 1",
+                        count_arg.as_str()
+                    ),
+                    Some(count_arg.span),
+                    None,
+                ));
+                return None;
+            }
+        };
+        let size = self.parse_size(size_arg)?;
+        if size.as_u64() < 1024 {
+            self.diagnostics.push(Diagnostic::error(
+                DiagnosticCode::E0103,
+                format!(
+                    "invalid buffer size '{}' in large_client_header_buffers: must be at least 1024 bytes (1k)",
+                    size_arg.as_str()
+                ),
+                Some(size_arg.span),
+                None,
+            ));
+            return None;
+        }
+        Some(LargeClientHeaderBuffers { count, size })
+    }
+
+    fn parse_http2_max_concurrent_streams(&mut self, stmt: &Statement) -> Option<u32> {
+        if !self.require_simple(stmt, 1, Some(1)) {
+            return None;
+        }
+        let arg = stmt.args.first()?;
+        match arg.as_str().parse::<u32>() {
+            Ok(n) if n >= 1 => Some(n),
+            _ => {
+                self.diagnostics.push(Diagnostic::error(
+                    DiagnosticCode::E0103,
+                    format!(
+                        "invalid http2_max_concurrent_streams '{}': expected integer >= 1",
+                        arg.as_str()
+                    ),
+                    Some(arg.span),
+                    None,
+                ));
+                None
+            }
+        }
+    }
+
     fn validate_regex_syntax(
         &mut self,
         pattern: &str,
@@ -5001,6 +5361,8 @@ fn is_inheritable_location_directive(name: &str) -> bool {
                 | "proxy_cache"
                 | "proxy_cache_key"
                 | "proxy_cache_valid"
+                | "proxy_cache_bypass"
+                | "proxy_no_cache"
                 | "grpc_set_header"
                 | "grpc_read_timeout"
                 | "grpc_send_timeout"
@@ -5014,6 +5376,7 @@ fn is_inheritable_location_directive(name: &str) -> bool {
                 | "index"
                 | "autoindex"
                 | "etag"
+                | "disable_symlinks"
                 | "error_page"
                 | "limit_req"
                 | "limit_req_dry_run"
@@ -5055,8 +5418,6 @@ fn is_http_tier3_directive(name: &str) -> bool {
             | "proxy_pass_request_headers"
             | "proxy_cache_lock"
             | "proxy_cache_use_stale"
-            | "proxy_cache_bypass"
-            | "proxy_no_cache"
             | "open_file_cache"
             | "open_file_cache_valid"
             | "open_file_cache_min_uses"
@@ -5071,11 +5432,9 @@ fn is_http_tier3_directive(name: &str) -> bool {
             | "directio"
             | "output_buffers"
             | "postpone_output"
-            | "large_client_header_buffers"
             | "client_header_buffer_size"
             | "client_body_buffer_size"
             | "client_body_temp_path"
-            | "http2_max_concurrent_streams"
             | "absolute_redirect"
             | "port_in_redirect"
             | "server_name_in_redirect"
@@ -5091,9 +5450,6 @@ fn is_http_tier3_directive(name: &str) -> bool {
             | "ssl_stapling_verify"
             | "ssl_trusted_certificate"
             | "ssl_buffer_size"
-            | "disable_symlinks"
-            | "auth_basic"
-            | "auth_basic_user_file"
             | "fastcgi_buffers"
             | "fastcgi_buffer_size"
             | "fastcgi_busy_buffers_size"
@@ -5102,16 +5458,11 @@ fn is_http_tier3_directive(name: &str) -> bool {
 }
 
 #[must_use]
-fn is_location_compat_directive(name: &str) -> bool {
-    matches!(
-        name,
-        "disable_symlinks" | "auth_basic" | "auth_basic_user_file"
-    )
-}
-
-#[must_use]
 fn unsupported_directive_hint(name: &str) -> Option<&'static str> {
     match name {
+        "auth_basic" | "auth_basic_user_file" => Some(
+            "HTTP Basic authentication ('auth_basic') is not natively enforced in v1.0; use 'auth_request /_auth;' to delegate authentication or reject access explicitly rather than leaving routes unauthenticated",
+        ),
         "load_module" => Some(
             "binary C '.so' modules are unsupported for memory safety; use native Nginora blocks (waf {}, acme {}, metrics {}, tracing {}, fastcgi_pass)",
         ),
@@ -5166,9 +5517,29 @@ fn known_directive_contexts(name: &str) -> Option<&'static str> {
         | "proxy_cache_path"
         | "limit_req_zone"
         | "limit_conn_zone"
+        | "limit_req_status"
+        | "limit_conn_status"
         | "rate_limit_backend"
         | "upstream_deny_cidrs"
-        | "log_format" => Some("http"),
+        | "log_format"
+        | "default_type"
+        | "charset"
+        | "client_header_timeout"
+        | "client_body_timeout"
+        | "set_real_ip_from"
+        | "real_ip_header"
+        | "real_ip_recursive"
+        | "resolver"
+        | "dns_resolver"
+        | "resolver_timeout"
+        | "gzip"
+        | "gzip_min_length"
+        | "gzip_comp_level"
+        | "gzip_vary"
+        | "gzip_types"
+        | "brotli"
+        | "zstd" => Some("http"),
+        "keepalive_timeout" | "keepalive_requests" => Some("http or upstream"),
         "server" => Some("http or upstream"),
         "server_name" => Some("server"),
         "listen" => Some("server, admin_api, or metrics"),
@@ -5185,16 +5556,14 @@ fn known_directive_contexts(name: &str) -> Option<&'static str> {
         "least_conn" | "ip_hash" | "hash" | "random" | "health_check" | "keepalive" => {
             Some("upstream")
         }
-        "default_type"
-        | "charset"
+        "http2"
         | "server_tokens"
-        | "access_log"
-        | "keepalive_timeout"
-        | "keepalive_requests"
+        | "merge_slashes"
+        | "underscores_in_headers"
+        | "large_client_header_buffers"
+        | "http2_max_concurrent_streams" => Some("http or server"),
+        "access_log"
         | "client_max_body_size"
-        | "gzip"
-        | "brotli"
-        | "zstd"
         | "add_header"
         | "proxy_set_header"
         | "allow"
@@ -5205,6 +5574,7 @@ fn known_directive_contexts(name: &str) -> Option<&'static str> {
         | "index"
         | "autoindex"
         | "etag"
+        | "disable_symlinks"
         | "error_page"
         | "limit_req"
         | "limit_conn" => Some("http, server, or location"),

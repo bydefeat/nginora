@@ -1,13 +1,16 @@
 //! Deterministic `RuntimeOverlay` merging, expiration pruning, atomic `0600` persistence,
 //! and `ConfigDiff` helper methods.
 
-use std::io::Write;
-use std::path::Path;
+use std::fmt::Write as _;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
 
+use crate::include::{MAX_CONFIG_FILE_BYTES, MAX_MERGED_BLOCK_DEPTH};
+use crate::units::validate_upstream_peer_addr;
 use crate::{
     AccessRule, ConfigDiff, Diagnostic, DiagnosticCode, DynamicUpstreamServer, IpBanEntry,
-    NginoraConfig, ReloadTier, RuntimeOverlay, ServerOverrideState, UpstreamServerConfig,
-    UpstreamServerOverride, WafConfig, WafMode,
+    LocationConfig, NginoraConfig, ReloadTier, RuntimeOverlay, ServerOverrideState,
+    UpstreamServerConfig, UpstreamServerOverride, WafConfig, WafMode,
 };
 
 impl ConfigDiff {
@@ -181,34 +184,67 @@ impl RuntimeOverlay {
             }
         }
 
-        // 4. Apply emergency WAF mode overrides (`"http"`, `"server:<name>"`, `"location:<pat>"`)
+        // 4. Apply emergency WAF mode overrides in strict 4-tier specificity order
+        // (`NGN-SEC-023`, `NGN-SEC-059`):
+        //   Tier 1: "http"
+        //   Tier 2: "server:<host>"
+        //   Tier 3: "location:<pattern>"
+        //   Tier 4: "server:<host>:location:<pattern>"
         if let Some(&http_mode) = self.waf_mode_overrides.get("http") {
-            merged.http.waf.get_or_insert_with(WafConfig::default).mode = http_mode;
+            let http_waf = merged.http.waf.get_or_insert_with(WafConfig::default);
+            http_waf.mode = http_mode;
+            http_waf.mode_explicit = true;
             for srv in &mut merged.http.servers {
-                srv.waf.get_or_insert_with(WafConfig::default).mode = http_mode;
-                apply_waf_mode_recursive(&mut srv.locations, http_mode);
+                let srv_explicit = srv.waf.as_ref().is_some_and(|w| w.mode_explicit);
+                if !srv_explicit {
+                    srv.waf.get_or_insert_with(WafConfig::default).mode = http_mode;
+                    propagate_waf_mode_to_non_explicit(&mut srv.locations, http_mode);
+                }
             }
         }
 
+        // Tier 2: "server:<host>" (without ":location:")
         for (scope, &mode) in &self.waf_mode_overrides {
-            if let Some(srv_name) = scope.strip_prefix("server:") {
-                if let Some((sname, loc_pat)) = srv_name.split_once(":location:") {
-                    for srv in &mut merged.http.servers {
-                        if srv.server_names.iter().any(|n| n == sname) {
-                            apply_waf_mode_matching_location(&mut srv.locations, loc_pat, mode);
-                        }
-                    }
-                } else {
-                    for srv in &mut merged.http.servers {
-                        if srv.server_names.iter().any(|n| n == srv_name) {
-                            srv.waf.get_or_insert_with(WafConfig::default).mode = mode;
-                            apply_waf_mode_recursive(&mut srv.locations, mode);
-                        }
+            if let Some(srv_name) = scope.strip_prefix("server:")
+                && !srv_name.contains(":location:")
+            {
+                for srv in &mut merged.http.servers {
+                    if srv
+                        .server_names
+                        .iter()
+                        .any(|n| n.eq_ignore_ascii_case(srv_name))
+                    {
+                        let sw = srv.waf.get_or_insert_with(WafConfig::default);
+                        sw.mode = mode;
+                        sw.mode_explicit = true;
+                        propagate_waf_mode_to_non_explicit(&mut srv.locations, mode);
                     }
                 }
-            } else if let Some(loc_pat) = scope.strip_prefix("location:") {
+            }
+        }
+
+        // Tier 3: "location:<pattern>"
+        for (scope, &mode) in &self.waf_mode_overrides {
+            if let Some(loc_pat) = scope.strip_prefix("location:") {
                 for srv in &mut merged.http.servers {
                     apply_waf_mode_matching_location(&mut srv.locations, loc_pat, mode);
+                }
+            }
+        }
+
+        // Tier 4: "server:<host>:location:<pattern>"
+        for (scope, &mode) in &self.waf_mode_overrides {
+            if let Some(rest) = scope.strip_prefix("server:")
+                && let Some((sname, loc_pat)) = rest.split_once(":location:")
+            {
+                for srv in &mut merged.http.servers {
+                    if srv
+                        .server_names
+                        .iter()
+                        .any(|n| n.eq_ignore_ascii_case(sname))
+                    {
+                        apply_waf_mode_matching_location(&mut srv.locations, loc_pat, mode);
+                    }
                 }
             }
         }
@@ -216,35 +252,79 @@ impl RuntimeOverlay {
         merged
     }
 
-    /// Atomically persists this [`RuntimeOverlay`] to `path` with strict `0600` permissions
-    /// (`tmp` write -> `fsync` -> `rename`).
+    /// Atomically persists this [`RuntimeOverlay`] to `path` with strict `0600` permissions,
+    /// CSPRNG temporary filename, `O_CREAT | O_EXCL | O_NOFOLLOW`, and symlink rejection (`NGN-SEC-031`).
     pub fn save_atomic(&self, path: &Path) -> std::io::Result<()> {
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent)?;
+        let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "runtime overlay path must include a valid UTF-8 filename",
+            ));
+        };
+
+        let parent_dir: PathBuf = match path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => {
+                ensure_secure_parent_dir(p)?;
+                p.to_path_buf()
             }
+            _ => PathBuf::from("."),
+        };
+
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!(
+                            "refusing to overwrite symlink at runtime overlay path '{}'",
+                            path.display()
+                        ),
+                    ));
+                }
+                if !meta.is_file() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!(
+                            "runtime overlay target '{}' is not a regular file",
+                            path.display()
+                        ),
+                    ));
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
         }
 
         let json = serde_json::to_vec_pretty(self)
             .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
 
-        let tmp_path = path.with_extension("json.tmp");
-        {
+        let mut rand_bytes = [0_u8; 16];
+        getrandom::fill(&mut rand_bytes)
+            .map_err(|err| std::io::Error::other(format!("CSPRNG failure: {err}")))?;
+        let mut rand_hex = String::with_capacity(32);
+        for b in rand_bytes {
+            let _ = write!(rand_hex, "{b:02x}");
+        }
+        let tmp_path = parent_dir.join(format!(
+            ".{file_name}.tmp.{}.{rand_hex}",
+            std::process::id()
+        ));
+
+        let write_res = (|| -> std::io::Result<()> {
             #[cfg(unix)]
             let mut file = {
                 use std::os::unix::fs::OpenOptionsExt;
                 std::fs::OpenOptions::new()
-                    .create(true)
                     .write(true)
-                    .truncate(true)
+                    .create_new(true)
                     .mode(0o600)
+                    .custom_flags(nix::libc::O_NOFOLLOW)
                     .open(&tmp_path)?
             };
             #[cfg(not(unix))]
             let mut file = std::fs::OpenOptions::new()
-                .create(true)
                 .write(true)
-                .truncate(true)
+                .create_new(true)
                 .open(&tmp_path)?;
 
             #[cfg(unix)]
@@ -255,25 +335,185 @@ impl RuntimeOverlay {
 
             file.write_all(&json)?;
             file.sync_all()?;
+            Ok(())
+        })();
+
+        if let Err(err) = write_res {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(err);
         }
 
-        std::fs::rename(&tmp_path, path)
+        if let Err(err) = std::fs::rename(&tmp_path, path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+
+        #[cfg(unix)]
+        if let Ok(dir_fd) = std::fs::File::open(&parent_dir) {
+            let _ = dir_fd.sync_all();
+        }
+
+        Ok(())
     }
 
-    /// Loads a persisted [`RuntimeOverlay`] JSON file from disk.
+    /// Loads a persisted [`RuntimeOverlay`] JSON file from disk, rejecting symlinks, non-regular
+    /// files, group/world-accessible file modes (`mode & 0o077 != 0`), and oversized payloads (`NGN-SEC-031`).
     pub fn load_from_file(path: &Path) -> Result<Self, Diagnostic> {
-        let bytes = std::fs::read(path).map_err(|err| {
+        let lmeta = std::fs::symlink_metadata(path).map_err(|err| {
             Diagnostic::error(
                 DiagnosticCode::E0004,
                 format!(
-                    "failed to read runtime overlay file '{}': {err}",
+                    "failed to inspect runtime overlay file '{}': {err}",
                     path.display()
                 ),
                 None,
                 None,
             )
         })?;
-        serde_json::from_slice(&bytes).map_err(|err| {
+
+        if lmeta.file_type().is_symlink() {
+            return Err(Diagnostic::error(
+                DiagnosticCode::E0004,
+                format!(
+                    "refusing to load runtime overlay from symlink '{}'",
+                    path.display()
+                ),
+                None,
+                None,
+            ));
+        }
+        if !lmeta.is_file() {
+            return Err(Diagnostic::error(
+                DiagnosticCode::E0004,
+                format!(
+                    "runtime overlay path '{}' is not a regular file",
+                    path.display()
+                ),
+                None,
+                None,
+            ));
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let mode = lmeta.mode() & 0o777;
+            if (mode & 0o077) != 0 {
+                return Err(Diagnostic::error(
+                    DiagnosticCode::E0103,
+                    format!(
+                        "runtime overlay file '{}' has insecure permissions {:04o} (expected 0600)",
+                        path.display(),
+                        mode
+                    ),
+                    None,
+                    Some("restrict runtime overlay file permissions to 0600".to_owned()),
+                ));
+            }
+        }
+
+        #[cfg(unix)]
+        let file = {
+            use std::os::unix::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+                .open(path)
+        };
+        #[cfg(not(unix))]
+        let file = std::fs::File::open(path);
+
+        let file = file.map_err(|err| {
+            Diagnostic::error(
+                DiagnosticCode::E0004,
+                format!(
+                    "failed to open runtime overlay file '{}': {err}",
+                    path.display()
+                ),
+                None,
+                None,
+            )
+        })?;
+
+        let fmeta = file.metadata().map_err(|err| {
+            Diagnostic::error(
+                DiagnosticCode::E0004,
+                format!(
+                    "failed to stat open runtime overlay file '{}': {err}",
+                    path.display()
+                ),
+                None,
+                None,
+            )
+        })?;
+        if !fmeta.is_file() {
+            return Err(Diagnostic::error(
+                DiagnosticCode::E0004,
+                format!(
+                    "runtime overlay path '{}' is not a regular file",
+                    path.display()
+                ),
+                None,
+                None,
+            ));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let mode = fmeta.mode() & 0o777;
+            if (mode & 0o077) != 0 {
+                return Err(Diagnostic::error(
+                    DiagnosticCode::E0103,
+                    format!(
+                        "runtime overlay file '{}' has insecure permissions {:04o} (expected 0600)",
+                        path.display(),
+                        mode
+                    ),
+                    None,
+                    Some("restrict runtime overlay file permissions to 0600".to_owned()),
+                ));
+            }
+        }
+        if fmeta.len() > MAX_CONFIG_FILE_BYTES {
+            return Err(Diagnostic::error(
+                DiagnosticCode::E0004,
+                format!(
+                    "runtime overlay file '{}' exceeds maximum size limit of {MAX_CONFIG_FILE_BYTES} bytes",
+                    path.display()
+                ),
+                None,
+                None,
+            ));
+        }
+
+        let cap = usize::try_from(fmeta.len()).unwrap_or(0).min(1024 * 1024);
+        let mut bytes = Vec::with_capacity(cap);
+        file.take(MAX_CONFIG_FILE_BYTES.saturating_add(1))
+            .read_to_end(&mut bytes)
+            .map_err(|err| {
+                Diagnostic::error(
+                    DiagnosticCode::E0004,
+                    format!(
+                        "failed to read runtime overlay file '{}': {err}",
+                        path.display()
+                    ),
+                    None,
+                    None,
+                )
+            })?;
+        if (bytes.len() as u64) > MAX_CONFIG_FILE_BYTES {
+            return Err(Diagnostic::error(
+                DiagnosticCode::E0004,
+                format!(
+                    "runtime overlay file '{}' exceeds maximum size limit of {MAX_CONFIG_FILE_BYTES} bytes",
+                    path.display()
+                ),
+                None,
+                None,
+            ));
+        }
+
+        let overlay: Self = serde_json::from_slice(&bytes).map_err(|err| {
             Diagnostic::error(
                 DiagnosticCode::E0103,
                 format!(
@@ -283,26 +523,112 @@ impl RuntimeOverlay {
                 None,
                 None,
             )
-        })
+        })?;
+
+        for (up_name, servers) in &overlay.dynamic_servers {
+            for srv in servers {
+                if let Err(msg) = validate_upstream_peer_addr(&srv.addr) {
+                    return Err(Diagnostic::error(
+                        DiagnosticCode::E0103,
+                        format!("invalid dynamic server in upstream '{up_name}': {msg}"),
+                        None,
+                        None,
+                    ));
+                }
+                if srv.weight == 0 {
+                    return Err(Diagnostic::error(
+                        DiagnosticCode::E0103,
+                        format!(
+                            "dynamic server '{}' in upstream '{up_name}' has weight 0 (expected >= 1)",
+                            srv.addr
+                        ),
+                        None,
+                        None,
+                    ));
+                }
+            }
+        }
+
+        Ok(overlay)
     }
 }
 
-fn apply_waf_mode_recursive(locations: &mut [crate::LocationConfig], mode: WafMode) {
-    for loc in locations {
-        loc.waf.get_or_insert_with(WafConfig::default).mode = mode;
-        apply_waf_mode_recursive(&mut loc.nested_locations, mode);
+fn ensure_secure_parent_dir(parent: &Path) -> std::io::Result<()> {
+    match std::fs::symlink_metadata(parent) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!(
+                        "runtime overlay parent '{}' is a symlink or not a directory",
+                        parent.display()
+                    ),
+                ));
+            }
+            Ok(())
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                std::fs::DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o750)
+                    .create(parent)?;
+            }
+            #[cfg(not(unix))]
+            {
+                std::fs::create_dir_all(parent)?;
+            }
+            let meta = std::fs::symlink_metadata(parent)?;
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!(
+                        "runtime overlay parent '{}' is a symlink or not a directory",
+                        parent.display()
+                    ),
+                ));
+            }
+            Ok(())
+        }
+        Err(err) => Err(err),
+    }
+}
+
+fn propagate_waf_mode_to_non_explicit(locations: &mut [LocationConfig], mode: WafMode) {
+    let mut stack: Vec<(&mut [LocationConfig], usize)> = vec![(locations, 0)];
+    while let Some((locs, depth)) = stack.pop() {
+        for loc in locs {
+            let loc_explicit = loc.waf.as_ref().is_some_and(|w| w.mode_explicit);
+            if !loc_explicit {
+                loc.waf.get_or_insert_with(WafConfig::default).mode = mode;
+                if depth < MAX_MERGED_BLOCK_DEPTH && !loc.nested_locations.is_empty() {
+                    stack.push((loc.nested_locations.as_mut_slice(), depth.saturating_add(1)));
+                }
+            }
+        }
     }
 }
 
 fn apply_waf_mode_matching_location(
-    locations: &mut [crate::LocationConfig],
+    locations: &mut [LocationConfig],
     pattern: &str,
     mode: WafMode,
 ) {
-    for loc in locations {
-        if loc.pattern == pattern {
-            loc.waf.get_or_insert_with(WafConfig::default).mode = mode;
+    let mut stack: Vec<(&mut [LocationConfig], usize)> = vec![(locations, 0)];
+    while let Some((locs, depth)) = stack.pop() {
+        for loc in locs {
+            if loc.pattern == pattern {
+                let lw = loc.waf.get_or_insert_with(WafConfig::default);
+                lw.mode = mode;
+                lw.mode_explicit = true;
+                if depth < MAX_MERGED_BLOCK_DEPTH && !loc.nested_locations.is_empty() {
+                    propagate_waf_mode_to_non_explicit(&mut loc.nested_locations, mode);
+                }
+            } else if depth < MAX_MERGED_BLOCK_DEPTH && !loc.nested_locations.is_empty() {
+                stack.push((loc.nested_locations.as_mut_slice(), depth.saturating_add(1)));
+            }
         }
-        apply_waf_mode_matching_location(&mut loc.nested_locations, pattern, mode);
     }
 }

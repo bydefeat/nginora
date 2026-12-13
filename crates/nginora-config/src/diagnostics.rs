@@ -5,11 +5,22 @@ use std::fmt;
 use std::path::PathBuf;
 
 use miette::{GraphicalReportHandler, GraphicalTheme, LabeledSpan, NamedSource, SourceCode};
-use nginora_ast::{ConfigFile, FileId, ParseError, Statement};
+use nginora_ast::{
+    ArgKind, ConfigFile, FileId, Lexer, MAX_FORMAT_DEPTH, ParseError, SourceSpan, Statement,
+    TokenKind, is_secret_kv_key, redact_url_userinfo,
+};
 
 use crate::{Diagnostic, DiagnosticCode, Severity};
 
-/// Metadata and raw text of a single `.conf` source file loaded during compilation.
+/// Byte-offset shift entry produced when redacting a secret span inside a loaded `.conf` file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RedactionEdit {
+    orig_start: usize,
+    orig_end: usize,
+    replacement_len: usize,
+}
+
+/// Metadata and redacted text of a single `.conf` source file loaded during compilation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LoadedSource {
     /// Assigned compact file ID.
@@ -18,8 +29,33 @@ pub struct LoadedSource {
     pub name: String,
     /// Canonical or resolved filesystem path, if loaded from disk.
     pub path: Option<PathBuf>,
-    /// Original UTF-8 source text.
+    /// Redacted UTF-8 source text safe for `miette` snippets and `-T` dumps.
     pub content: String,
+    /// Sorted non-overlapping byte-offset edits mapping original AST spans to `content`.
+    edits: Vec<RedactionEdit>,
+}
+
+impl LoadedSource {
+    /// Remaps an original AST [`SourceSpan`] `(offset, len)` into `(offset, len)` within the
+    /// redacted `self.content` buffer so `miette` carets remain byte-accurate without leaking secrets.
+    #[must_use]
+    pub fn remap_span(&self, span: SourceSpan) -> (usize, usize) {
+        if self.edits.is_empty() {
+            let start = span.offset.min(self.content.len());
+            let end = span.offset.saturating_add(span.len).min(self.content.len());
+            return (start, end.saturating_sub(start));
+        }
+
+        let orig_start = span.offset;
+        let orig_end = span.offset.saturating_add(span.len);
+        let mapped_start = remap_offset_start(orig_start, &self.edits).min(self.content.len());
+        let mapped_end = if span.len == 0 {
+            mapped_start
+        } else {
+            remap_offset_end(orig_end, &self.edits).min(self.content.len())
+        };
+        (mapped_start, mapped_end.saturating_sub(mapped_start))
+    }
 }
 
 /// Registry of all `.conf` files (root + resolved `include`s) participating in a build.
@@ -35,7 +71,8 @@ impl SourceMap {
         Self { files: Vec::new() }
     }
 
-    /// Registers a new source file and returns its assigned [`FileId`].
+    /// Registers a new source file, immediately scrubbing secret arguments via lexical analysis
+    /// so even syntax-error diagnostics never expose plaintext credentials.
     pub fn add_file(
         &mut self,
         name: impl Into<String>,
@@ -43,13 +80,25 @@ impl SourceMap {
         content: impl Into<String>,
     ) -> FileId {
         let id = FileId(self.files.len() as u32);
+        let raw = content.into();
+        let (redacted, edits) = redact_source_lexical(id, &raw);
         self.files.push(LoadedSource {
             id,
             name: name.into(),
             path,
-            content: content.into(),
+            content: redacted,
+            edits,
         });
         id
+    }
+
+    /// Refines a registered file's redacted source text and span-shift table using its parsed AST.
+    pub fn apply_ast_redaction(&mut self, id: FileId, raw_src: &str, statements: &[Statement]) {
+        if let Some(slot) = self.files.get_mut(id.0 as usize) {
+            let (redacted, edits) = redact_source_with_ast(raw_src, statements);
+            slot.content = redacted;
+            slot.edits = edits;
+        }
     }
 
     /// Looks up a loaded source file by [`FileId`].
@@ -140,18 +189,27 @@ impl miette::Diagnostic for Diagnostic {
 #[derive(Debug, Clone)]
 pub struct MietteDiagnostic {
     diagnostic: Diagnostic,
+    remapped_span: Option<(usize, usize)>,
     source: Option<NamedSource<String>>,
 }
 
 impl MietteDiagnostic {
-    /// Attaches source text from `sources` to `diagnostic`.
+    /// Attaches redacted source text from `sources` to `diagnostic` and remaps span offsets.
     #[must_use]
     pub fn from_diagnostic(diagnostic: Diagnostic, sources: &SourceMap) -> Self {
+        let mut remapped_span = None;
         let source = diagnostic
             .span
-            .and_then(|sp| sources.get(sp.file_id))
-            .map(|file| NamedSource::new(file.name.clone(), file.content.clone()));
-        Self { diagnostic, source }
+            .and_then(|sp| sources.get(sp.file_id).map(|file| (sp, file)))
+            .map(|(sp, file)| {
+                remapped_span = Some(file.remap_span(sp));
+                NamedSource::new(file.name.clone(), file.content.clone())
+            });
+        Self {
+            diagnostic,
+            remapped_span,
+            source,
+        }
     }
 
     /// Returns the underlying [`Diagnostic`].
@@ -188,7 +246,10 @@ impl miette::Diagnostic for MietteDiagnostic {
 
     fn labels(&self) -> Option<Box<dyn Iterator<Item = LabeledSpan> + '_>> {
         let span = self.diagnostic.span?;
-        let label = LabeledSpan::at(span.to_miette_span(), self.diagnostic.message.clone());
+        let miette_span: miette::SourceSpan = self
+            .remapped_span
+            .map_or_else(|| span.to_miette_span(), |(off, len)| (off, len).into());
+        let label = LabeledSpan::at(miette_span, self.diagnostic.message.clone());
         Some(Box::new(std::iter::once(label)))
     }
 }
@@ -213,7 +274,7 @@ pub fn render_diagnostics(diagnostics: &[Diagnostic], sources: &SourceMap) -> St
 #[must_use]
 pub fn format_expanded_conf_redacted(
     sources: &SourceMap,
-    per_file_asts: &[(FileId, ConfigFile)],
+    _per_file_asts: &[(FileId, ConfigFile)],
 ) -> String {
     let mut out = String::new();
     for file in sources.files() {
@@ -221,13 +282,8 @@ pub fn format_expanded_conf_redacted(
             &mut out,
             format_args!("# configuration file {}:\n", file.name),
         );
-        let redacted = if let Some((_, ast)) = per_file_asts.iter().find(|(id, _)| *id == file.id) {
-            redact_source_using_ast(&file.content, &ast.statements)
-        } else {
-            file.content.clone()
-        };
-        out.push_str(&redacted);
-        if !redacted.ends_with('\n') {
+        out.push_str(&file.content);
+        if !file.content.ends_with('\n') {
             out.push('\n');
         }
         out.push('\n');
@@ -235,53 +291,199 @@ pub fn format_expanded_conf_redacted(
     out
 }
 
-fn redact_source_using_ast(src: &str, statements: &[Statement]) -> String {
-    let mut ranges: Vec<(usize, usize)> = Vec::new();
-    collect_secret_arg_spans(statements, &mut ranges);
-    if ranges.is_empty() {
-        return src.to_owned();
+#[must_use]
+fn is_all_args_secret_directive(name: &str) -> bool {
+    matches!(
+        name,
+        "ssl_certificate_key"
+            | "proxy_ssl_certificate_key"
+            | "bearer_token"
+            | "dns_token"
+            | "secret"
+            | "secret_file"
+    )
+}
+
+fn remap_offset_start(pos: usize, edits: &[RedactionEdit]) -> usize {
+    let mut delta: isize = 0;
+    for edit in edits {
+        if edit.orig_end <= pos {
+            let orig_len = edit.orig_end.saturating_sub(edit.orig_start) as isize;
+            delta += (edit.replacement_len as isize) - orig_len;
+        } else if edit.orig_start < pos {
+            return (edit.orig_start as isize).saturating_add(delta).max(0) as usize;
+        } else {
+            break;
+        }
     }
-    ranges.sort_by_key(|&(start, _)| start);
+    (pos as isize).saturating_add(delta).max(0) as usize
+}
+
+fn remap_offset_end(end_pos: usize, edits: &[RedactionEdit]) -> usize {
+    let mut delta: isize = 0;
+    for edit in edits {
+        if edit.orig_end <= end_pos {
+            let orig_len = edit.orig_end.saturating_sub(edit.orig_start) as isize;
+            delta += (edit.replacement_len as isize) - orig_len;
+        } else if edit.orig_start < end_pos {
+            return (edit.orig_start as isize)
+                .saturating_add(delta)
+                .saturating_add(edit.replacement_len as isize)
+                .max(0) as usize;
+        } else {
+            break;
+        }
+    }
+    (end_pos as isize).saturating_add(delta).max(0) as usize
+}
+
+fn apply_replacements(
+    src: &str,
+    mut replacements: Vec<(usize, usize, String)>,
+) -> (String, Vec<RedactionEdit>) {
+    if replacements.is_empty() {
+        return (src.to_owned(), Vec::new());
+    }
+    replacements.sort_by_key(|&(start, _, _)| start);
 
     let mut out = String::with_capacity(src.len());
+    let mut edits = Vec::with_capacity(replacements.len());
     let mut cursor = 0usize;
-    for (start, len) in ranges {
+
+    for (start, len, rep) in replacements {
         let end = start.saturating_add(len);
-        if start < cursor || end > src.len() {
+        if len == 0 || start < cursor || end > src.len() {
             continue;
         }
-        if let Some((before, _)) = src.split_at_checked(start) {
-            if let Some((_, slice)) = before.split_at_checked(cursor) {
-                out.push_str(slice);
-            }
+        if let Some((before, _)) = src.split_at_checked(start)
+            && let Some((_, slice)) = before.split_at_checked(cursor)
+        {
+            out.push_str(slice);
         }
-        out.push_str("\"[REDACTED]\"");
+        edits.push(RedactionEdit {
+            orig_start: start,
+            orig_end: end,
+            replacement_len: rep.len(),
+        });
+        out.push_str(&rep);
         cursor = end;
     }
+
     if let Some((_, tail)) = src.split_at_checked(cursor) {
         out.push_str(tail);
     }
-    out
+    (out, edits)
 }
 
-fn collect_secret_arg_spans(statements: &[Statement], ranges: &mut Vec<(usize, usize)>) {
-    for stmt in statements {
-        let name = stmt.name();
-        if matches!(
-            name,
-            "ssl_certificate_key"
-                | "proxy_ssl_certificate_key"
-                | "bearer_token"
-                | "dns_token"
-                | "secret"
-                | "rate_limit_backend"
-        ) {
-            if let Some(first_arg) = stmt.args.first() {
-                ranges.push((first_arg.span.offset, first_arg.span.len));
+fn redact_source_with_ast(src: &str, statements: &[Statement]) -> (String, Vec<RedactionEdit>) {
+    let mut replacements: Vec<(usize, usize, String)> = Vec::new();
+    let mut stack: Vec<(&[Statement], usize)> = vec![(statements, 0)];
+
+    while let Some((stmts, depth)) = stack.pop() {
+        for stmt in stmts {
+            let name = stmt.name();
+            if is_all_args_secret_directive(name) {
+                for arg in &stmt.args {
+                    replacements.push((arg.span.offset, arg.span.len, "\"[REDACTED]\"".to_owned()));
+                }
+            } else {
+                for (idx, arg) in stmt.args.iter().enumerate() {
+                    if name == "rate_limit_backend" && idx == 0 {
+                        replacements.push((
+                            arg.span.offset,
+                            arg.span.len,
+                            "\"[REDACTED]\"".to_owned(),
+                        ));
+                    } else if let Some((k, _)) = arg.kv_parts()
+                        && is_secret_kv_key(k)
+                    {
+                        replacements.push((
+                            arg.span.offset,
+                            arg.span.len,
+                            format!("{k}=\"[REDACTED]\""),
+                        ));
+                    } else if let Some(redacted_url) = redact_url_userinfo(&arg.raw) {
+                        replacements.push((arg.span.offset, arg.span.len, redacted_url));
+                    }
+                }
+            }
+
+            if let Some(children) = &stmt.block
+                && depth < MAX_FORMAT_DEPTH
+            {
+                stack.push((children.as_slice(), depth.saturating_add(1)));
             }
         }
-        if let Some(children) = &stmt.block {
-            collect_secret_arg_spans(children, ranges);
+    }
+
+    apply_replacements(src, replacements)
+}
+
+fn redact_source_lexical(file_id: FileId, src: &str) -> (String, Vec<RedactionEdit>) {
+    let mut replacements: Vec<(usize, usize, String)> = Vec::new();
+    let mut lexer = Lexer::new(file_id, src);
+    let mut head_name: Option<String> = None;
+    let mut arg_idx: usize = 0;
+
+    loop {
+        match lexer.next_token() {
+            Ok(Some(tok)) => match tok.kind {
+                TokenKind::Whitespace | TokenKind::Comment => {}
+                TokenKind::Semicolon | TokenKind::LBrace | TokenKind::RBrace => {
+                    head_name = None;
+                    arg_idx = 0;
+                }
+                TokenKind::Arg { value, kind, .. } => {
+                    if head_name.is_none() {
+                        head_name = Some(value);
+                        arg_idx = 0;
+                    } else if let Some(ref dir) = head_name {
+                        if is_all_args_secret_directive(dir)
+                            || (dir == "rate_limit_backend" && arg_idx == 0)
+                        {
+                            replacements.push((
+                                tok.span.offset,
+                                tok.span.len,
+                                "\"[REDACTED]\"".to_owned(),
+                            ));
+                        } else {
+                            let kv_key = match &kind {
+                                ArgKind::KvQuoted { key, .. } => Some(key.as_str()),
+                                _ => value.split_once('=').map(|(k, _)| k),
+                            };
+                            if let Some(k) = kv_key
+                                && is_secret_kv_key(k)
+                            {
+                                replacements.push((
+                                    tok.span.offset,
+                                    tok.span.len,
+                                    format!("{k}=\"[REDACTED]\""),
+                                ));
+                            } else if let Some(redacted_url) = redact_url_userinfo(&tok.raw) {
+                                replacements.push((tok.span.offset, tok.span.len, redacted_url));
+                            }
+                        }
+                        arg_idx = arg_idx.saturating_add(1);
+                    }
+                }
+            },
+            Ok(None) => break,
+            Err(ParseError::UnterminatedString { span }) => {
+                let is_secret_ctx = head_name.as_deref().is_some_and(|dir| {
+                    is_all_args_secret_directive(dir)
+                        || (dir == "rate_limit_backend" && arg_idx == 0)
+                });
+                let tail = src.get(span.offset..).unwrap_or_default();
+                let line_len = tail.find('\n').unwrap_or(tail.len());
+                let line_slice = tail.get(..line_len).unwrap_or_default();
+                if (is_secret_ctx || redact_url_userinfo(line_slice).is_some()) && line_len > 0 {
+                    replacements.push((span.offset, line_len, "\"[REDACTED]".to_owned()));
+                }
+                break;
+            }
+            Err(_) => break,
         }
     }
+
+    apply_replacements(src, replacements)
 }

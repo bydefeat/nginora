@@ -4,7 +4,7 @@
 use std::borrow::Cow;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-use ipnet::IpNet;
+use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 use nginora_ast::{ArgKind, Argument};
 
 use crate::{DurationSpec, RateSpec, SizeBytes};
@@ -253,6 +253,9 @@ pub fn normalize_listen_addr(raw: &str) -> Result<String, String> {
         if host_part == "*" || host_part.is_empty() {
             return Ok(format!("0.0.0.0:{port}"));
         }
+        if host_part.eq_ignore_ascii_case("localhost") {
+            return Ok(format!("127.0.0.1:{port}"));
+        }
         validate_listen_host(host_part)?;
         return Ok(format!("{host_part}:{port}"));
     }
@@ -260,6 +263,9 @@ pub fn normalize_listen_addr(raw: &str) -> Result<String, String> {
     // Bare host or IPv4 without port defaults to port 80 in Nginx
     if s == "*" {
         return Ok("0.0.0.0:80".to_owned());
+    }
+    if s.eq_ignore_ascii_case("localhost") {
+        return Ok("127.0.0.1:80".to_owned());
     }
     validate_listen_host(s)?;
     Ok(format!("{s}:80"))
@@ -301,20 +307,30 @@ pub fn extract_listen_port(normalized_addr: &str) -> Option<u16> {
 }
 
 /// Returns `true` if a TCP listen address (`host:port`) is restricted to loopback
-/// (`127.0.0.0/8`, `[::1]`, or `localhost`).
+/// (`127.0.0.0/8`, `[::1]`, or `localhost` with a valid port).
 #[must_use]
 pub fn is_loopback_listen_addr(normalized_addr: &str) -> bool {
-    if let Some(after_open) = normalized_addr.strip_prefix('[') {
-        if let Some((ipv6_str, _)) = after_open.split_once(']') {
-            if let Ok(ip) = ipv6_str.parse::<Ipv6Addr>() {
+    let s = normalized_addr.trim();
+    if let Some(after_open) = s.strip_prefix('[') {
+        if let Some((ipv6_str, rest)) = after_open.split_once(']') {
+            let port_ok = rest.is_empty()
+                || rest
+                    .strip_prefix(':')
+                    .is_some_and(|p| parse_valid_port(p).is_ok());
+            if port_ok && let Ok(ip) = ipv6_str.parse::<Ipv6Addr>() {
                 return ip.is_loopback();
             }
         }
         return false;
     }
-    let host = normalized_addr
-        .rsplit_once(':')
-        .map_or(normalized_addr, |(h, _)| h);
+    let host = if let Some((h, port_str)) = s.rsplit_once(':') {
+        if h.contains(':') || parse_valid_port(port_str).is_err() {
+            return false;
+        }
+        h
+    } else {
+        s
+    };
     if host.eq_ignore_ascii_case("localhost") {
         return true;
     }
@@ -322,6 +338,72 @@ pub fn is_loopback_listen_addr(normalized_addr: &str) -> bool {
         return ip.is_loopback();
     }
     false
+}
+
+/// Default hardened SSRF deny CIDR list for dynamic variable `proxy_pass` targets (`NGN-SEC-005`).
+///
+/// Covers RFC 1918 private networks, IPv4/IPv6 loopback, link-local / cloud metadata
+/// (`169.254.0.0/16`, `fe80::/10`), RFC 6598 CGNAT (`100.64.0.0/10`), `"this"` network
+/// (`0.0.0.0/8`), IPv6 unspecified (`::/128`), IPv6 ULA (`fc00::/7`), and IPv4-mapped IPv6
+/// (`::ffff:0:0/96`).
+#[must_use]
+pub fn default_upstream_deny_cidrs() -> Vec<IpNet> {
+    let v4_specs: &[(Ipv4Addr, u8)] = &[
+        (Ipv4Addr::new(127, 0, 0, 0), 8),
+        (Ipv4Addr::new(10, 0, 0, 0), 8),
+        (Ipv4Addr::new(172, 16, 0, 0), 12),
+        (Ipv4Addr::new(192, 168, 0, 0), 16),
+        (Ipv4Addr::new(169, 254, 0, 0), 16),
+        (Ipv4Addr::new(100, 64, 0, 0), 10),
+        (Ipv4Addr::new(0, 0, 0, 0), 8),
+    ];
+    let v6_specs: &[(Ipv6Addr, u8)] = &[
+        (Ipv6Addr::LOCALHOST, 128),
+        (Ipv6Addr::UNSPECIFIED, 128),
+        (Ipv6Addr::new(0xfc00, 0, 0, 0, 0, 0, 0, 0), 7),
+        (Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 0), 10),
+        (Ipv6Addr::new(0, 0, 0, 0, 0, 0xffff, 0, 0), 96),
+    ];
+
+    let mut out = Vec::with_capacity(v4_specs.len() + v6_specs.len());
+    for &(ip, prefix) in v4_specs {
+        if let Ok(net) = Ipv4Net::new(ip, prefix) {
+            out.push(IpNet::V4(net));
+        }
+    }
+    for &(ip, prefix) in v6_specs {
+        if let Ok(net) = Ipv6Net::new(ip, prefix) {
+            out.push(IpNet::V6(net));
+        }
+    }
+    out
+}
+
+/// Validates an `upstream { server <addr>; }` peer endpoint, rejecting `.conf` injection
+/// metacharacters, control characters, and whitespace.
+pub fn validate_upstream_peer_addr(raw: &str) -> Result<(), String> {
+    let s = raw.trim();
+    if s.is_empty() || s.len() != raw.len() {
+        return Err(
+            "upstream server address cannot be empty or contain leading/trailing whitespace"
+                .to_owned(),
+        );
+    }
+    if s.chars().any(|c| {
+        c.is_control() || c.is_whitespace() || matches!(c, ';' | '{' | '}' | '#' | '"' | '\'')
+    }) {
+        return Err(
+            "upstream server address contains forbidden whitespace, control, or '.conf' metacharacters"
+                .to_owned(),
+        );
+    }
+    if let Some(sock) = s.strip_prefix("unix:") {
+        if sock.is_empty() {
+            return Err("unix upstream server socket path cannot be empty".to_owned());
+        }
+        return Ok(());
+    }
+    Ok(())
 }
 
 /// Extracts `(key, value)` from an AST [`Argument`], handling both `ArgKind::KvQuoted`

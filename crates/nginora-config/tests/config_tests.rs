@@ -3,13 +3,16 @@
 use std::path::Path;
 
 use ipnet::IpNet;
-use nginora_config::units::normalize_listen_addr;
+use nginora_config::units::{is_loopback_listen_addr, normalize_listen_addr};
 use nginora_config::{
-    AccessRule, AcmeChallenge, CompileOptions, ConfigDiff, DiagnosticCode, DurationSpec,
-    DynamicUpstreamServer, IfCondition, IpBanEntry, LbAlgorithm, LocationModifier, OnBodyLimit,
-    RateSpec, ReloadTier, RuntimeOverlay, SecretString, ServerOverrideState, Severity, SizeBytes,
-    UpstreamServerOverride, WafMode, WafRuleset, WorkerProcesses, audit_file, audit_str,
-    compile_from_str, compile_from_str_with_options, validate_file, validate_file_with_options,
+    AccessRule, AcmeChallenge, AdminApiConfig, CompileOptions, ConfigDiff, DiagnosticCode,
+    DisableSymlinks, DurationSpec, DynamicUpstreamServer, GeoConfig, IfCondition, IpBanEntry,
+    LargeClientHeaderBuffers, LbAlgorithm, LocationConfig, LocationModifier, MAX_CONFIG_FILE_BYTES,
+    MAX_GLOB_MATCHES, MapConfig, NginoraConfig, OnBodyLimit, RateLimitBackendConfig, RateSpec,
+    ReloadTier, RuntimeOverlay, SecretString, ServerConfig, ServerOverrideState, Severity,
+    SizeBytes, UpstreamServerOverride, WafMode, WafRuleset, WorkerProcesses, audit_file, audit_str,
+    compile_from_str, compile_from_str_with_options, default_upstream_deny_cidrs, validate_file,
+    validate_file_with_options, validate_ir,
 };
 use proptest::prelude::*;
 use tempfile::TempDir;
@@ -21,10 +24,31 @@ fn reference_nginora_conf_compiles_and_passes_strict_audit() -> TestResult {
     let manifest_dir = env!("CARGO_MANIFEST_DIR");
     let conf_path = Path::new(manifest_dir).join("../../examples/nginora.conf");
 
-    let report = validate_file_with_options(
-        &conf_path,
+    let report = validate_file_with_options(&conf_path, &CompileOptions::default())
+        .map_err(|f| f.render_miette())?;
+    assert!(
+        report
+            .output
+            .diagnostics
+            .iter()
+            .filter(|d| d.severity == Severity::Warning)
+            .all(|d| d.code == DiagnosticCode::W0220),
+        "examples/nginora.conf must emit no warnings other than NGN-W0220 for rate_limit_backend fail_open"
+    );
+
+    // Under `--strict`, NGN-W0220 promotes to an error; without `rate_limit_backend`, strict audit passes cleanly.
+    assert!(audit_file(&conf_path, true).is_err());
+    let raw_conf = std::fs::read_to_string(&conf_path).map_err(|e| e.to_string())?;
+    let without_rlb: String = raw_conf
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("rate_limit_backend "))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let _ = compile_from_str_with_options(
+        &without_rlb,
         &CompileOptions {
             strict: true,
+            base_dir: conf_path.parent().map(Path::to_path_buf),
             ..CompileOptions::default()
         },
     )
@@ -722,6 +746,7 @@ fn all_benchmark_configs_validate_cleanly() -> TestResult {
         "examples/production/api-gateway.conf",
         "examples/production/grpc-websocket.conf",
         "examples/production/multi-tenant-acme.conf",
+        "examples/production/php-fpm-wordpress.conf",
         "examples/production/waf-strict.conf",
         "benches/configs/nginora-http1.conf",
         "benches/configs/nginx-http1.conf",
@@ -811,6 +836,665 @@ fn cli_global_directives_prefix_geo_split_clients_and_nested_locations() -> Test
     assert!(nested.internal);
     assert!(!nested.proxy_intercept_errors);
     assert_eq!(nested.proxy_set_headers.len(), 2);
+    Ok(())
+}
+
+#[test]
+fn sec_003_004_005_006_cache_bypass_auth_basic_symlinks_ssrf_and_limit_except() -> TestResult {
+    // NGN-SEC-004: auth_basic and auth_basic_user_file MUST fail closed with NGN-E0199
+    // even when ignore_unknown_directives is true or nested inside limit_except.
+    for snippet in [
+        "http { server { listen 80; auth_basic \"Restricted\"; } }",
+        "http { server { listen 80; location /admin { auth_basic_user_file /etc/htpasswd; } } }",
+        "http { server { listen 80; location / { limit_except GET { auth_basic \"Admin\"; } } } }",
+    ] {
+        let Err(fail) = compile_from_str_with_options(
+            snippet,
+            &CompileOptions {
+                ignore_unknown_directives: true,
+                ..CompileOptions::default()
+            },
+        ) else {
+            return Err(format!(
+                "expected NGN-E0199 fail-closed rejection for: {snippet}"
+            ));
+        };
+        assert!(
+            fail.diagnostics
+                .iter()
+                .any(|d| d.code == DiagnosticCode::E0199 && d.severity == Severity::Error)
+        );
+    }
+
+    // NGN-SEC-005: Default SSRF upstream_deny_cidrs populated with 12 blocks; `off` clears cleanly.
+    let def_out =
+        compile_from_str("http { server { listen 80; } }").map_err(|e| format!("{e:?}"))?;
+    assert_eq!(def_out.config.http.upstream_deny_cidrs.len(), 12);
+    assert_eq!(
+        def_out.config.http.upstream_deny_cidrs,
+        default_upstream_deny_cidrs()
+    );
+    let opt_out = compile_from_str("http { upstream_deny_cidrs off; server { listen 80; } }")
+        .map_err(|e| format!("{e:?}"))?;
+    assert!(opt_out.config.http.upstream_deny_cidrs.is_empty());
+    assert!(
+        compile_from_str("http { upstream_deny_cidrs off 10.0.0.0/8; }").is_err(),
+        "mixing 'off' and CIDRs must fail with NGN-E0103"
+    );
+
+    // NGN-SEC-003, NGN-SEC-004 (`disable_symlinks`), NGN-SEC-006 (`limit_except`)
+    let conf = r#"
+        http {
+            proxy_cache_path /var/cache/nginora keys_zone=app_cache:16m;
+            proxy_cache_bypass $cookie_session $arg_nocache;
+            proxy_no_cache $http_pragma;
+            disable_symlinks on from=/var/www;
+
+            server {
+                listen 80;
+                location /cached {
+                    proxy_cache app_cache;
+                    proxy_pass http://127.0.0.1:8080;
+                    location /cached/override {
+                        proxy_cache_bypass $http_authorization;
+                        disable_symlinks if_not_owner from=$document_root;
+                        proxy_pass http://127.0.0.1:8080;
+                    }
+                }
+                location /api {
+                    proxy_pass http://127.0.0.1:8081;
+                    limit_except GET {
+                        allow 10.0.0.0/8;
+                        deny all;
+                        proxy_pass http://127.0.0.1:8082;
+                    }
+                }
+            }
+        }
+    "#;
+    let out = compile_from_str(conf).map_err(|e| format!("{e:?}"))?;
+    let srv = out.config.http.servers.first().ok_or("srv")?;
+    assert_eq!(
+        srv.static_files.disable_symlinks,
+        DisableSymlinks::On {
+            from: Some("/var/www".to_owned())
+        }
+    );
+    let cached_loc = srv.locations.first().ok_or("cached_loc")?;
+    assert_eq!(
+        cached_loc.proxy_cache_bypass,
+        vec!["$cookie_session", "$arg_nocache"]
+    );
+    assert_eq!(cached_loc.proxy_no_cache, vec!["$http_pragma"]);
+    let nested_loc = cached_loc.nested_locations.first().ok_or("nested_loc")?;
+    assert_eq!(nested_loc.proxy_cache_bypass, vec!["$http_authorization"]);
+    assert_eq!(nested_loc.proxy_no_cache, vec!["$http_pragma"]);
+    assert_eq!(
+        nested_loc.static_files.disable_symlinks,
+        DisableSymlinks::IfNotOwner {
+            from: Some("$document_root".to_owned())
+        }
+    );
+
+    let api_loc = srv.locations.get(1).ok_or("api_loc")?;
+    assert_eq!(api_loc.proxy_pass.as_deref(), Some("http://127.0.0.1:8081"));
+    let le = api_loc
+        .limit_except
+        .as_ref()
+        .ok_or("limit_except missing")?;
+    assert_eq!(le.methods, vec!["GET", "HEAD"]);
+    assert!(le.is_method_exempt("GET"));
+    assert!(le.is_method_exempt("HEAD"));
+    assert!(!le.is_method_exempt("POST"));
+    assert_eq!(
+        le.access_rules,
+        vec![
+            AccessRule::Allow("10.0.0.0/8".to_owned()),
+            AccessRule::Deny("all".to_owned()),
+        ]
+    );
+    assert_eq!(le.proxy_pass.as_deref(), Some("http://127.0.0.1:8082"));
+
+    // NGN-SEC-006: proxy_pass inside limit_except in a regex location MUST still enforce NGN-E0120!
+    let Err(le_errs) = compile_from_str(
+        "http { server { listen 80; location ~ ^/v1/(.*)$ { limit_except GET { proxy_pass http://127.0.0.1:8080/static; } } } }",
+    ) else {
+        return Err(
+            "expected NGN-E0120 for static URI proxy_pass inside regex limit_except".to_owned(),
+        );
+    };
+    assert!(le_errs.iter().any(|d| d.code == DiagnosticCode::E0120));
+    Ok(())
+}
+
+#[test]
+fn sec_017_052_057_071_075_validate_ir_tokens_var_duplicates_usize_and_localhost() -> TestResult {
+    // NGN-SEC-071: SizeBytes::as_usize saturates instead of truncating
+    assert_eq!(SizeBytes(u64::MAX).as_usize(), usize::MAX);
+    assert_eq!(SizeBytes(4096).as_usize(), 4096);
+
+    // NGN-SEC-075: localhost normalization and loopback validation
+    assert_eq!(
+        normalize_listen_addr("localhost:9443"),
+        Ok("127.0.0.1:9443".to_owned())
+    );
+    assert_eq!(
+        normalize_listen_addr("LOCALHOST"),
+        Ok("127.0.0.1:80".to_owned())
+    );
+    assert!(is_loopback_listen_addr("127.0.0.1:9443"));
+    assert!(is_loopback_listen_addr("localhost:9443"));
+    assert!(!is_loopback_listen_addr("localhost:notaport"));
+
+    let admin_localhost =
+        compile_from_str("admin_api { listen localhost:9443; }").map_err(|e| format!("{e:?}"))?;
+    assert_eq!(
+        admin_localhost
+            .config
+            .admin_api
+            .as_ref()
+            .ok_or("admin_api")?
+            .listen,
+        "127.0.0.1:9443"
+    );
+
+    // NGN-SEC-052: Empty / whitespace bearer_token rejected in .conf and validate_ir
+    assert!(compile_from_str("admin_api { listen 127.0.0.1:9443; bearer_token \"\"; }").is_err());
+    assert!(
+        compile_from_str("admin_api { listen 127.0.0.1:9443; bearer_token \"bad token\"; }")
+            .is_err()
+    );
+
+    // NGN-SEC-057: Duplicate target variable across map / geo / split_clients rejected
+    let Err(dup_errs) = compile_from_str(
+        r#"
+        http {
+            map $host $route_tag { default a; }
+            geo $route_tag { default b; }
+        }
+        "#,
+    ) else {
+        return Err("duplicate target variable across map and geo must fail".to_owned());
+    };
+    assert!(dup_errs.iter().any(|d| d.code == DiagnosticCode::E0103));
+
+    // NGN-SEC-017: validate_ir catches security & semantic errors on raw JSON-deserialized IR
+    let mut bad_ir = NginoraConfig {
+        admin_api: Some(AdminApiConfig {
+            listen: "0.0.0.0:9443".to_owned(),
+            ssl: false,
+            bearer_tokens: vec![SecretString::new("")],
+            ..AdminApiConfig::default()
+        }),
+        ..NginoraConfig::default()
+    };
+    bad_ir.http.rate_limit_backend = Some(RateLimitBackendConfig {
+        url: SecretString::new("redis://127.0.0.1:6379"),
+        prefix: "rl:".to_owned(),
+        timeout: DurationSpec::from_millis(50),
+        fail_open: false,
+    });
+    bad_ir.http.maps.push(MapConfig {
+        source: "$v2".to_owned(),
+        target: "v1".to_owned(),
+        default_value: None,
+        hostnames: false,
+        entries: Vec::new(),
+    });
+    bad_ir.http.geos.push(GeoConfig {
+        source: Some("$v1".to_owned()),
+        target: "v2".to_owned(),
+        default_value: None,
+        entries: vec![("not-a-cidr".to_owned(), "1".to_owned())],
+    });
+    bad_ir.http.servers.push(ServerConfig {
+        locations: vec![LocationConfig {
+            modifier: LocationModifier::RegexCaseSensitive,
+            pattern: "[unclosed".to_owned(),
+            proxy_pass: Some("http://127.0.0.1:8080/static".to_owned()),
+            ..LocationConfig::default()
+        }],
+        ..ServerConfig::default()
+    });
+
+    let diags = validate_ir(&bad_ir);
+    assert!(diags.iter().any(|d| d.code == DiagnosticCode::E0140));
+    assert!(diags.iter().any(|d| d.code == DiagnosticCode::E0150));
+    assert!(diags.iter().any(|d| d.code == DiagnosticCode::E0135));
+    assert!(diags.iter().any(|d| d.code == DiagnosticCode::E0120));
+    assert!(diags.iter().any(|d| d.code == DiagnosticCode::E0103));
+    Ok(())
+}
+
+#[test]
+fn sec_019_023_025_029_043_047_058_059_waf_headers_geo_redis_and_overlay() -> TestResult {
+    // NGN-SEC-025: geo proxy/delete/ranges/proxy_recursive fail closed with NGN-E0199
+    for geo_sub in [
+        "proxy 10.0.0.0/8;",
+        "delete 127.0.0.1;",
+        "ranges;",
+        "proxy_recursive;",
+    ] {
+        let src = format!("http {{ geo $g {{ default 0; {geo_sub} }} }}");
+        let Err(errs) = compile_from_str(&src) else {
+            return Err(format!("expected NGN-E0199 for geo '{geo_sub}'"));
+        };
+        assert!(errs.iter().any(|d| d.code == DiagnosticCode::E0199));
+    }
+
+    // NGN-SEC-029: rate_limit_backend fail_closed -> NGN-E0150; fail_open -> NGN-W0220
+    let Err(rlb_closed) = compile_from_str(
+        "http { rate_limit_backend redis://127.0.0.1:6379/0 on_error=fail_closed; }",
+    ) else {
+        return Err("expected NGN-E0150 for rate_limit_backend on_error=fail_closed".to_owned());
+    };
+    assert!(rlb_closed.iter().any(|d| d.code == DiagnosticCode::E0150));
+
+    let rlb_open = compile_from_str(
+        "http { rate_limit_backend redis://127.0.0.1:6379/0 on_error=fail_open; }",
+    )
+    .map_err(|e| format!("{e:?}"))?;
+    assert!(
+        rlb_open
+            .diagnostics
+            .iter()
+            .any(|d| d.code == DiagnosticCode::W0220 && d.severity == Severity::Warning)
+    );
+
+    // NGN-SEC-058: set_real_ip_from / real_ip_header / gzip inside server or location rejected (NGN-E0101)
+    for misplaced in [
+        "http { server { listen 80; set_real_ip_from 10.0.0.0/8; } }",
+        "http { server { listen 80; real_ip_header X-Forwarded-For; } }",
+        "http { server { listen 80; location / { set_real_ip_from 10.0.0.0/8; } } }",
+        "http { server { listen 80; location / { gzip on; } } }",
+    ] {
+        let Err(errs) = compile_from_str(misplaced) else {
+            return Err(format!("expected NGN-E0101 for: {misplaced}"));
+        };
+        assert!(errs.iter().any(|d| d.code == DiagnosticCode::E0101));
+    }
+
+    // NGN-SEC-019, NGN-SEC-043, NGN-SEC-047, NGN-SEC-058 (per-server/location overrides)
+    let out = compile_from_str(
+        r#"
+        http {
+            large_client_header_buffers 8 16k;
+            http2_max_concurrent_streams 256;
+            underscores_in_headers off;
+            waf {
+                mode detect_only;
+                ruleset crs_core;
+            }
+            server {
+                listen 80;
+                server_name Api.Example.Com;
+                underscores_in_headers on;
+                merge_slashes off;
+                server_tokens on;
+                large_client_header_buffers 2 4k;
+                http2_max_concurrent_streams 64;
+                location /strict {
+                    access_log off;
+                    waf { ruleset crs_strict; }
+                    return 200 "strict";
+                }
+                location /health {
+                    waf_mode off;
+                    return 200 "ok";
+                }
+                location /admin {
+                    return 200 "admin";
+                }
+            }
+        }
+        "#,
+    )
+    .map_err(|e| format!("{e:?}"))?;
+
+    assert_eq!(
+        out.config.http.large_client_header_buffers,
+        LargeClientHeaderBuffers {
+            count: 8,
+            size: SizeBytes(16 * 1024),
+        }
+    );
+    assert_eq!(
+        out.config.http.large_client_header_buffers.total_bytes(),
+        128 * 1024
+    );
+    assert_eq!(out.config.http.http2_max_concurrent_streams, 256);
+    assert!(!out.config.http.underscores_in_headers);
+    let http_waf = out.config.http.waf.as_ref().ok_or("http waf")?;
+    assert!(http_waf.allow_compressed_request_body);
+    assert!(http_waf.mode_explicit);
+
+    let srv = out.config.http.servers.first().ok_or("srv")?;
+    assert!(srv.underscores_in_headers);
+    assert_eq!(srv.merge_slashes, Some(false));
+    assert_eq!(srv.server_tokens, Some(true));
+    assert_eq!(
+        srv.large_client_header_buffers,
+        Some(LargeClientHeaderBuffers {
+            count: 2,
+            size: SizeBytes(4 * 1024),
+        })
+    );
+    assert_eq!(srv.http2_max_concurrent_streams, Some(64));
+    assert!(!srv.waf.as_ref().ok_or("srv waf")?.mode_explicit);
+
+    let strict_loc = srv.locations.first().ok_or("strict_loc")?;
+    assert_eq!(strict_loc.access_logs.len(), 1);
+    assert!(strict_loc.access_logs.first().ok_or("al")?.off);
+    let strict_waf = strict_loc.waf.as_ref().ok_or("strict_waf")?;
+    assert_eq!(strict_waf.ruleset, WafRuleset::CrsStrict);
+    assert!(
+        !strict_waf.allow_compressed_request_body,
+        "crs_strict MUST default allow_compressed_request_body to false (NGN-SEC-043)"
+    );
+    assert!(!strict_waf.mode_explicit);
+
+    let health_loc = srv.locations.get(1).ok_or("health_loc")?;
+    assert!(health_loc.waf.as_ref().ok_or("health_waf")?.mode_explicit);
+
+    // NGN-SEC-023 & NGN-SEC-059: RuntimeOverlay 4-tier specificity + explicit child mode preservation
+    let mut http_overlay = RuntimeOverlay::default();
+    http_overlay.set_waf_mode_override("http", WafMode::Block);
+    let merged_http = http_overlay.apply(&out.config, 1_000);
+    let m_srv = merged_http.http.servers.first().ok_or("m_srv")?;
+    assert_eq!(
+        m_srv
+            .locations
+            .first()
+            .ok_or("l0")?
+            .waf
+            .as_ref()
+            .ok_or("w0")?
+            .mode,
+        WafMode::Block
+    );
+    assert_eq!(
+        m_srv
+            .locations
+            .get(1)
+            .ok_or("l1")?
+            .waf
+            .as_ref()
+            .ok_or("w1")?
+            .mode,
+        WafMode::Off,
+        "explicit child waf_mode off; must not be clobbered by global 'http' override"
+    );
+
+    let mut prec_overlay = RuntimeOverlay::default();
+    prec_overlay.set_waf_mode_override("server:api.example.com", WafMode::Off);
+    prec_overlay.set_waf_mode_override("location:/admin", WafMode::Block);
+    let merged_prec = prec_overlay.apply(&out.config, 1_000);
+    let p_srv = merged_prec.http.servers.first().ok_or("p_srv")?;
+    assert_eq!(
+        p_srv
+            .locations
+            .first()
+            .ok_or("l0")?
+            .waf
+            .as_ref()
+            .ok_or("w0")?
+            .mode,
+        WafMode::Off
+    );
+    assert_eq!(
+        p_srv
+            .locations
+            .get(2)
+            .ok_or("l2")?
+            .waf
+            .as_ref()
+            .ok_or("w2")?
+            .mode,
+        WafMode::Block,
+        "'location:/admin' override must take precedence over broader 'server:api.example.com' override"
+    );
+    Ok(())
+}
+
+#[test]
+fn sec_031_032_048_053_overlay_symlinks_cli_g_include_limits_and_miette_redaction() -> TestResult {
+    let dir = TempDir::new().map_err(|e| e.to_string())?;
+
+    // NGN-SEC-031: RuntimeOverlay::save_atomic & load_from_file reject symlinks and insecure modes
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let real_target = dir.path().join("victim.txt");
+        std::fs::write(&real_target, "do-not-clobber").map_err(|e| e.to_string())?;
+        let symlink_overlay = dir.path().join("symlink_overlay.json");
+        std::os::unix::fs::symlink(&real_target, &symlink_overlay).map_err(|e| e.to_string())?;
+
+        let overlay = RuntimeOverlay::default();
+        assert!(
+            overlay.save_atomic(&symlink_overlay).is_err(),
+            "save_atomic must refuse to overwrite a symlink target"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&real_target).map_err(|e| e.to_string())?,
+            "do-not-clobber"
+        );
+        assert!(
+            RuntimeOverlay::load_from_file(&symlink_overlay).is_err(),
+            "load_from_file must refuse symlink overlay files"
+        );
+
+        let valid_overlay = dir.path().join("valid_overlay.json");
+        overlay
+            .save_atomic(&valid_overlay)
+            .map_err(|e| e.to_string())?;
+        std::fs::set_permissions(&valid_overlay, std::fs::Permissions::from_mode(0o644))
+            .map_err(|e| e.to_string())?;
+        assert!(
+            RuntimeOverlay::load_from_file(&valid_overlay).is_err(),
+            "load_from_file must reject world-readable 0644 overlay files"
+        );
+    }
+
+    // NGN-SEC-032: CLI `-g` rejects `include`, blocks, and non-main directives
+    for bad_g in [
+        "include /etc/passwd;",
+        "http { server { listen 80; } }",
+        "admin_api { listen 0.0.0.0:9999; }",
+        "proxy_pass http://127.0.0.1:8080;",
+    ] {
+        let res = compile_from_str_with_options(
+            "worker_processes 2;",
+            &CompileOptions {
+                global_directives: Some(bad_g.to_owned()),
+                ..CompileOptions::default()
+            },
+        );
+        let Err(fail) = res else {
+            return Err(format!("expected CLI -g rejection for: {bad_g}"));
+        };
+        assert!(
+            fail.diagnostics
+                .iter()
+                .any(|d| d.code == DiagnosticCode::E0101)
+        );
+    }
+
+    // NGN-SEC-048:
+    // (a) CompileOptions::for_api_push() rejects `include`
+    let Err(api_inc_fail) =
+        compile_from_str_with_options("include /etc/passwd;", &CompileOptions::for_api_push())
+    else {
+        return Err("API push CompileOptions must reject include directives".to_owned());
+    };
+    assert!(
+        api_inc_fail
+            .diagnostics
+            .iter()
+            .any(|d| d.code == DiagnosticCode::E0101)
+    );
+
+    // (b) Interleaved include + block nesting > 128 fails cleanly with NGN-E0006 (zero stack overflow)
+    // Build 4 files, each opening 35 nested `location` blocks and including the next (`4 * 35 = 140 > 128`).
+    for idx in 0..4_usize {
+        let mut snippet = String::new();
+        for d in 0..35_usize {
+            snippet.push_str(&format!("location /l_{idx}_{d}/ {{\n"));
+        }
+        if idx < 3 {
+            snippet.push_str(&format!("include deep_{}.conf;\n", idx + 1));
+        } else {
+            snippet.push_str("return 200 \"leaf\";\n");
+        }
+        for _ in 0..35_usize {
+            snippet.push_str("}\n");
+        }
+        std::fs::write(dir.path().join(format!("deep_{idx}.conf")), snippet)
+            .map_err(|e| e.to_string())?;
+    }
+    let deep_root = dir.path().join("deep_root.conf");
+    std::fs::write(
+        &deep_root,
+        "http { server { listen 80; include deep_0.conf; } }\n",
+    )
+    .map_err(|e| e.to_string())?;
+    let Err(deep_errs) = validate_file(&deep_root) else {
+        return Err("merged block depth > 128 across includes must fail with NGN-E0006".to_owned());
+    };
+    assert!(deep_errs.iter().any(|d| d.code == DiagnosticCode::E0006));
+
+    // (c) DAG include fanout > MAX_TOTAL_INCLUDES (1024) fails cleanly with NGN-E0006
+    // 5 levels with fanout 5 -> 5 + 25 + 125 + 625 + 3125 = 3905 > 1024!
+    std::fs::write(dir.path().join("dag_5.conf"), "# leaf\n").map_err(|e| e.to_string())?;
+    for lvl in (0..5_usize).rev() {
+        let next = format!("include dag_{}.conf;\n", lvl + 1).repeat(5);
+        std::fs::write(dir.path().join(format!("dag_{lvl}.conf")), next)
+            .map_err(|e| e.to_string())?;
+    }
+    let Err(dag_errs) = validate_file(&dir.path().join("dag_0.conf")) else {
+        return Err("DAG include bomb > 1024 expansions must fail with NGN-E0006".to_owned());
+    };
+    assert!(dag_errs.iter().any(|d| d.code == DiagnosticCode::E0006));
+
+    // (d) Non-regular file (directory) included directly fails cleanly with NGN-E0004
+    let sub_dir = dir.path().join("not_a_regular_file_dir");
+    std::fs::create_dir_all(&sub_dir).map_err(|e| e.to_string())?;
+    let dir_inc_root = dir.path().join("dir_inc_root.conf");
+    std::fs::write(&dir_inc_root, "include not_a_regular_file_dir;\n")
+        .map_err(|e| e.to_string())?;
+    let Err(dir_inc_errs) = validate_file(&dir_inc_root) else {
+        return Err("including a directory must fail with NGN-E0004".to_owned());
+    };
+    assert!(dir_inc_errs.iter().any(|d| d.code == DiagnosticCode::E0004));
+
+    // (e) Glob match cap > MAX_GLOB_MATCHES (512)
+    let glob_dir = dir.path().join("many.d");
+    std::fs::create_dir_all(&glob_dir).map_err(|e| e.to_string())?;
+    for i in 0..=MAX_GLOB_MATCHES {
+        std::fs::write(glob_dir.join(format!("f_{i:04}.conf")), "# ok\n")
+            .map_err(|e| e.to_string())?;
+    }
+    let glob_root = dir.path().join("glob_root.conf");
+    std::fs::write(&glob_root, "include many.d/*.conf;\n").map_err(|e| e.to_string())?;
+    let Err(glob_errs) = validate_file(&glob_root) else {
+        return Err("glob matching > 512 files must fail with NGN-E0006".to_owned());
+    };
+    assert!(glob_errs.iter().any(|d| d.code == DiagnosticCode::E0006));
+
+    // (e) Oversized input > MAX_CONFIG_FILE_BYTES (10 MiB) rejected immediately
+    let huge = " ".repeat((MAX_CONFIG_FILE_BYTES as usize) + 16);
+    let Err(huge_errs) = compile_from_str(&huge) else {
+        return Err("oversized > 10 MiB config input must fail with NGN-E0004".to_owned());
+    };
+    assert!(huge_errs.iter().any(|d| d.code == DiagnosticCode::E0004));
+
+    // NGN-SEC-053: Multi-arg `bearer_token`, `secret_file` SecretString, non-echoed Redis URL,
+    // and `miette` graphical snippet redaction on BOTH semantic and syntax errors!
+    let tok1 = " ultra_secret_tok_alpha_111 ";
+    let tok1 = tok1.trim();
+    let tok2 = "ultra_secret_tok_beta_222";
+    let sf_secret = "/etc/nginora/secret_hmac_key_333";
+    let redis_pw = "redis_master_pwd_444";
+
+    let valid_multi = format!(
+        r#"
+        admin_api {{
+            listen 127.0.0.1:9443;
+            bearer_token {tok1} {tok2}; # inline comment
+        }}
+        http {{
+            waf {{
+                mode challenge;
+                js_challenge {{
+                    secret_file {sf_secret};
+                }}
+            }}
+        }}
+        "#
+    );
+    let rep = compile_from_str_with_options(&valid_multi, &CompileOptions::default())
+        .map_err(|f| f.render_miette())?;
+    let dump_json = rep
+        .output
+        .config
+        .to_json_pretty()
+        .map_err(|e| e.to_string())?;
+    assert!(!rep.expanded_conf.contains(tok1));
+    assert!(!rep.expanded_conf.contains(tok2));
+    assert!(!rep.expanded_conf.contains(sf_secret));
+    assert!(!dump_json.contains(sf_secret));
+
+    // Invalid Redis URL scheme + semantic error adjacent to multi-arg bearer_token
+    let sem_err_src = format!(
+        "admin_api {{\n    listen 127.0.0.1:9443;\n    bearer_token {tok1} {tok2};\n}}\nhttp {{\n    rate_limit_backend http://:{redis_pw}@127.0.0.1:6379/0;\n    unknown_bad_directive 1;\n}}\n"
+    );
+    let Err(sem_fail) = compile_from_str_with_options(&sem_err_src, &CompileOptions::default())
+    else {
+        return Err("expected semantic failure".to_owned());
+    };
+    let rendered_sem = sem_fail.render_miette();
+    assert!(
+        !rendered_sem.contains(tok1),
+        "miette leaked tok1: {rendered_sem}"
+    );
+    assert!(
+        !rendered_sem.contains(tok2),
+        "miette leaked tok2: {rendered_sem}"
+    );
+    assert!(
+        !rendered_sem.contains(redis_pw),
+        "miette or rate_limit_backend error leaked redis password: {rendered_sem}"
+    );
+    assert!(rendered_sem.contains("unknown_bad_directive"));
+
+    // Syntax error (unterminated string) on line right after bearer_token AND on bearer_token itself
+    let syn_err_src =
+        format!("admin_api {{\n    bearer_token {tok1} {tok2};\n    listen \"127.0.0.1:9443\n}}\n");
+    let Err(syn_fail) = compile_from_str_with_options(&syn_err_src, &CompileOptions::default())
+    else {
+        return Err("expected syntax failure".to_owned());
+    };
+    let rendered_syn = syn_fail.render_miette();
+    assert!(
+        !rendered_syn.contains(tok1),
+        "syntax-error miette leaked tok1"
+    );
+    assert!(
+        !rendered_syn.contains(tok2),
+        "syntax-error miette leaked tok2"
+    );
+
+    let unterm_secret_src = format!("admin_api {{\n    bearer_token \"{tok1}\n");
+    let Err(unterm_fail) =
+        compile_from_str_with_options(&unterm_secret_src, &CompileOptions::default())
+    else {
+        return Err("expected unterminated secret string failure".to_owned());
+    };
+    let rendered_unterm = unterm_fail.render_miette();
+    assert!(
+        !rendered_unterm.contains(tok1),
+        "unterminated secret string leaked in miette: {rendered_unterm}"
+    );
     Ok(())
 }
 

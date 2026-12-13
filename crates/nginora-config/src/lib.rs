@@ -22,8 +22,12 @@ mod validate;
 pub use diagnostics::{
     LoadedSource, MietteDiagnostic, SourceMap, format_expanded_conf_redacted, render_diagnostics,
 };
-pub use include::{IncludeResolver, MAX_INCLUDE_DEPTH, ResolvedAst};
+pub use include::{
+    IncludeResolver, MAX_CONFIG_FILE_BYTES, MAX_GLOB_MATCHES, MAX_INCLUDE_DEPTH,
+    MAX_MERGED_BLOCK_DEPTH, MAX_TOTAL_INCLUDES, ResolvedAst,
+};
 pub use lower::CompileOptions;
+pub use units::default_upstream_deny_cidrs;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -80,6 +84,8 @@ pub enum DiagnosticCode {
     E0140,
     /// `NGN-E0145`: ACME `challenge http-01` enabled without a plaintext port-80 listener.
     E0145,
+    /// `NGN-E0150`: Distributed `rate_limit_backend` configured with `on_error=fail_closed` while Redis backend is unavailable.
+    E0150,
     /// `NGN-E0199`: Unsupported Nginx directive (with migration guidance).
     E0199,
     /// `NGN-W0201`: Child `add_header` wipes inherited parent headers (suggest `inherit`).
@@ -92,6 +98,8 @@ pub enum DiagnosticCode {
     W0210,
     /// `NGN-W0215`: Unreachable or shadowed regex `location`.
     W0215,
+    /// `NGN-W0220`: Distributed `rate_limit_backend` configured with `on_error=fail_open` falls back to local per-node GCRA.
+    W0220,
     /// `NGN-I0301`: Tier-3 Nginx compatibility directive accepted as Pingora-managed no-op.
     I0301,
     /// `NGN-E0401`: Listener or process binding changed during `SIGHUP` (requires Tier-2 upgrade).
@@ -122,12 +130,14 @@ impl DiagnosticCode {
             Self::E0135 => "NGN-E0135",
             Self::E0140 => "NGN-E0140",
             Self::E0145 => "NGN-E0145",
+            Self::E0150 => "NGN-E0150",
             Self::E0199 => "NGN-E0199",
             Self::W0201 => "NGN-W0201",
             Self::W0202 => "NGN-W0202",
             Self::W0205 => "NGN-W0205",
             Self::W0210 => "NGN-W0210",
             Self::W0215 => "NGN-W0215",
+            Self::W0220 => "NGN-W0220",
             Self::I0301 => "NGN-I0301",
             Self::E0401 => "NGN-E0401",
             Self::E0402 => "NGN-E0402",
@@ -311,7 +321,11 @@ impl SizeBytes {
     /// Returns the size in bytes as `usize`, saturating on 32-bit platforms.
     #[must_use]
     pub const fn as_usize(self) -> usize {
-        self.0 as usize
+        if self.0 > usize::MAX as u64 {
+            usize::MAX
+        } else {
+            self.0 as usize
+        }
     }
 }
 
@@ -849,6 +863,85 @@ pub enum AccessRule {
     Deny(String),
 }
 
+/// Symlink traversal policy for static file resolution (`disable_symlinks`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DisableSymlinks {
+    /// Symlinks in file paths are allowed (`disable_symlinks off;`, Nginx default).
+    #[default]
+    Off,
+    /// Reject file paths where any component (after optional `from`) is a symlink (`on`).
+    On {
+        /// Optional prefix path before which symlinks are not checked (`from=...`).
+        #[serde(default)]
+        from: Option<String>,
+    },
+    /// Reject symlinks only when symlink owner UID differs from target owner UID (`if_not_owner`).
+    IfNotOwner {
+        /// Optional prefix path before which symlinks are not checked (`from=...`).
+        #[serde(default)]
+        from: Option<String>,
+    },
+}
+
+/// Maximum number and size of buffers for reading large client request header blocks
+/// (`large_client_header_buffers <number> <size>;`, default `4` × `8 KiB` = `32 KiB`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct LargeClientHeaderBuffers {
+    /// Buffer count (`>= 1`, default `4`).
+    pub count: usize,
+    /// Per-buffer size in bytes (`>= 1024`, default `8 KiB`).
+    pub size: SizeBytes,
+}
+
+impl LargeClientHeaderBuffers {
+    /// Total header block byte budget (`count * size`), saturating on overflow.
+    #[must_use]
+    pub const fn total_bytes(self) -> u64 {
+        (self.count as u64).saturating_mul(self.size.0)
+    }
+}
+
+impl Default for LargeClientHeaderBuffers {
+    fn default() -> Self {
+        Self {
+            count: 4,
+            size: SizeBytes(8 * 1024),
+        }
+    }
+}
+
+/// Method-scoped access control and proxy override (`limit_except <METHOD> ... { ... }`).
+///
+/// Per Nginx semantics, specifying `"GET"` automatically exempts `"HEAD"` as well.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct LimitExceptConfig {
+    /// Exempted HTTP methods (uppercase, e.g., `["GET", "HEAD"]`).
+    pub methods: Vec<String>,
+    /// `allow` / `deny` rules applied to requests whose method is NOT in `methods`.
+    #[serde(default)]
+    pub access_rules: Vec<AccessRule>,
+    /// Optional `proxy_pass` target applied to requests whose method is NOT in `methods`.
+    #[serde(default)]
+    pub proxy_pass: Option<String>,
+}
+
+impl LimitExceptConfig {
+    /// Returns `true` if `method` is exempted by this `limit_except` block (matching
+    /// case-insensitively and honoring Nginx's rule that `GET` implies `HEAD`).
+    #[must_use]
+    pub fn is_method_exempt(&self, method: &str) -> bool {
+        self.methods.iter().any(|m| {
+            m.eq_ignore_ascii_case(method)
+                || (m.eq_ignore_ascii_case("GET") && method.eq_ignore_ascii_case("HEAD"))
+        })
+    }
+}
+
+const fn default_http2_max_concurrent_streams() -> u32 {
+    128
+}
+
 /// `http {}` context configuration.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct HttpConfig {
@@ -874,6 +967,15 @@ pub struct HttpConfig {
     pub client_body_timeout: DurationSpec,
     /// Maximum client request body size (`client_max_body_size`; `0` disables check).
     pub client_max_body_size: SizeBytes,
+    /// Maximum large client request header buffer budget (`large_client_header_buffers`).
+    #[serde(default)]
+    pub large_client_header_buffers: LargeClientHeaderBuffers,
+    /// Maximum concurrent HTTP/2 streams per connection (`http2_max_concurrent_streams`).
+    #[serde(default = "default_http2_max_concurrent_streams")]
+    pub http2_max_concurrent_streams: u32,
+    /// Permit underscores in client request header names (`underscores_in_headers`, default `false`).
+    #[serde(default)]
+    pub underscores_in_headers: bool,
     /// Collapse consecutive slashes in URI (`merge_slashes`).
     pub merge_slashes: bool,
     /// Trusted proxy CIDRs (`set_real_ip_from`).
@@ -884,7 +986,8 @@ pub struct HttpConfig {
     pub real_ip_recursive: bool,
     /// Optional dynamic DNS resolver (`resolver` / `dns_resolver`).
     pub dns_resolver: Option<DnsResolverConfig>,
-    /// Optional SSRF deny CIDRs for variable `proxy_pass` (`upstream_deny_cidrs`).
+    /// Hardened SSRF deny CIDRs for variable `proxy_pass` (`upstream_deny_cidrs`).
+    #[serde(default = "units::default_upstream_deny_cidrs")]
     pub upstream_deny_cidrs: Vec<IpNet>,
     /// Optional Redis rate-limit backend (`rate_limit_backend`).
     pub rate_limit_backend: Option<RateLimitBackendConfig>,
@@ -934,12 +1037,15 @@ impl Default for HttpConfig {
             client_header_timeout: DurationSpec::from_secs(60),
             client_body_timeout: DurationSpec::from_secs(60),
             client_max_body_size: SizeBytes(1024 * 1024),
+            large_client_header_buffers: LargeClientHeaderBuffers::default(),
+            http2_max_concurrent_streams: default_http2_max_concurrent_streams(),
+            underscores_in_headers: false,
             merge_slashes: true,
             set_real_ip_from: Vec::new(),
             real_ip_header: None,
             real_ip_recursive: false,
             dns_resolver: None,
-            upstream_deny_cidrs: Vec::new(),
+            upstream_deny_cidrs: units::default_upstream_deny_cidrs(),
             rate_limit_backend: None,
             compression: CompressionConfig::default(),
             add_headers: Vec::new(),
@@ -1202,7 +1308,7 @@ pub struct LimitConnDirective {
     pub number: u32,
 }
 
-/// Static file serving configuration (`root`, `alias`, `index`, `autoindex`, `etag`).
+/// Static file serving configuration (`root`, `alias`, `index`, `autoindex`, `etag`, `disable_symlinks`).
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct StaticFileConfig {
     /// Document root (`root`).
@@ -1217,6 +1323,9 @@ pub struct StaticFileConfig {
     pub etag: Option<bool>,
     /// `try_files` candidate list and terminal fallback.
     pub try_files: Vec<String>,
+    /// Symlink traversal policy (`disable_symlinks`).
+    #[serde(default)]
+    pub disable_symlinks: DisableSymlinks,
 }
 
 /// `auth_request` and `auth_request_set` configuration.
@@ -1252,6 +1361,21 @@ pub struct ServerConfig {
     pub ssl: SslConfig,
     /// Inherited or overridden `client_max_body_size`.
     pub client_max_body_size: Option<SizeBytes>,
+    /// Inherited or overridden `underscores_in_headers`.
+    #[serde(default)]
+    pub underscores_in_headers: bool,
+    /// Optional server-level override for `merge_slashes`.
+    #[serde(default)]
+    pub merge_slashes: Option<bool>,
+    /// Optional server-level override for `server_tokens`.
+    #[serde(default)]
+    pub server_tokens: Option<bool>,
+    /// Optional server-level override for `large_client_header_buffers`.
+    #[serde(default)]
+    pub large_client_header_buffers: Option<LargeClientHeaderBuffers>,
+    /// Optional server-level override for `http2_max_concurrent_streams`.
+    #[serde(default)]
+    pub http2_max_concurrent_streams: Option<u32>,
     /// Server-scoped `add_header` directives.
     pub add_headers: Vec<HeaderDirective>,
     /// Server-scoped `proxy_set_header` directives.
@@ -1330,6 +1454,12 @@ pub struct LocationConfig {
     pub proxy_cache_key: Option<String>,
     /// Per-status cache validity durations (`proxy_cache_valid`).
     pub proxy_cache_valid: Vec<(Vec<u16>, DurationSpec)>,
+    /// Variable predicates that bypass cache lookup (`proxy_cache_bypass`).
+    #[serde(default)]
+    pub proxy_cache_bypass: Vec<String>,
+    /// Variable predicates that prevent storing upstream response in cache (`proxy_no_cache`).
+    #[serde(default)]
+    pub proxy_no_cache: Vec<String>,
     /// `proxy_set_header` directives at location scope.
     pub proxy_set_headers: Vec<HeaderDirective>,
     /// `add_header` directives at location scope.
@@ -1340,6 +1470,9 @@ pub struct LocationConfig {
     pub client_max_body_size: Option<SizeBytes>,
     /// Location-scoped `allow`/`deny` rules.
     pub access_rules: Vec<AccessRule>,
+    /// Optional `limit_except` method restriction block.
+    #[serde(default)]
+    pub limit_except: Option<LimitExceptConfig>,
     /// Location-scoped `limit_req` rules.
     pub limit_reqs: Vec<LimitReqDirective>,
     /// Location-scoped `limit_conn` rules.
@@ -1362,6 +1495,9 @@ pub struct LocationConfig {
     pub mirror: Option<MirrorConfig>,
     /// Location-scoped WAF overrides.
     pub waf: Option<WafConfig>,
+    /// Location-scoped access logs (`access_log`).
+    #[serde(default)]
+    pub access_logs: Vec<AccessLogConfig>,
     /// Nested child `location {}` blocks.
     pub nested_locations: Vec<LocationConfig>,
 }
@@ -1391,11 +1527,14 @@ impl Default for LocationConfig {
             proxy_cache: None,
             proxy_cache_key: None,
             proxy_cache_valid: Vec::new(),
+            proxy_cache_bypass: Vec::new(),
+            proxy_no_cache: Vec::new(),
             proxy_set_headers: Vec::new(),
             add_headers: Vec::new(),
             expires: None,
             client_max_body_size: None,
             access_rules: Vec::new(),
+            limit_except: None,
             limit_reqs: Vec::new(),
             limit_conns: Vec::new(),
             set_vars: Vec::new(),
@@ -1407,6 +1546,7 @@ impl Default for LocationConfig {
             auth_request: None,
             mirror: None,
             waf: None,
+            access_logs: Vec::new(),
             nested_locations: Vec::new(),
         }
     }
@@ -1417,6 +1557,9 @@ impl Default for LocationConfig {
 pub struct WafConfig {
     /// Enforcement mode (`off`, `detect_only`, `block`, `challenge`).
     pub mode: WafMode,
+    /// Whether `mode` was explicitly set at this exact scope (`true`) rather than inherited (`false`).
+    #[serde(default)]
+    pub mode_explicit: bool,
     /// Ruleset profile (`crs_core`, `crs_strict`, or custom).
     pub ruleset: WafRuleset,
     /// Anomaly score threshold triggering block/challenge (default `5`).
@@ -1437,6 +1580,7 @@ impl Default for WafConfig {
     fn default() -> Self {
         Self {
             mode: WafMode::Off,
+            mode_explicit: false,
             ruleset: WafRuleset::CrsCore,
             anomaly_threshold: 5,
             inspect_body_limit: SizeBytes(64 * 1024),
@@ -1455,8 +1599,8 @@ pub struct JsChallengeConfig {
     pub difficulty: u8,
     /// Clearance cookie lifetime (`cookie_ttl`, default `30m`).
     pub cookie_ttl: DurationSpec,
-    /// Path to HMAC-SHA256 secret key file (`secret_file`).
-    pub secret_file: Option<String>,
+    /// Path to HMAC-SHA256 secret key file (`secret_file`, redacted on dump).
+    pub secret_file: Option<SecretString>,
     /// Optional inline HMAC secret (redacted on dump).
     pub secret: Option<SecretString>,
 }
@@ -1917,7 +2061,7 @@ pub fn compile_from_str_with_options(
     src: &str,
     opts: &CompileOptions,
 ) -> Result<CompileReport, CompileFailure> {
-    let resolver = IncludeResolver::new(opts.prefix_dir.as_deref());
+    let resolver = IncludeResolver::with_options(opts.prefix_dir.as_deref(), opts.allow_includes);
     let resolved = resolver
         .resolve_str(
             "<inline.conf>",
@@ -1945,7 +2089,7 @@ pub fn validate_file_with_options(
     path: &Path,
     opts: &CompileOptions,
 ) -> Result<CompileReport, CompileFailure> {
-    let resolver = IncludeResolver::new(opts.prefix_dir.as_deref());
+    let resolver = IncludeResolver::with_options(opts.prefix_dir.as_deref(), opts.allow_includes);
     let resolved = resolver
         .resolve_file(path, opts.global_directives.as_deref())
         .map_err(|(diagnostics, sources)| CompileFailure {
@@ -1953,6 +2097,13 @@ pub fn validate_file_with_options(
             sources,
         })?;
     compile_resolved(resolved, opts)
+}
+
+/// Validates a deserialized [`NginoraConfig`] IR directly (used by Admin API JSON config push and
+/// programmatic IR callers to enforce every semantic and security invariant without bypassing `.conf` lowering).
+#[must_use]
+pub fn validate_ir(config: &NginoraConfig) -> Vec<Diagnostic> {
+    validate::validate_ir_full(config)
 }
 
 /// Runs the Nginx compatibility and security linter (`nginora audit`) on an in-memory string.

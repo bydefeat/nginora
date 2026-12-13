@@ -5,11 +5,16 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use nginora_ast::SourceSpan;
 
-use crate::lower::ValidationMeta;
+use crate::include::MAX_MERGED_BLOCK_DEPTH;
+use crate::lower::{LocationCheckMeta, ValidationMeta};
 use crate::units::{
-    extract_listen_port, extract_var_references, is_loopback_listen_addr, parse_proxy_pass_target,
+    extract_listen_port, extract_var_references, is_loopback_listen_addr, normalize_listen_addr,
+    parse_cidr_or_ip, parse_proxy_pass_target, validate_upstream_peer_addr,
 };
-use crate::{AcmeChallenge, Diagnostic, DiagnosticCode, LocationModifier, NginoraConfig};
+use crate::{
+    AccessRule, AcmeChallenge, Diagnostic, DiagnosticCode, IfBlockConfig, IfCondition,
+    LocationConfig, LocationModifier, NginoraConfig, RewriteRule, WafConfig, WorkerProcesses,
+};
 
 /// Runs all cross-cutting semantic validations and lint checks over a lowered [`NginoraConfig`].
 pub(crate) fn validate_and_lint(
@@ -22,6 +27,7 @@ pub(crate) fn validate_and_lint(
     check_variable_cycles(config, meta, diagnostics);
     check_admin_api_security(config, meta, diagnostics);
     check_acme_requirements(config, meta, diagnostics);
+    check_rate_limit_backend(config, meta, diagnostics);
     check_zone_references(config, meta, diagnostics);
     check_weak_tls_protocols(meta, diagnostics);
     check_shadowed_regex_locations(meta, diagnostics);
@@ -155,15 +161,32 @@ enum VisitState {
     Visited,
 }
 
-/// `NGN-E0135`: Compile-time cycle detection across `map`, `geo`, and `split_clients` variables.
+/// `NGN-E0135` & `NGN-SEC-057`: Compile-time duplicate target check and cycle detection across
+/// `map`, `geo`, and `split_clients` variables.
 fn check_variable_cycles(
     config: &NginoraConfig,
     meta: &ValidationMeta,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
+    let mut declared_targets: BTreeMap<&str, (&'static str, Option<SourceSpan>)> = BTreeMap::new();
     let mut graph: BTreeMap<String, (Vec<String>, Option<SourceSpan>)> = BTreeMap::new();
 
     for (idx, m) in config.http.maps.iter().enumerate() {
+        let sp = meta.map_spans.get(idx).copied();
+        if let Some((prev_kind, _)) = declared_targets.get(m.target.as_str()) {
+            diagnostics.push(Diagnostic::error(
+                DiagnosticCode::E0103,
+                format!(
+                    "duplicate target variable '${}' declared in 'map' (already declared by '{prev_kind}')",
+                    m.target
+                ),
+                sp,
+                Some("each map, geo, and split_clients block must write to a unique target variable".to_owned()),
+            ));
+        } else {
+            declared_targets.insert(m.target.as_str(), ("map", sp));
+        }
+
         let mut deps = extract_var_references(&m.source);
         if let Some(def_val) = &m.default_value {
             deps.extend(extract_var_references(def_val));
@@ -171,7 +194,6 @@ fn check_variable_cycles(
         for (_, val) in &m.entries {
             deps.extend(extract_var_references(val));
         }
-        let sp = meta.map_spans.get(idx).copied();
         let entry = graph
             .entry(m.target.clone())
             .or_insert_with(|| (Vec::new(), sp));
@@ -179,11 +201,25 @@ fn check_variable_cycles(
     }
 
     for (idx, g) in config.http.geos.iter().enumerate() {
+        let sp = meta.geo_spans.get(idx).copied();
+        if let Some((prev_kind, _)) = declared_targets.get(g.target.as_str()) {
+            diagnostics.push(Diagnostic::error(
+                DiagnosticCode::E0103,
+                format!(
+                    "duplicate target variable '${}' declared in 'geo' (already declared by '{prev_kind}')",
+                    g.target
+                ),
+                sp,
+                Some("each map, geo, and split_clients block must write to a unique target variable".to_owned()),
+            ));
+        } else {
+            declared_targets.insert(g.target.as_str(), ("geo", sp));
+        }
+
         let mut deps = Vec::new();
         if let Some(src) = &g.source {
             deps.extend(extract_var_references(src));
         }
-        let sp = meta.geo_spans.get(idx).copied();
         let entry = graph
             .entry(g.target.clone())
             .or_insert_with(|| (Vec::new(), sp));
@@ -191,8 +227,22 @@ fn check_variable_cycles(
     }
 
     for (idx, sc) in config.http.split_clients.iter().enumerate() {
-        let deps = extract_var_references(&sc.key);
         let sp = meta.split_clients_spans.get(idx).copied();
+        if let Some((prev_kind, _)) = declared_targets.get(sc.target.as_str()) {
+            diagnostics.push(Diagnostic::error(
+                DiagnosticCode::E0103,
+                format!(
+                    "duplicate target variable '${}' declared in 'split_clients' (already declared by '{prev_kind}')",
+                    sc.target
+                ),
+                sp,
+                Some("each map, geo, and split_clients block must write to a unique target variable".to_owned()),
+            ));
+        } else {
+            declared_targets.insert(sc.target.as_str(), ("split_clients", sp));
+        }
+
+        let deps = extract_var_references(&sc.key);
         let entry = graph
             .entry(sc.target.clone())
             .or_insert_with(|| (Vec::new(), sp));
@@ -289,6 +339,14 @@ fn check_admin_api_security(
             None,
         ));
     }
+    if admin.ssl && admin.ssl_verify_client && admin.ssl_client_certificate.is_none() {
+        diagnostics.push(Diagnostic::error(
+            DiagnosticCode::E0103,
+            "admin_api with 'ssl_verify_client on;' requires 'ssl_client_certificate'",
+            meta.admin_api_span,
+            None,
+        ));
+    }
 
     if !is_loopback_listen_addr(&admin.listen) {
         if !admin.ssl {
@@ -362,6 +420,54 @@ fn check_acme_requirements(
                 ),
             ));
         }
+    }
+}
+
+/// `NGN-SEC-029`: Fail closed (`NGN-E0150`) when `rate_limit_backend` specifies
+/// `on_error=fail_closed` while distributed Redis enforcement is disabled, or emit warning
+/// `NGN-W0220` when `on_error=fail_open` falls back to local per-node GCRA.
+fn check_rate_limit_backend(
+    config: &NginoraConfig,
+    meta: &ValidationMeta,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    let Some(rlb) = &config.http.rate_limit_backend else {
+        return;
+    };
+    let raw_url = rlb.url.expose();
+    if !raw_url.starts_with("redis://")
+        && !raw_url.starts_with("rediss://")
+        && !raw_url.starts_with("unix:")
+    {
+        diagnostics.push(Diagnostic::error(
+            DiagnosticCode::E0103,
+            "invalid rate_limit_backend URL scheme: expected 'redis://', 'rediss://', or 'unix:'",
+            meta.rate_limit_backend_span,
+            None,
+        ));
+        return;
+    }
+
+    if !rlb.fail_open {
+        diagnostics.push(Diagnostic::error(
+            DiagnosticCode::E0150,
+            "rate_limit_backend with 'on_error=fail_closed' cannot be enforced because distributed Redis client execution is not enabled in the v1.0 data plane",
+            meta.rate_limit_backend_span,
+            Some(
+                "remove 'rate_limit_backend' to use exact local sharded GCRA, or set 'on_error=fail_open' to acknowledge local per-node fallback"
+                    .to_owned(),
+            ),
+        ));
+    } else {
+        diagnostics.push(Diagnostic::warning(
+            DiagnosticCode::W0220,
+            "rate_limit_backend with 'on_error=fail_open' falls back to local per-node GCRA rate limiting while distributed Redis execution is disabled",
+            meta.rate_limit_backend_span,
+            Some(
+                "each Nginora instance enforces the configured limit_req_zone rate independently"
+                    .to_owned(),
+            ),
+        ));
     }
 }
 
@@ -513,4 +619,832 @@ fn extract_anchored_literal_prefix(regex_pat: &str) -> Option<String> {
         out.push(ch);
     }
     if out.len() > 1 { Some(out) } else { None }
+}
+
+/// Validates a deserialized or programmatically constructed [`NginoraConfig`] IR end-to-end
+/// (`NGN-SEC-017`), enforcing all structural, regex, CIDR, port, zone-reference, variable-cycle,
+/// and security invariants without requiring `.conf` lowering.
+pub(crate) fn validate_ir_full(config: &NginoraConfig) -> Vec<Diagnostic> {
+    let mut diagnostics = Vec::new();
+    let mut meta = ValidationMeta::default();
+    let dummy_span = SourceSpan::default();
+
+    if config.main.worker_processes == WorkerProcesses::Count(0) {
+        diagnostics.push(Diagnostic::error(
+            DiagnosticCode::E0103,
+            "worker_processes cannot be 0",
+            None,
+            None,
+        ));
+    }
+    if config.main.pid.trim().is_empty() {
+        diagnostics.push(Diagnostic::error(
+            DiagnosticCode::E0103,
+            "main.pid path cannot be empty",
+            None,
+            None,
+        ));
+    }
+    if config.main.upgrade_sock.trim().is_empty() {
+        diagnostics.push(Diagnostic::error(
+            DiagnosticCode::E0103,
+            "main.upgrade_sock path cannot be empty",
+            None,
+            None,
+        ));
+    }
+    if config.events.worker_connections == 0 {
+        diagnostics.push(Diagnostic::error(
+            DiagnosticCode::E0103,
+            "events.worker_connections must be >= 1",
+            None,
+            None,
+        ));
+    }
+
+    if let Some(admin) = &config.admin_api {
+        if let Err(msg) = normalize_listen_addr(&admin.listen) {
+            diagnostics.push(Diagnostic::error(DiagnosticCode::E0103, msg, None, None));
+        }
+        if admin.rollback_history_size == 0 {
+            diagnostics.push(Diagnostic::error(
+                DiagnosticCode::E0103,
+                "admin_api.rollback_history_size must be >= 1",
+                None,
+                None,
+            ));
+        }
+        for tok in &admin.bearer_tokens {
+            if tok.expose().trim().is_empty()
+                || tok
+                    .expose()
+                    .chars()
+                    .any(|c| c.is_control() || c.is_whitespace())
+            {
+                diagnostics.push(Diagnostic::error(
+                    DiagnosticCode::E0103,
+                    "admin_api.bearer_tokens cannot contain empty or whitespace/control tokens",
+                    None,
+                    None,
+                ));
+            }
+        }
+    }
+
+    if let Some(acme) = &config.acme {
+        if !acme.directory.starts_with("https://") && !acme.directory.starts_with("http://") {
+            diagnostics.push(Diagnostic::error(
+                DiagnosticCode::E0103,
+                format!("invalid ACME directory URL '{}'", acme.directory),
+                None,
+                None,
+            ));
+        }
+        if acme.storage.trim().is_empty() {
+            diagnostics.push(Diagnostic::error(
+                DiagnosticCode::E0103,
+                "acme.storage path cannot be empty",
+                None,
+                None,
+            ));
+        }
+        if !matches!(
+            acme.key_type.as_str(),
+            "ecdsa-p256" | "ecdsa-p384" | "rsa-2048" | "rsa-4096"
+        ) {
+            diagnostics.push(Diagnostic::error(
+                DiagnosticCode::E0103,
+                format!("invalid ACME key_type '{}'", acme.key_type),
+                None,
+                None,
+            ));
+        }
+    }
+
+    if let Some(metrics) = &config.metrics {
+        if let Err(msg) = normalize_listen_addr(&metrics.listen) {
+            diagnostics.push(Diagnostic::error(DiagnosticCode::E0103, msg, None, None));
+        }
+        if !metrics.path.starts_with('/') {
+            diagnostics.push(Diagnostic::error(
+                DiagnosticCode::E0103,
+                format!("metrics.path '{}' must start with '/'", metrics.path),
+                None,
+                None,
+            ));
+        }
+    }
+
+    if let Some(tracing) = &config.tracing {
+        if !tracing.otlp_endpoint.starts_with("http://")
+            && !tracing.otlp_endpoint.starts_with("https://")
+        {
+            diagnostics.push(Diagnostic::error(
+                DiagnosticCode::E0103,
+                format!("invalid tracing.otlp_endpoint '{}'", tracing.otlp_endpoint),
+                None,
+                None,
+            ));
+        }
+        if !tracing.sample_ratio.is_finite() || !(0.0..=1.0).contains(&tracing.sample_ratio) {
+            diagnostics.push(Diagnostic::error(
+                DiagnosticCode::E0103,
+                "tracing.sample_ratio must be a finite float in [0.0, 1.0]",
+                None,
+                None,
+            ));
+        }
+    }
+
+    let http = &config.http;
+    if http.large_client_header_buffers.count == 0
+        || http.large_client_header_buffers.size.as_u64() < 1024
+    {
+        diagnostics.push(Diagnostic::error(
+            DiagnosticCode::E0103,
+            "http.large_client_header_buffers requires count >= 1 and size >= 1024",
+            None,
+            None,
+        ));
+    }
+    if http.http2_max_concurrent_streams == 0 {
+        diagnostics.push(Diagnostic::error(
+            DiagnosticCode::E0103,
+            "http.http2_max_concurrent_streams must be >= 1",
+            None,
+            None,
+        ));
+    }
+    if !(300..=599).contains(&http.limit_req_status) {
+        diagnostics.push(Diagnostic::error(
+            DiagnosticCode::E0103,
+            format!(
+                "invalid http.limit_req_status '{}': expected 300..=599",
+                http.limit_req_status
+            ),
+            None,
+            None,
+        ));
+    }
+    if !(300..=599).contains(&http.limit_conn_status) {
+        diagnostics.push(Diagnostic::error(
+            DiagnosticCode::E0103,
+            format!(
+                "invalid http.limit_conn_status '{}': expected 300..=599",
+                http.limit_conn_status
+            ),
+            None,
+            None,
+        ));
+    }
+    if !(1..=9).contains(&http.compression.gzip_comp_level) {
+        diagnostics.push(Diagnostic::error(
+            DiagnosticCode::E0103,
+            format!(
+                "invalid gzip_comp_level '{}': expected 1..=9",
+                http.compression.gzip_comp_level
+            ),
+            None,
+            None,
+        ));
+    }
+
+    for cidr in &http.set_real_ip_from {
+        if cidr != "unix:" && parse_cidr_or_ip(cidr).is_err() {
+            diagnostics.push(Diagnostic::error(
+                DiagnosticCode::E0103,
+                format!("invalid CIDR or IP '{cidr}' in http.set_real_ip_from"),
+                None,
+                None,
+            ));
+        }
+    }
+    validate_access_rules_ir(&http.access_rules, &mut diagnostics);
+    if let Some(waf) = &http.waf {
+        validate_waf_ir(waf, &mut diagnostics);
+    }
+
+    for m in &http.maps {
+        validate_var_ident_ir(&m.target, "map", &mut diagnostics);
+        for (key, _) in &m.entries {
+            if let Some(pat) = key.strip_prefix("~*") {
+                validate_regex_ir(pat, true, "map", &mut diagnostics);
+            } else if let Some(pat) = key.strip_prefix('~') {
+                validate_regex_ir(pat, false, "map", &mut diagnostics);
+            }
+        }
+    }
+    for g in &http.geos {
+        validate_var_ident_ir(&g.target, "geo", &mut diagnostics);
+        for (cidr, _) in &g.entries {
+            if parse_cidr_or_ip(cidr).is_err() {
+                diagnostics.push(Diagnostic::error(
+                    DiagnosticCode::E0103,
+                    format!("invalid CIDR or IP '{cidr}' in geo '{}'", g.target),
+                    None,
+                    None,
+                ));
+            }
+        }
+    }
+    for sc in &http.split_clients {
+        validate_var_ident_ir(&sc.target, "split_clients", &mut diagnostics);
+        let mut total_pct = 0.0_f64;
+        for &(pct_opt, _) in &sc.buckets {
+            if let Some(pct) = pct_opt {
+                if !pct.is_finite() || pct <= 0.0 || pct > 100.0 {
+                    diagnostics.push(Diagnostic::error(
+                        DiagnosticCode::E0103,
+                        format!(
+                            "invalid split_clients bucket percentage '{pct}' in '{}'",
+                            sc.target
+                        ),
+                        None,
+                        None,
+                    ));
+                } else {
+                    total_pct += pct;
+                }
+            }
+        }
+        if total_pct > 100.000_001 {
+            diagnostics.push(Diagnostic::error(
+                DiagnosticCode::E0103,
+                format!(
+                    "split_clients '{}' percentages sum to {total_pct:.2}%, exceeding 100%",
+                    sc.target
+                ),
+                None,
+                None,
+            ));
+        }
+    }
+
+    for (zname, z) in &http.limit_req_zones {
+        if zname.trim().is_empty()
+            || z.memory_size.as_u64() == 0
+            || z.rate.requests == 0
+            || z.rate.period.millis == 0
+        {
+            diagnostics.push(Diagnostic::error(
+                DiagnosticCode::E0103,
+                format!("invalid limit_req_zone '{zname}' configuration"),
+                None,
+                None,
+            ));
+        }
+    }
+    for (zname, z) in &http.limit_conn_zones {
+        if zname.trim().is_empty() || z.memory_size.as_u64() == 0 {
+            diagnostics.push(Diagnostic::error(
+                DiagnosticCode::E0103,
+                format!("invalid limit_conn_zone '{zname}' configuration"),
+                None,
+                None,
+            ));
+        }
+    }
+
+    for (up_name, up) in &http.upstreams {
+        if up.servers.is_empty() {
+            diagnostics.push(Diagnostic::error(
+                DiagnosticCode::E0103,
+                format!("upstream '{up_name}' must declare at least one 'server'"),
+                None,
+                None,
+            ));
+        }
+        for srv in &up.servers {
+            if let Err(msg) = validate_upstream_peer_addr(&srv.addr) {
+                diagnostics.push(Diagnostic::error(DiagnosticCode::E0103, msg, None, None));
+            }
+            if srv.weight == 0 {
+                diagnostics.push(Diagnostic::error(
+                    DiagnosticCode::E0103,
+                    format!(
+                        "upstream '{up_name}' server '{}' weight must be >= 1",
+                        srv.addr
+                    ),
+                    None,
+                    None,
+                ));
+            }
+        }
+        if let Some(hc) = &up.health_check
+            && (hc.rise == 0 || hc.fall == 0)
+        {
+            diagnostics.push(Diagnostic::error(
+                DiagnosticCode::E0103,
+                format!("upstream '{up_name}' health_check rise and fall must be >= 1"),
+                None,
+                None,
+            ));
+        }
+    }
+
+    for srv in &http.servers {
+        if srv.acme_enabled {
+            meta.server_acme_spans.push(dummy_span);
+        }
+        if let Some(bufs) = srv.large_client_header_buffers
+            && (bufs.count == 0 || bufs.size.as_u64() < 1024)
+        {
+            diagnostics.push(Diagnostic::error(
+                DiagnosticCode::E0103,
+                "server.large_client_header_buffers requires count >= 1 and size >= 1024",
+                None,
+                None,
+            ));
+        }
+        if srv.http2_max_concurrent_streams == Some(0) {
+            diagnostics.push(Diagnostic::error(
+                DiagnosticCode::E0103,
+                "server.http2_max_concurrent_streams must be >= 1",
+                None,
+                None,
+            ));
+        }
+
+        for l in &srv.listens {
+            match normalize_listen_addr(&l.addr) {
+                Ok(norm) => {
+                    if l.default_server {
+                        meta.default_server_spans.push((norm, dummy_span));
+                    }
+                }
+                Err(msg) => {
+                    diagnostics.push(Diagnostic::error(DiagnosticCode::E0103, msg, None, None));
+                }
+            }
+            if let Some(b) = l.backlog
+                && b <= 0
+            {
+                diagnostics.push(Diagnostic::error(
+                    DiagnosticCode::E0103,
+                    format!("invalid listen backlog '{b}': expected > 0"),
+                    None,
+                    None,
+                ));
+            }
+        }
+
+        for sn in &srv.server_names {
+            if let Some(pat) = sn.strip_prefix('~') {
+                validate_regex_ir(pat, false, "server_name", &mut diagnostics);
+            }
+        }
+
+        for proto in &srv.ssl.protocols {
+            if matches!(
+                proto.as_str(),
+                "SSLv2" | "SSLv3" | "TLSv1" | "TLSv1.1" | "TLSv1.2" | "TLSv1.3"
+            ) {
+                meta.ssl_protocol_tokens.push((proto.clone(), dummy_span));
+            } else {
+                diagnostics.push(Diagnostic::error(
+                    DiagnosticCode::E0103,
+                    format!("unknown TLS protocol '{proto}' in ssl.protocols"),
+                    None,
+                    None,
+                ));
+            }
+        }
+        if let Some(vc) = &srv.ssl.verify_client
+            && !matches!(vc.as_str(), "on" | "off" | "optional" | "optional_no_ca")
+        {
+            diagnostics.push(Diagnostic::error(
+                DiagnosticCode::E0103,
+                format!("invalid ssl.verify_client '{vc}'"),
+                None,
+                None,
+            ));
+        }
+
+        validate_access_rules_ir(&srv.access_rules, &mut diagnostics);
+        for lr in &srv.limit_reqs {
+            meta.limit_req_refs.push((lr.zone.clone(), dummy_span));
+        }
+        for lc in &srv.limit_conns {
+            if lc.number == 0 {
+                diagnostics.push(Diagnostic::error(
+                    DiagnosticCode::E0103,
+                    "limit_conn number must be >= 1",
+                    None,
+                    None,
+                ));
+            }
+            meta.limit_conn_refs.push((lc.zone.clone(), dummy_span));
+        }
+        for (var, _) in &srv.set_vars {
+            validate_var_ident_ir(var, "set", &mut diagnostics);
+        }
+        validate_rewrites_ir(&srv.rewrites, &mut diagnostics);
+        validate_if_blocks_ir(&srv.if_blocks, &mut diagnostics);
+        if let Some(ret) = &srv.return_directive
+            && ret.status > 999
+        {
+            diagnostics.push(Diagnostic::error(
+                DiagnosticCode::E0103,
+                format!("invalid return status '{}': expected 0..=999", ret.status),
+                None,
+                None,
+            ));
+        }
+        validate_error_pages_ir(&srv.error_pages, &mut diagnostics);
+        if let Some(waf) = &srv.waf {
+            validate_waf_ir(waf, &mut diagnostics);
+        }
+
+        // Iteratively traverse locations & nested_locations bounded by MAX_MERGED_BLOCK_DEPTH
+        let mut stack: Vec<(&[LocationConfig], bool, usize)> = vec![(&srv.locations, false, 0)];
+        while let Some((locs, is_nested, depth)) = stack.pop() {
+            if !locs.is_empty() {
+                let group = locs
+                    .iter()
+                    .map(|l| (l.modifier, l.pattern.clone(), dummy_span))
+                    .collect();
+                meta.sibling_location_groups.push(group);
+            }
+
+            for loc in locs {
+                validate_single_location_ir(loc, is_nested, &mut meta, &mut diagnostics);
+                if !loc.nested_locations.is_empty() {
+                    let next_depth = depth.saturating_add(1);
+                    if next_depth >= MAX_MERGED_BLOCK_DEPTH {
+                        diagnostics.push(Diagnostic::error(
+                            DiagnosticCode::E0006,
+                            format!(
+                                "nested location depth exceeds maximum limit of {MAX_MERGED_BLOCK_DEPTH}"
+                            ),
+                            None,
+                            None,
+                        ));
+                    } else {
+                        stack.push((&loc.nested_locations, true, next_depth));
+                    }
+                }
+            }
+        }
+    }
+
+    validate_and_lint(config, &meta, &mut diagnostics);
+    diagnostics
+}
+
+fn validate_single_location_ir(
+    loc: &LocationConfig,
+    is_nested: bool,
+    meta: &mut ValidationMeta,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    let dummy_span = SourceSpan::default();
+
+    if loc.modifier == LocationModifier::Named {
+        if is_nested {
+            diagnostics.push(Diagnostic::error(
+                DiagnosticCode::E0101,
+                format!(
+                    "named location '{}' must be declared at 'server' level, not nested",
+                    loc.pattern
+                ),
+                None,
+                None,
+            ));
+        }
+        if !loc.pattern.starts_with('@') || loc.pattern.len() < 2 {
+            diagnostics.push(Diagnostic::error(
+                DiagnosticCode::E0103,
+                format!(
+                    "named location pattern '{}' must start with '@' and have a non-empty name",
+                    loc.pattern
+                ),
+                None,
+                None,
+            ));
+        }
+        if !loc.nested_locations.is_empty() {
+            diagnostics.push(Diagnostic::error(
+                DiagnosticCode::E0101,
+                "nested 'location' blocks are not allowed inside a named '@location'",
+                None,
+                None,
+            ));
+        }
+        if loc.static_files.alias.is_some() {
+            diagnostics.push(Diagnostic::error(
+                DiagnosticCode::E0101,
+                "directive 'alias' cannot be used inside a named '@location'",
+                None,
+                None,
+            ));
+        }
+    }
+
+    if loc.modifier == LocationModifier::Matchit && !loc.pattern.starts_with('/') {
+        diagnostics.push(Diagnostic::error(
+            DiagnosticCode::E0103,
+            format!(
+                "matchit route pattern '{}' must start with '/'",
+                loc.pattern
+            ),
+            None,
+            None,
+        ));
+    }
+
+    if matches!(
+        loc.modifier,
+        LocationModifier::RegexCaseSensitive | LocationModifier::RegexCaseInsensitive
+    ) {
+        let ci = loc.modifier == LocationModifier::RegexCaseInsensitive;
+        validate_regex_ir(&loc.pattern, ci, "location", diagnostics);
+    }
+
+    if loc.static_files.root.is_some() && loc.static_files.alias.is_some() {
+        diagnostics.push(Diagnostic::error(
+            DiagnosticCode::E0103,
+            format!(
+                "location '{}' cannot configure both 'root' and 'alias'",
+                loc.pattern
+            ),
+            None,
+            None,
+        ));
+    }
+
+    if let Some(ver) = &loc.proxy_http_version
+        && !matches!(ver.as_str(), "1.0" | "1.1" | "2")
+    {
+        diagnostics.push(Diagnostic::error(
+            DiagnosticCode::E0103,
+            format!("invalid proxy_http_version '{ver}'"),
+            None,
+            None,
+        ));
+    }
+
+    if let Some(gp) = &loc.grpc_pass
+        && !gp.starts_with("grpc://")
+        && !gp.starts_with("grpcs://")
+    {
+        diagnostics.push(Diagnostic::error(
+            DiagnosticCode::E0103,
+            format!("invalid grpc_pass target '{gp}': must start with 'grpc://' or 'grpcs://'"),
+            None,
+            None,
+        ));
+    }
+
+    if let Some(fcgi) = &loc.fastcgi {
+        if fcgi.pass.trim().is_empty() {
+            diagnostics.push(Diagnostic::error(
+                DiagnosticCode::E0103,
+                "fastcgi.pass cannot be empty",
+                None,
+                None,
+            ));
+        }
+        if let Some(split_pat) = &fcgi.split_path_info {
+            validate_regex_ir(split_pat, false, "fastcgi_split_path_info", diagnostics);
+        }
+    }
+
+    if let Some(zone) = &loc.proxy_cache {
+        meta.proxy_cache_refs.push((zone.clone(), dummy_span));
+    }
+    meta.location_checks.push(LocationCheckMeta {
+        modifier: loc.modifier,
+        pattern: loc.pattern.clone(),
+        proxy_pass: loc.proxy_pass.as_ref().map(|p| (p.clone(), dummy_span)),
+    });
+
+    validate_access_rules_ir(&loc.access_rules, diagnostics);
+
+    if let Some(le) = &loc.limit_except {
+        if le.methods.is_empty() {
+            diagnostics.push(Diagnostic::error(
+                DiagnosticCode::E0102,
+                "limit_except requires at least one HTTP method",
+                None,
+                None,
+            ));
+        }
+        for m in &le.methods {
+            if !matches!(
+                m.as_str(),
+                "GET"
+                    | "HEAD"
+                    | "POST"
+                    | "PUT"
+                    | "DELETE"
+                    | "MKCOL"
+                    | "COPY"
+                    | "MOVE"
+                    | "OPTIONS"
+                    | "PROPFIND"
+                    | "PROPPATCH"
+                    | "LOCK"
+                    | "UNLOCK"
+                    | "PATCH"
+            ) {
+                diagnostics.push(Diagnostic::error(
+                    DiagnosticCode::E0103,
+                    format!("unknown HTTP method '{m}' in limit_except"),
+                    None,
+                    None,
+                ));
+            }
+        }
+        validate_access_rules_ir(&le.access_rules, diagnostics);
+        if let Some(le_pp) = &le.proxy_pass {
+            meta.location_checks.push(LocationCheckMeta {
+                modifier: loc.modifier,
+                pattern: loc.pattern.clone(),
+                proxy_pass: Some((le_pp.clone(), dummy_span)),
+            });
+        }
+    }
+
+    for lr in &loc.limit_reqs {
+        meta.limit_req_refs.push((lr.zone.clone(), dummy_span));
+    }
+    for lc in &loc.limit_conns {
+        if lc.number == 0 {
+            diagnostics.push(Diagnostic::error(
+                DiagnosticCode::E0103,
+                "limit_conn number must be >= 1",
+                None,
+                None,
+            ));
+        }
+        meta.limit_conn_refs.push((lc.zone.clone(), dummy_span));
+    }
+    for (var, _) in &loc.set_vars {
+        validate_var_ident_ir(var, "set", diagnostics);
+    }
+    validate_rewrites_ir(&loc.rewrites, diagnostics);
+    validate_if_blocks_ir(&loc.if_blocks, diagnostics);
+    if let Some(ret) = &loc.return_directive
+        && ret.status > 999
+    {
+        diagnostics.push(Diagnostic::error(
+            DiagnosticCode::E0103,
+            format!("invalid return status '{}': expected 0..=999", ret.status),
+            None,
+            None,
+        ));
+    }
+    validate_error_pages_ir(&loc.error_pages, diagnostics);
+    if let Some(waf) = &loc.waf {
+        validate_waf_ir(waf, diagnostics);
+    }
+}
+
+fn validate_access_rules_ir(rules: &[AccessRule], diagnostics: &mut Vec<Diagnostic>) {
+    for rule in rules {
+        let val = match rule {
+            AccessRule::Allow(v) | AccessRule::Deny(v) => v.as_str(),
+        };
+        if val != "all" && val != "unix:" && parse_cidr_or_ip(val).is_err() {
+            diagnostics.push(Diagnostic::error(
+                DiagnosticCode::E0103,
+                format!("invalid IP address or CIDR '{val}' in access_rules"),
+                None,
+                None,
+            ));
+        }
+    }
+}
+
+fn validate_waf_ir(waf: &WafConfig, diagnostics: &mut Vec<Diagnostic>) {
+    if waf.anomaly_threshold == 0 {
+        diagnostics.push(Diagnostic::error(
+            DiagnosticCode::E0103,
+            "waf.anomaly_threshold must be >= 1",
+            None,
+            None,
+        ));
+    }
+    if let Some(jsc) = &waf.js_challenge {
+        if jsc.difficulty > 32 {
+            diagnostics.push(Diagnostic::error(
+                DiagnosticCode::E0103,
+                format!(
+                    "invalid js_challenge.difficulty '{}': expected 0..=32",
+                    jsc.difficulty
+                ),
+                None,
+                None,
+            ));
+        }
+        if let Some(sf) = &jsc.secret_file
+            && sf.expose().trim().is_empty()
+        {
+            diagnostics.push(Diagnostic::error(
+                DiagnosticCode::E0103,
+                "js_challenge.secret_file path cannot be empty",
+                None,
+                None,
+            ));
+        }
+        if let Some(sec) = &jsc.secret
+            && sec.is_empty()
+        {
+            diagnostics.push(Diagnostic::error(
+                DiagnosticCode::E0103,
+                "js_challenge.secret cannot be empty",
+                None,
+                None,
+            ));
+        }
+    }
+}
+
+fn validate_var_ident_ir(ident: &str, directive: &str, diagnostics: &mut Vec<Diagnostic>) {
+    if ident.is_empty() || !ident.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        diagnostics.push(Diagnostic::error(
+            DiagnosticCode::E0103,
+            format!("invalid variable identifier '{ident}' in '{directive}'"),
+            None,
+            None,
+        ));
+    }
+}
+
+fn validate_rewrites_ir(rewrites: &[RewriteRule], diagnostics: &mut Vec<Diagnostic>) {
+    for rw in rewrites {
+        validate_regex_ir(&rw.pattern, false, "rewrite", diagnostics);
+    }
+}
+
+fn validate_if_blocks_ir(if_blocks: &[IfBlockConfig], diagnostics: &mut Vec<Diagnostic>) {
+    for ib in if_blocks {
+        if let IfCondition::RegexMatch {
+            pattern,
+            case_insensitive,
+            ..
+        } = &ib.condition
+        {
+            validate_regex_ir(pattern, *case_insensitive, "if", diagnostics);
+        }
+        for (var, _) in &ib.set_vars {
+            validate_var_ident_ir(var, "set", diagnostics);
+        }
+        validate_rewrites_ir(&ib.rewrites, diagnostics);
+        if let Some(ret) = &ib.return_directive
+            && ret.status > 999
+        {
+            diagnostics.push(Diagnostic::error(
+                DiagnosticCode::E0103,
+                format!("invalid return status '{}': expected 0..=999", ret.status),
+                None,
+                None,
+            ));
+        }
+    }
+}
+
+fn validate_error_pages_ir(
+    error_pages: &[crate::ErrorPageDirective],
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    for ep in error_pages {
+        if ep.codes.is_empty() || ep.codes.iter().any(|c| !(300..=599).contains(c)) {
+            diagnostics.push(Diagnostic::error(
+                DiagnosticCode::E0103,
+                "error_page requires status codes in 300..=599",
+                None,
+                None,
+            ));
+        }
+        if let Some(rc) = ep.response_code
+            && !(100..=599).contains(&rc)
+        {
+            diagnostics.push(Diagnostic::error(
+                DiagnosticCode::E0103,
+                format!("invalid error_page response_code '{rc}'"),
+                None,
+                None,
+            ));
+        }
+    }
+}
+
+fn validate_regex_ir(
+    pattern: &str,
+    case_insensitive: bool,
+    directive: &str,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    if let Err(err) = regex::RegexBuilder::new(pattern)
+        .case_insensitive(case_insensitive)
+        .build()
+    {
+        diagnostics.push(Diagnostic::error(
+            DiagnosticCode::E0103,
+            format!("invalid regular expression '{pattern}' in '{directive}': {err}"),
+            None,
+            None,
+        ));
+    }
 }
