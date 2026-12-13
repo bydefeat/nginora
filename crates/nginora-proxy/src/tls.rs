@@ -21,7 +21,8 @@
 #[cfg(any(feature = "tls-openssl", feature = "tls-rustls"))]
 use std::any::Any;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use ahash::AHashMap;
 use arc_swap::ArcSwap;
@@ -29,6 +30,7 @@ use arc_swap::ArcSwap;
 use async_trait::async_trait;
 use nginora_config::SslConfig;
 use serde::{Deserialize, Serialize};
+use sha1::{Digest as Sha1Digest, Sha1};
 use sha2::{Digest as Sha2Digest, Sha256};
 use thiserror::Error;
 use zeroize::Zeroizing;
@@ -192,12 +194,20 @@ pub struct CompiledDownstreamSslPolicy {
     pub allow_tls12: bool,
     /// Permit TLS 1.3 (`true` by default unless `ssl_protocols TLSv1.2;` only).
     pub allow_tls13: bool,
+    /// Prefer server cipher suite order (`ssl_prefer_server_ciphers`).
+    pub prefer_server_ciphers: bool,
+    /// Enable background OCSP stapling (`ssl_stapling`).
+    pub stapling: bool,
     /// Optional OpenSSL TLS 1.2 cipher list (`ssl_ciphers`).
     pub tls12_cipher_list: Option<String>,
     /// Optional OpenSSL TLS 1.3 ciphersuites (`TLS_*` tokens in `ssl_ciphers`).
     pub tls13_ciphersuites: Option<String>,
     #[cfg(feature = "tls-openssl")]
     pub(crate) client_ca_store: Option<Arc<openssl::x509::store::X509Store>>,
+    #[cfg(all(feature = "tls-rustls", not(feature = "tls-openssl")))]
+    pub(crate) client_root_store: Option<Arc<pingora_rustls::RootCertStore>>,
+    #[cfg(all(feature = "tls-rustls", not(feature = "tls-openssl")))]
+    pub(crate) client_cert_verifier: Option<Arc<dyn pingora_rustls::ClientCertVerifier>>,
 }
 
 impl Default for CompiledDownstreamSslPolicy {
@@ -208,10 +218,16 @@ impl Default for CompiledDownstreamSslPolicy {
             client_ca_fingerprint: None,
             allow_tls12: true,
             allow_tls13: true,
+            prefer_server_ciphers: false,
+            stapling: false,
             tls12_cipher_list: None,
             tls13_ciphersuites: None,
             #[cfg(feature = "tls-openssl")]
             client_ca_store: None,
+            #[cfg(all(feature = "tls-rustls", not(feature = "tls-openssl")))]
+            client_root_store: None,
+            #[cfg(all(feature = "tls-rustls", not(feature = "tls-openssl")))]
+            client_cert_verifier: None,
         }
     }
 }
@@ -223,6 +239,8 @@ impl std::fmt::Debug for CompiledDownstreamSslPolicy {
             .field("verify_depth", &self.verify_depth)
             .field("allow_tls12", &self.allow_tls12)
             .field("allow_tls13", &self.allow_tls13)
+            .field("prefer_server_ciphers", &self.prefer_server_ciphers)
+            .field("stapling", &self.stapling)
             .finish()
     }
 }
@@ -269,11 +287,15 @@ impl CompiledDownstreamSslPolicy {
         let mut client_ca_fingerprint = None;
         #[cfg(feature = "tls-openssl")]
         let mut client_ca_store = None;
+        #[cfg(all(feature = "tls-rustls", not(feature = "tls-openssl")))]
+        let mut client_root_store: Option<Arc<pingora_rustls::RootCertStore>> = None;
+        #[cfg(all(feature = "tls-rustls", not(feature = "tls-openssl")))]
+        let mut client_cert_verifier: Option<Arc<dyn pingora_rustls::ClientCertVerifier>> = None;
 
         if let Some(ca_bytes) = client_ca_pem {
             let mut hasher = Sha256::new();
-            hasher.update(ca_bytes);
-            let digest: [u8; 32] = hasher.finalize().into();
+            Sha2Digest::update(&mut hasher, ca_bytes);
+            let digest: [u8; 32] = Sha2Digest::finalize(hasher).into();
             client_ca_fingerprint = Some(digest);
 
             #[cfg(feature = "tls-openssl")]
@@ -298,12 +320,52 @@ impl CompiledDownstreamSslPolicy {
 
             #[cfg(all(feature = "tls-rustls", not(feature = "tls-openssl")))]
             {
+                pingora_rustls::install_default_crypto_provider();
                 let der_certs = parse_pem_blocks(ca_bytes, "CERTIFICATE")?;
                 if der_certs.is_empty() {
                     return Err(TlsCertError::InvalidSslPolicy(
                         "ssl_client_certificate contains zero X.509 CA certificates".to_owned(),
                     ));
                 }
+                let mut roots = pingora_rustls::RootCertStore::empty();
+                for der in der_certs {
+                    roots
+                        .add(pingora_rustls::CertificateDer::from(der))
+                        .map_err(|e| {
+                            TlsCertError::InvalidPem(format!("invalid ssl_client_certificate: {e}"))
+                        })?;
+                }
+                let roots_arc = Arc::new(roots);
+                if matches!(
+                    verify_mode,
+                    DownstreamVerifyMode::On
+                        | DownstreamVerifyMode::Optional
+                        | DownstreamVerifyMode::OptionalNoCa
+                ) {
+                    let provider = pingora_rustls::CryptoProvider::get_default()
+                        .cloned()
+                        .ok_or_else(|| {
+                            TlsCertError::InvalidSslPolicy(
+                                "rustls CryptoProvider unavailable".to_owned(),
+                            )
+                        })?;
+                    let builder = pingora_rustls::WebPkiClientVerifier::builder_with_provider(
+                        Arc::clone(&roots_arc),
+                        provider,
+                    );
+                    let verifier = if verify_mode == DownstreamVerifyMode::On {
+                        builder.build()
+                    } else {
+                        builder.allow_unauthenticated().build()
+                    }
+                    .map_err(|e| {
+                        TlsCertError::InvalidSslPolicy(format!(
+                            "failed to build WebPkiClientVerifier: {e}"
+                        ))
+                    })?;
+                    client_cert_verifier = Some(verifier);
+                }
+                client_root_store = Some(roots_arc);
             }
         } else if matches!(
             verify_mode,
@@ -318,17 +380,12 @@ impl CompiledDownstreamSslPolicy {
         #[cfg(all(feature = "tls-rustls", not(feature = "tls-openssl")))]
         if matches!(
             verify_mode,
-            DownstreamVerifyMode::On
-                | DownstreamVerifyMode::Optional
-                | DownstreamVerifyMode::OptionalNoCa
-        ) {
-            // Dynamic per-SNI mTLS requires OpenSSL/BoringSSL `certificate_callback`; Rustls uses listener-wide verifiers.
-            if client_ca_fingerprint.is_none() && verify_mode != DownstreamVerifyMode::OptionalNoCa
-            {
-                return Err(TlsCertError::InvalidSslPolicy(
-                    "downstream mTLS requires ssl_client_certificate".to_owned(),
-                ));
-            }
+            DownstreamVerifyMode::On | DownstreamVerifyMode::Optional
+        ) && client_cert_verifier.is_none()
+        {
+            return Err(TlsCertError::InvalidSslPolicy(
+                "downstream mTLS requires ssl_client_certificate".to_owned(),
+            ));
         }
 
         Ok(Self {
@@ -337,10 +394,16 @@ impl CompiledDownstreamSslPolicy {
             client_ca_fingerprint,
             allow_tls12,
             allow_tls13,
+            prefer_server_ciphers: ssl_cfg.prefer_server_ciphers,
+            stapling: ssl_cfg.stapling,
             tls12_cipher_list,
             tls13_ciphersuites,
             #[cfg(feature = "tls-openssl")]
             client_ca_store,
+            #[cfg(all(feature = "tls-rustls", not(feature = "tls-openssl")))]
+            client_root_store,
+            #[cfg(all(feature = "tls-rustls", not(feature = "tls-openssl")))]
+            client_cert_verifier,
         })
     }
 }
@@ -363,6 +426,269 @@ fn split_cipher_config(raw: Option<&str>) -> (Option<String>, Option<String>) {
     (c12, c13)
 }
 
+/// Cached DER-encoded OCSP stapling response for a leaf certificate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OcspCacheEntry {
+    /// Raw DER-encoded `OCSPResponse` bytes.
+    pub der: Arc<[u8]>,
+    /// Unix timestamp in seconds when this response was fetched.
+    pub fetched_at_unix: i64,
+    /// Optional `nextUpdate` Unix timestamp parsed from `BasicOCSPResponse`.
+    pub next_update_unix: Option<i64>,
+}
+
+fn shared_ocsp_http_client() -> &'static reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(std::time::Duration::from_secs(5))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new())
+    })
+}
+
+fn current_unix_secs() -> i64 {
+    time::OffsetDateTime::now_utc().unix_timestamp()
+}
+
+/// Extracts `id-ad-ocsp` (`1.3.6.1.5.5.7.48.1`) responder URI(s) from the X.509 Authority
+/// Information Access extension via `x509-parser`.
+#[must_use]
+pub fn extract_ocsp_responder_urls(cert_der: &[u8]) -> Vec<String> {
+    let Ok((_, cert)) = x509_parser::parse_x509_certificate(cert_der) else {
+        return Vec::new();
+    };
+    let mut urls = Vec::new();
+    for ext in cert.extensions() {
+        if let x509_parser::extensions::ParsedExtension::AuthorityInfoAccess(aia) =
+            ext.parsed_extension()
+        {
+            for desc in &aia.accessdescs {
+                if desc.access_method.to_id_string() == "1.3.6.1.5.5.7.48.1"
+                    && let x509_parser::extensions::GeneralName::URI(uri) = desc.access_location
+                {
+                    let trimmed = uri.trim();
+                    if (trimmed.starts_with("http://") || trimmed.starts_with("https://"))
+                        && !urls.iter().any(|u| u == trimmed)
+                    {
+                        urls.push(trimmed.to_owned());
+                    }
+                }
+            }
+        }
+    }
+    urls
+}
+
+fn push_der_tlv(out: &mut Vec<u8>, tag: u8, value: &[u8]) {
+    out.push(tag);
+    let len = value.len();
+    if len < 128 {
+        out.push(len as u8);
+    } else if len <= 0xff {
+        out.push(0x81);
+        out.push(len as u8);
+    } else if len <= 0xffff {
+        out.push(0x82);
+        out.push((len >> 8) as u8);
+        out.push((len & 0xff) as u8);
+    } else {
+        out.push(0x83);
+        out.push((len >> 16) as u8);
+        out.push(((len >> 8) & 0xff) as u8);
+        out.push((len & 0xff) as u8);
+    }
+    out.extend_from_slice(value);
+}
+
+/// Builds a DER-encoded RFC 6960 `OCSPRequest` (`SHA-1` `CertID`) for `leaf_der` issued by `issuer_der`.
+pub fn build_ocsp_request_der(leaf_der: &[u8], issuer_der: &[u8]) -> Result<Vec<u8>, TlsCertError> {
+    let (_, leaf) = x509_parser::parse_x509_certificate(leaf_der)
+        .map_err(|e| TlsCertError::InvalidPem(format!("invalid leaf X.509 DER for OCSP: {e}")))?;
+    let (_, issuer) = x509_parser::parse_x509_certificate(issuer_der)
+        .map_err(|e| TlsCertError::InvalidPem(format!("invalid issuer X.509 DER for OCSP: {e}")))?;
+
+    let mut name_hasher = Sha1::new();
+    Sha1Digest::update(&mut name_hasher, issuer.subject().as_raw());
+    let issuer_name_hash: [u8; 20] = Sha1Digest::finalize(name_hasher).into();
+
+    let mut key_hasher = Sha1::new();
+    Sha1Digest::update(
+        &mut key_hasher,
+        issuer.public_key().subject_public_key.data.as_ref(),
+    );
+    let issuer_key_hash: [u8; 20] = Sha1Digest::finalize(key_hasher).into();
+
+    let raw_serial = leaf.raw_serial();
+    let mut serial_val = Vec::with_capacity(raw_serial.len() + 1);
+    if raw_serial.is_empty() {
+        serial_val.push(0x00);
+    } else {
+        if raw_serial.first().is_some_and(|&b| (b & 0x80) != 0) {
+            serial_val.push(0x00);
+        }
+        serial_val.extend_from_slice(raw_serial);
+    }
+
+    // SHA-1 AlgorithmIdentifier (1.3.14.3.2.26 + NULL)
+    const SHA1_ALG_ID: &[u8] = &[
+        0x30, 0x09, 0x06, 0x05, 0x2b, 0x0e, 0x03, 0x02, 0x1a, 0x05, 0x00,
+    ];
+
+    let mut cert_id_inner = Vec::with_capacity(64 + serial_val.len());
+    cert_id_inner.extend_from_slice(SHA1_ALG_ID);
+    push_der_tlv(&mut cert_id_inner, 0x04, &issuer_name_hash);
+    push_der_tlv(&mut cert_id_inner, 0x04, &issuer_key_hash);
+    push_der_tlv(&mut cert_id_inner, 0x02, &serial_val);
+
+    let mut cert_id = Vec::with_capacity(cert_id_inner.len() + 4);
+    push_der_tlv(&mut cert_id, 0x30, &cert_id_inner);
+
+    let mut single_req = Vec::with_capacity(cert_id.len() + 4);
+    push_der_tlv(&mut single_req, 0x30, &cert_id);
+
+    let mut req_list = Vec::with_capacity(single_req.len() + 4);
+    push_der_tlv(&mut req_list, 0x30, &single_req);
+
+    let mut tbs_req = Vec::with_capacity(req_list.len() + 4);
+    push_der_tlv(&mut tbs_req, 0x30, &req_list);
+
+    let mut ocsp_req = Vec::with_capacity(tbs_req.len() + 4);
+    push_der_tlv(&mut ocsp_req, 0x30, &tbs_req);
+    Ok(ocsp_req)
+}
+
+fn read_der_tlv(slice: &[u8]) -> Option<(u8, &[u8], &[u8])> {
+    let (&tag, rest) = slice.split_first()?;
+    let (&len_byte, after_len) = rest.split_first()?;
+    let (len, body_start) = if (len_byte & 0x80) == 0 {
+        (usize::from(len_byte), after_len)
+    } else {
+        let num_octets = usize::from(len_byte & 0x7f);
+        if num_octets == 0 || num_octets > 4 {
+            return None;
+        }
+        let octets = after_len.get(..num_octets)?;
+        let mut len_acc = 0_usize;
+        for &b in octets {
+            len_acc = (len_acc << 8) | usize::from(b);
+        }
+        (len_acc, after_len.get(num_octets..)?)
+    };
+    let val = body_start.get(..len)?;
+    let rem = body_start.get(len..)?;
+    Some((tag, val, rem))
+}
+
+/// Validates a DER-encoded RFC 6960 `OCSPResponse` (`responseStatus == successful (0)` and
+/// `ResponseBytes` present) without blocking or requiring OpenSSL.
+pub fn validate_ocsp_response_der(der: &[u8]) -> Result<Option<i64>, TlsCertError> {
+    let (tag, outer_val, outer_rem) = read_der_tlv(der)
+        .ok_or_else(|| TlsCertError::InvalidPem("malformed OCSPResponse DER".to_owned()))?;
+    if tag != 0x30 || !outer_rem.is_empty() {
+        return Err(TlsCertError::InvalidPem(
+            "OCSPResponse must be a single DER SEQUENCE".to_owned(),
+        ));
+    }
+    let (status_tag, status_val, after_status) = read_der_tlv(outer_val)
+        .ok_or_else(|| TlsCertError::InvalidPem("missing OCSPResponseStatus".to_owned()))?;
+    if status_tag != 0x0a || status_val != [0x00] {
+        return Err(TlsCertError::InvalidPem(
+            "OCSPResponseStatus is not successful (0)".to_owned(),
+        ));
+    }
+    let (rb_ctx_tag, rb_ctx_val, _) = read_der_tlv(after_status)
+        .ok_or_else(|| TlsCertError::InvalidPem("OCSPResponse missing responseBytes".to_owned()))?;
+    if rb_ctx_tag != 0xa0 {
+        return Err(TlsCertError::InvalidPem(
+            "OCSPResponse invalid responseBytes tag".to_owned(),
+        ));
+    }
+    let (rb_seq_tag, rb_seq_val, _) = read_der_tlv(rb_ctx_val).ok_or_else(|| {
+        TlsCertError::InvalidPem("OCSPResponse malformed responseBytes".to_owned())
+    })?;
+    if rb_seq_tag != 0x30 {
+        return Err(TlsCertError::InvalidPem(
+            "OCSPResponse responseBytes must be SEQUENCE".to_owned(),
+        ));
+    }
+    let (oid_tag, oid_val, after_oid) = read_der_tlv(rb_seq_val).ok_or_else(|| {
+        TlsCertError::InvalidPem("OCSPResponse missing responseType OID".to_owned())
+    })?;
+    // id-pkix-ocsp-basic = 1.3.6.1.5.5.7.48.1.1 -> 2b 06 01 05 05 07 30 01 01
+    if oid_tag != 0x06 || oid_val != [0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x30, 0x01, 0x01] {
+        return Err(TlsCertError::InvalidPem(
+            "unsupported OCSP responseType OID".to_owned(),
+        ));
+    }
+    let (resp_oct_tag, resp_oct_val, _) = read_der_tlv(after_oid).ok_or_else(|| {
+        TlsCertError::InvalidPem("OCSPResponse missing response OCTET STRING".to_owned())
+    })?;
+    if resp_oct_tag != 0x04 || resp_oct_val.is_empty() {
+        return Err(TlsCertError::InvalidPem(
+            "OCSPResponse response must be non-empty OCTET STRING".to_owned(),
+        ));
+    }
+
+    #[cfg(feature = "tls-openssl")]
+    {
+        let parsed = openssl::ocsp::OcspResponse::from_der(der).map_err(|e| {
+            TlsCertError::InvalidPem(format!("OpenSSL rejected OCSPResponse DER: {e}"))
+        })?;
+        if parsed.status() != openssl::ocsp::OcspResponseStatus::SUCCESSFUL {
+            return Err(TlsCertError::InvalidPem(
+                "OCSPResponseStatus is not SUCCESSFUL".to_owned(),
+            ));
+        }
+    }
+
+    Ok(None)
+}
+
+/// Fetches and validates a DER OCSP response asynchronously from `url` via `reqwest::Client`.
+pub async fn fetch_ocsp_response_async(
+    client: &reqwest::Client,
+    url: &str,
+    request_der: &[u8],
+) -> Result<(Vec<u8>, Option<i64>), TlsCertError> {
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
+        return Err(TlsCertError::InvalidSslPolicy(format!(
+            "unsupported OCSP responder scheme in '{url}'"
+        )));
+    }
+    let resp = client
+        .post(url)
+        .header("content-type", "application/ocsp-request")
+        .header("accept", "application/ocsp-response")
+        .body(request_der.to_vec())
+        .timeout(std::time::Duration::from_secs(5))
+        .send()
+        .await
+        .map_err(|e| TlsCertError::Io {
+            path: url.to_owned(),
+            message: e.to_string(),
+        })?;
+    if !resp.status().is_success() {
+        return Err(TlsCertError::Io {
+            path: url.to_owned(),
+            message: format!("OCSP responder returned HTTP {}", resp.status()),
+        });
+    }
+    let bytes = resp.bytes().await.map_err(|e| TlsCertError::Io {
+        path: url.to_owned(),
+        message: e.to_string(),
+    })?;
+    if bytes.is_empty() || bytes.len() > 65_536 {
+        return Err(TlsCertError::InvalidPem(
+            "OCSP response body empty or exceeds 64 KiB limit".to_owned(),
+        ));
+    }
+    let next_update = validate_ocsp_response_der(&bytes)?;
+    Ok((bytes.to_vec(), next_update))
+}
+
 /// Pre-compiled X.509 certificate chain and private key ready for lock-free TLS handshakes.
 #[derive(Clone)]
 pub struct CompiledCert {
@@ -380,6 +706,16 @@ pub struct CompiledCert {
     pub verify_client_policy: Option<String>,
     /// Pre-compiled downstream mTLS, TLS version, and cipher suite policy (`NGN-SEC-002`).
     pub ssl_policy: CompiledDownstreamSslPolicy,
+    /// Leaf certificate DER bytes (public material used for AIA/OCSP request construction).
+    pub(crate) leaf_der: Vec<u8>,
+    /// First intermediate/issuer certificate DER bytes, if provided in the chain.
+    pub(crate) issuer_der: Option<Vec<u8>>,
+    /// OCSP responder URLs extracted from leaf X.509 AIA extension.
+    pub(crate) ocsp_responder_urls: Vec<String>,
+    /// Lock-free cached DER OCSP response updated asynchronously in the background.
+    pub(crate) ocsp_response: Arc<ArcSwap<Option<OcspCacheEntry>>>,
+    /// Rate-limiter timestamp (Unix seconds) for background OCSP refresh attempts.
+    pub(crate) ocsp_last_attempt_unix: Arc<AtomicI64>,
     #[cfg(feature = "tls-openssl")]
     pub(crate) leaf: openssl::x509::X509,
     #[cfg(feature = "tls-openssl")]
@@ -387,7 +723,7 @@ pub struct CompiledCert {
     #[cfg(feature = "tls-openssl")]
     pub(crate) pkey: openssl::pkey::PKey<openssl::pkey::Private>,
     #[cfg(all(feature = "tls-rustls", not(feature = "tls-openssl")))]
-    pub(crate) certified_key: Arc<pingora_rustls::sign::CertifiedKey>,
+    pub(crate) certified_key: Arc<ArcSwap<pingora_rustls::sign::CertifiedKey>>,
     /// Raw public certificate chain PEM bytes retained when compiled without OpenSSL.
     #[cfg(not(feature = "tls-openssl"))]
     pub fullchain_pem: Vec<u8>,
@@ -408,12 +744,127 @@ impl std::fmt::Debug for CompiledCert {
 
 impl CompiledCert {
     /// Attaches a pre-compiled [`CompiledDownstreamSslPolicy`] (`ssl_verify_client`, `ssl_client_certificate`,
-    /// `ssl_protocols`, `ssl_ciphers`) to this certificate.
+    /// `ssl_protocols`, `ssl_ciphers`, `ssl_prefer_server_ciphers`, `ssl_stapling`) to this certificate.
     #[must_use]
     pub fn with_ssl_policy(mut self, policy: CompiledDownstreamSslPolicy) -> Self {
         self.verify_client_policy = Some(policy.verify_mode.as_str().to_owned());
         self.ssl_policy = policy;
+        if self.ssl_policy.stapling {
+            self.spawn_ocsp_refresh_if_needed();
+        }
         self
+    }
+
+    /// Returns the OCSP responder URLs extracted from this certificate's AIA extension.
+    #[must_use]
+    pub fn ocsp_responder_urls(&self) -> &[String] {
+        &self.ocsp_responder_urls
+    }
+
+    /// Returns cached OCSP DER bytes in $O(1)$ lock-free time if present and unexpired.
+    #[must_use]
+    pub fn cached_ocsp_der(&self) -> Option<Arc<[u8]>> {
+        let guard = self.ocsp_response.load();
+        let entry = guard.as_ref().as_ref()?;
+        let now = current_unix_secs();
+        if let Some(next_up) = entry.next_update_unix
+            && now >= next_up
+        {
+            return None;
+        }
+        Some(Arc::clone(&entry.der))
+    }
+
+    /// Stores validated DER OCSP bytes into the lock-free cache and updates Rustls `CertifiedKey::ocsp`.
+    pub fn set_cached_ocsp(&self, der: Vec<u8>, next_update_unix: Option<i64>) {
+        let entry = OcspCacheEntry {
+            der: Arc::from(der.as_slice()),
+            fetched_at_unix: current_unix_secs(),
+            next_update_unix,
+        };
+        self.ocsp_response.store(Arc::new(Some(entry)));
+        #[cfg(all(feature = "tls-rustls", not(feature = "tls-openssl")))]
+        {
+            let cur = self.certified_key.load();
+            let mut next_ck = (**cur).clone();
+            next_ck.ocsp = Some(der);
+            self.certified_key.store(Arc::new(next_ck));
+        }
+    }
+
+    /// Asynchronously fetches a fresh OCSP stapling response from the certificate's AIA responder
+    /// using `client` and updates the lock-free cache.
+    pub async fn refresh_ocsp_async(&self, client: &reqwest::Client) -> Result<bool, TlsCertError> {
+        if !self.ssl_policy.stapling || self.ocsp_responder_urls.is_empty() {
+            return Ok(false);
+        }
+        let Some(ref issuer_der) = self.issuer_der else {
+            return Ok(false);
+        };
+        let req_der = build_ocsp_request_der(&self.leaf_der, issuer_der)?;
+        let mut last_err = None;
+        for url in &self.ocsp_responder_urls {
+            match fetch_ocsp_response_async(client, url, &req_der).await {
+                Ok((der, next_update)) => {
+                    self.set_cached_ocsp(der, next_update);
+                    return Ok(true);
+                }
+                Err(err) => {
+                    last_err = Some(err);
+                }
+            }
+        }
+        if let Some(err) = last_err {
+            Err(err)
+        } else {
+            Ok(false)
+        }
+    }
+
+    /// Triggers a non-blocking background OCSP fetch via Tokio when `ssl_stapling on;` is enabled
+    /// and the cached response is missing or due for refresh (rate-limited to once per 60s).
+    pub fn spawn_ocsp_refresh_if_needed(&self) {
+        if !self.ssl_policy.stapling
+            || self.ocsp_responder_urls.is_empty()
+            || self.issuer_der.is_none()
+        {
+            return;
+        }
+        let now = current_unix_secs();
+        let needs_refresh = {
+            let guard = self.ocsp_response.load();
+            match guard.as_ref() {
+                None => true,
+                Some(entry) => {
+                    let expired = entry.next_update_unix.is_some_and(|exp| now + 3600 >= exp);
+                    let stale = now.saturating_sub(entry.fetched_at_unix) >= 3600;
+                    expired || stale
+                }
+            }
+        };
+        if !needs_refresh {
+            return;
+        }
+        let prev = self.ocsp_last_attempt_unix.load(Ordering::Acquire);
+        if prev != 0 && now.saturating_sub(prev) < 60 {
+            return;
+        }
+        if self
+            .ocsp_last_attempt_unix
+            .compare_exchange(prev, now.max(1), Ordering::AcqRel, Ordering::Relaxed)
+            .is_err()
+        {
+            return;
+        }
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let cert = self.clone();
+        handle.spawn(async move {
+            if let Err(err) = cert.refresh_ocsp_async(shared_ocsp_http_client()).await {
+                tracing::debug!(error = %err, domains = ?cert.domains, "background OCSP refresh failed");
+            }
+        });
     }
 
     /// Parses a PEM certificate chain and private key synchronously, verifying key-pair match and
@@ -482,6 +933,9 @@ impl CompiledCert {
             let issuer = extract_x509_name_summary(leaf.issuer_name());
             let not_after = leaf.not_after().to_string();
             let not_after_unix = compute_not_after_unix(&leaf);
+            let leaf_der = leaf.to_der().unwrap_or_default();
+            let issuer_der = intermediates.first().and_then(|c| c.to_der().ok());
+            let ocsp_responder_urls = extract_ocsp_responder_urls(&leaf_der);
 
             Ok(Self {
                 domains,
@@ -491,6 +945,11 @@ impl CompiledCert {
                 source,
                 verify_client_policy,
                 ssl_policy,
+                leaf_der,
+                issuer_der,
+                ocsp_responder_urls,
+                ocsp_response: Arc::new(ArcSwap::from_pointee(None)),
+                ocsp_last_attempt_unix: Arc::new(AtomicI64::new(0)),
                 leaf,
                 intermediates,
                 pkey,
@@ -501,9 +960,8 @@ impl CompiledCert {
         {
             pingora_rustls::install_default_crypto_provider();
             let cert_ders = parse_pem_blocks(fullchain_pem, "CERTIFICATE")?;
-            if cert_ders.is_empty() {
-                return Err(TlsCertError::EmptyChain);
-            }
+            let leaf_der = cert_ders.first().cloned().ok_or(TlsCertError::EmptyChain)?;
+            let issuer_der = cert_ders.get(1).cloned();
             let certs: Vec<pingora_rustls::CertificateDer<'static>> = cert_ders
                 .into_iter()
                 .map(pingora_rustls::CertificateDer::from)
@@ -521,60 +979,52 @@ impl CompiledCert {
                 .keys_match()
                 .map_err(|_| TlsCertError::KeyMismatch)?;
 
-            let mut domains = Vec::new();
-            for raw in explicit_domains {
-                let norm = normalize_sni_host(raw);
-                if norm == "*" {
-                    if source == CertSource::Api {
-                        return Err(TlsCertError::DomainMismatch(raw.clone()));
-                    }
-                    continue;
-                }
-                if !norm.is_empty()
-                    && norm != "_"
-                    && !norm.starts_with('~')
-                    && !domains.contains(&norm)
-                {
-                    domains.push(norm);
-                }
-            }
+            let meta = extract_x509_metadata_from_der(&leaf_der)?;
+            let domains = merge_and_verify_domains(&meta.domains, explicit_domains, source)?;
 
             Ok(Self {
                 domains,
-                issuer: "unknown".to_owned(),
-                not_after: "unknown".to_owned(),
-                not_after_unix: None,
+                issuer: meta.issuer,
+                not_after: meta.not_after,
+                not_after_unix: meta.not_after_unix,
                 source,
                 verify_client_policy,
                 ssl_policy,
-                certified_key: Arc::new(certified_key),
+                leaf_der,
+                issuer_der,
+                ocsp_responder_urls: meta.ocsp_responder_urls,
+                ocsp_response: Arc::new(ArcSwap::from_pointee(None)),
+                ocsp_last_attempt_unix: Arc::new(AtomicI64::new(0)),
+                certified_key: Arc::new(ArcSwap::from_pointee(certified_key)),
                 fullchain_pem: fullchain_pem.to_vec(),
             })
         }
 
         #[cfg(not(any(feature = "tls-openssl", feature = "tls-rustls")))]
         {
-            if !fullchain_pem.windows(11).any(|w| w == b"-----BEGIN ") {
-                return Err(TlsCertError::EmptyChain);
-            }
+            let cert_ders = parse_pem_blocks(fullchain_pem, "CERTIFICATE")?;
+            let leaf_der = cert_ders.first().cloned().ok_or(TlsCertError::EmptyChain)?;
+            let issuer_der = cert_ders.get(1).cloned();
             if !privkey_pem.windows(11).any(|w| w == b"-----BEGIN ") {
                 return Err(TlsCertError::InvalidPem(
                     "missing PEM private key header".to_owned(),
                 ));
             }
-            let domains = explicit_domains
-                .iter()
-                .map(|d| normalize_sni_host(d))
-                .filter(|d| !d.is_empty() && d != "*" && d != "_")
-                .collect();
+            let meta = extract_x509_metadata_from_der(&leaf_der)?;
+            let domains = merge_and_verify_domains(&meta.domains, explicit_domains, source)?;
             Ok(Self {
                 domains,
-                issuer: "unknown".to_owned(),
-                not_after: "unknown".to_owned(),
-                not_after_unix: None,
+                issuer: meta.issuer,
+                not_after: meta.not_after,
+                not_after_unix: meta.not_after_unix,
                 source,
                 verify_client_policy,
                 ssl_policy,
+                leaf_der,
+                issuer_der,
+                ocsp_responder_urls: meta.ocsp_responder_urls,
+                ocsp_response: Arc::new(ArcSwap::from_pointee(None)),
+                ocsp_last_attempt_unix: Arc::new(AtomicI64::new(0)),
                 fullchain_pem: fullchain_pem.to_vec(),
             })
         }
@@ -664,7 +1114,6 @@ impl CompiledCert {
 }
 
 /// Validates and merges explicit domain hints against leaf X.509 SANs / Subject CN (`NGN-SEC-037`).
-#[cfg(feature = "tls-openssl")]
 fn merge_and_verify_domains(
     cert_domains: &[String],
     explicit_domains: &[String],
@@ -732,7 +1181,64 @@ pub fn cert_covers_domain(cert_domains: &[String], candidate: &str) -> bool {
     false
 }
 
-#[cfg(all(feature = "tls-rustls", not(feature = "tls-openssl")))]
+#[cfg(not(feature = "tls-openssl"))]
+struct ParsedX509Metadata {
+    domains: Vec<String>,
+    issuer: String,
+    not_after: String,
+    not_after_unix: Option<i64>,
+    ocsp_responder_urls: Vec<String>,
+}
+
+#[cfg(not(feature = "tls-openssl"))]
+fn extract_x509_metadata_from_der(leaf_der: &[u8]) -> Result<ParsedX509Metadata, TlsCertError> {
+    let (_, cert) = x509_parser::parse_x509_certificate(leaf_der)
+        .map_err(|e| TlsCertError::InvalidPem(format!("invalid leaf X.509 certificate: {e}")))?;
+
+    let mut domains = Vec::new();
+    if let Ok(Some(san)) = cert.subject_alternative_name() {
+        for name in &san.value.general_names {
+            if let x509_parser::extensions::GeneralName::DNSName(dns) = name {
+                let lower = normalize_sni_host(dns);
+                if !lower.is_empty() && lower != "*" && !domains.contains(&lower) {
+                    domains.push(lower);
+                }
+            }
+        }
+    }
+    if domains.is_empty() {
+        for cn in cert.subject().iter_common_name() {
+            if let Ok(text) = cn.as_str() {
+                let lower = normalize_sni_host(text);
+                if !lower.is_empty() && lower != "*" && !domains.contains(&lower) {
+                    domains.push(lower);
+                }
+            }
+        }
+    }
+
+    let issuer = cert
+        .issuer()
+        .iter_common_name()
+        .chain(cert.issuer().iter_organization())
+        .find_map(|attr| attr.as_str().ok().map(str::to_owned))
+        .unwrap_or_else(|| "unknown".to_owned());
+
+    let not_after_ts = cert.validity().not_after;
+    let not_after = not_after_ts.to_string();
+    let not_after_unix = Some(not_after_ts.timestamp());
+    let ocsp_responder_urls = extract_ocsp_responder_urls(leaf_der);
+
+    Ok(ParsedX509Metadata {
+        domains,
+        issuer,
+        not_after,
+        not_after_unix,
+        ocsp_responder_urls,
+    })
+}
+
+#[cfg(not(feature = "tls-openssl"))]
 fn parse_pem_blocks(pem: &[u8], expected_label: &str) -> Result<Vec<Vec<u8>>, TlsCertError> {
     use base64::Engine as _;
     let text = std::str::from_utf8(pem)
@@ -935,6 +1441,9 @@ impl CertStore {
 
     /// Inserts a compiled certificate globally (`exact` and `*.parent` wildcards).
     pub fn insert(&mut self, cert: Arc<CompiledCert>, is_default: bool) {
+        if cert.ssl_policy.stapling {
+            cert.spawn_ocsp_refresh_if_needed();
+        }
         self.global.insert(&cert, is_default);
         // Propagate dynamically uploaded API / ACME certs into existing listener scopes as exact/wildcard matches.
         if matches!(cert.source, CertSource::Api | CertSource::Acme) {
@@ -952,6 +1461,9 @@ impl CertStore {
         cert: Arc<CompiledCert>,
         reject_unknown_sni: bool,
     ) {
+        if cert.ssl_policy.stapling {
+            cert.spawn_ocsp_refresh_if_needed();
+        }
         let any_default = listeners.iter().any(|(_, is_def)| *is_def);
         self.global.insert(&cert, any_default);
         for (addr, is_def) in listeners {
@@ -994,6 +1506,108 @@ impl CertStore {
         let mut next = self.clone();
         next.insert(cert, is_default);
         next
+    }
+
+    /// Compiles a renewed/uploaded PEM certificate pair and upserts it into a cloned [`CertStore`]
+    /// while preserving the existing vhost's [`CompiledDownstreamSslPolicy`] (mTLS, protocols,
+    /// ciphers, `ssl_prefer_server_ciphers`, `ssl_stapling`).
+    pub fn upsert_pem_preserving_policy(
+        &self,
+        fullchain_pem: &[u8],
+        privkey_pem: &[u8],
+        source: CertSource,
+        explicit_domains: &[String],
+        is_default: bool,
+    ) -> Result<Self, TlsCertError> {
+        let mut compiled = CompiledCert::from_pem_bytes(
+            fullchain_pem,
+            privkey_pem,
+            source,
+            explicit_domains,
+            None,
+        )?;
+
+        let mut matched_policy: Option<CompiledDownstreamSslPolicy> = None;
+        for dom in &compiled.domains {
+            if let Some(existing) = self.global.resolve_explicit_host(Some(dom)) {
+                matched_policy = Some(existing.ssl_policy.clone());
+                break;
+            }
+        }
+        if matched_policy.is_none() {
+            'listener_loop: for scope in self.per_listener.values() {
+                for dom in &compiled.domains {
+                    if let Some(existing) = scope.resolve_explicit_host(Some(dom)) {
+                        matched_policy = Some(existing.ssl_policy.clone());
+                        break 'listener_loop;
+                    }
+                }
+            }
+        }
+        if matched_policy.is_none()
+            && let Some(existing) = self.certs.iter().find(|c| {
+                c.domains
+                    .iter()
+                    .any(|d| compiled.domains.iter().any(|cd| cd == d))
+            })
+        {
+            matched_policy = Some(existing.ssl_policy.clone());
+        }
+        if matched_policy.is_none()
+            && is_default
+            && let Some(ref def) = self.global.default_cert
+        {
+            matched_policy = Some(def.ssl_policy.clone());
+        }
+
+        if let Some(policy) = matched_policy {
+            compiled = compiled.with_ssl_policy(policy);
+        }
+
+        let arc_cert = Arc::new(compiled);
+        let mut next = self.clone();
+        next.certs.retain(|c| c.domains != arc_cert.domains);
+        if next.global.default_cert.as_ref().is_some_and(|dc| {
+            dc.domains
+                .iter()
+                .any(|d| arc_cert.domains.iter().any(|nd| nd == d))
+        }) {
+            next.global.default_cert = Some(Arc::clone(&arc_cert));
+        }
+        for scope in next.per_listener.values_mut() {
+            if scope.default_cert.as_ref().is_some_and(|dc| {
+                dc.domains
+                    .iter()
+                    .any(|d| arc_cert.domains.iter().any(|nd| nd == d))
+            }) {
+                scope.default_cert = Some(Arc::clone(&arc_cert));
+            }
+        }
+        next.insert(arc_cert, is_default);
+        Ok(next)
+    }
+
+    #[cfg(any(feature = "tls-openssl", feature = "tls-rustls"))]
+    fn certs_for_listener(&self, listener_key: Option<&str>) -> Vec<Arc<CompiledCert>> {
+        if let Some(lk) = listener_key
+            && let Some(scope) = self.per_listener.get(lk)
+        {
+            let mut out: Vec<Arc<CompiledCert>> = Vec::new();
+            for c in scope
+                .exact
+                .values()
+                .chain(scope.wildcards.values())
+                .chain(scope.default_cert.iter())
+            {
+                if !out.iter().any(|existing| Arc::ptr_eq(existing, c)) {
+                    out.push(Arc::clone(c));
+                }
+            }
+            if !out.is_empty() {
+                return out;
+            }
+        }
+        self.certs.clone()
     }
 
     /// Returns a cloned [`CertStore`] with an ephemeral `acme-tls/1` validation certificate registered.
@@ -1078,6 +1692,17 @@ impl CertStore {
     }
 }
 
+/// Refreshes cached OCSP stapling responses across all certificates in `store` with `ssl_stapling on;`.
+pub async fn refresh_ocsp_for_store(store: &CertStore, client: &reqwest::Client) -> usize {
+    let mut updated = 0_usize;
+    for cert in &store.certs {
+        if cert.ssl_policy.stapling && matches!(cert.refresh_ocsp_async(client).await, Ok(true)) {
+            updated = updated.saturating_add(1);
+        }
+    }
+    updated
+}
+
 /// Per-connection TLS handshake metadata attached to Pingora's `SslDigest.extension`
 /// for downstream variable resolution (`$ssl_*`) and `421 Misdirected Request` checks.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1104,6 +1729,8 @@ pub struct TlsConnectionMeta {
     pub client_i_dn: String,
     /// `$ssl_client_serial` uppercase hex serial number of client certificate.
     pub client_serial: String,
+    /// `$ssl_client_fingerprint` lowercase SHA-1 hex digest of presented client certificate.
+    pub client_fingerprint: String,
 }
 
 impl Default for TlsConnectionMeta {
@@ -1120,6 +1747,7 @@ impl Default for TlsConnectionMeta {
             client_s_dn: String::new(),
             client_i_dn: String::new(),
             client_serial: String::new(),
+            client_fingerprint: String::new(),
         }
     }
 }
@@ -1320,7 +1948,7 @@ impl pingora_core::listeners::TlsAccept for NginoraTlsAccept {
             .map_or_else(|| "unknown".to_owned(), |c| c.name().to_owned());
         let session_reused = ssl.session_reused();
 
-        let (client_verify, client_s_dn, client_i_dn, client_serial) =
+        let (client_verify, client_s_dn, client_i_dn, client_serial, client_fingerprint) =
             if let Some(peer_cert) = ssl.peer_certificate() {
                 let verify_res = ssl.verify_result();
                 let status = if verify_res == openssl::x509::X509VerifyResult::OK {
@@ -1328,15 +1956,21 @@ impl pingora_core::listeners::TlsAccept for NginoraTlsAccept {
                 } else {
                     format!("FAILED:{}", verify_res.error_string())
                 };
+                let fp = peer_cert
+                    .digest(openssl::hash::MessageDigest::sha1())
+                    .map(|d| hex::encode(d.as_ref()))
+                    .unwrap_or_default();
                 (
                     status,
                     format_x509_dn_rfc2253(peer_cert.subject_name()),
                     format_x509_dn_rfc2253(peer_cert.issuer_name()),
                     format_x509_serial_hex(&peer_cert),
+                    fp,
                 )
             } else {
                 (
                     "NONE".to_owned(),
+                    String::new(),
                     String::new(),
                     String::new(),
                     String::new(),
@@ -1355,8 +1989,59 @@ impl pingora_core::listeners::TlsAccept for NginoraTlsAccept {
             client_s_dn,
             client_i_dn,
             client_serial,
+            client_fingerprint,
         }))
     }
+}
+
+#[cfg(all(feature = "tls-rustls", not(feature = "tls-openssl")))]
+fn format_x509_name_rfc2253_parser(name: &x509_parser::x509::X509Name<'_>) -> String {
+    let mut parts = Vec::new();
+    let reg = x509_parser::objects::oid_registry();
+    for rdn in name.iter_rdn() {
+        for attr in rdn.iter() {
+            let label = x509_parser::objects::oid2abbrev(attr.attr_type(), reg).unwrap_or("OID");
+            if let Ok(val) = attr.as_str() {
+                parts.push(format!("{label}={val}"));
+            }
+        }
+    }
+    parts.reverse();
+    parts.join(",")
+}
+
+#[cfg(all(feature = "tls-rustls", not(feature = "tls-openssl")))]
+fn format_raw_serial_hex(raw: &[u8]) -> String {
+    let trimmed: Vec<u8> = raw.iter().copied().skip_while(|&b| b == 0).collect();
+    if trimmed.is_empty() {
+        "00".to_owned()
+    } else {
+        hex::encode_upper(trimmed)
+    }
+}
+
+#[cfg(all(feature = "tls-rustls", not(feature = "tls-openssl")))]
+fn extract_peer_x509_meta_der(peer_der: &[u8]) -> (String, String, String) {
+    let Ok((_, cert)) = x509_parser::parse_x509_certificate(peer_der) else {
+        return (String::new(), String::new(), String::new());
+    };
+    (
+        format_x509_name_rfc2253_parser(cert.subject()),
+        format_x509_name_rfc2253_parser(cert.issuer()),
+        format_raw_serial_hex(cert.raw_serial()),
+    )
+}
+
+#[cfg(all(feature = "tls-rustls", not(feature = "tls-openssl")))]
+fn is_tls13_cipher_suite(cs: rustls::CipherSuite) -> bool {
+    matches!(
+        cs,
+        rustls::CipherSuite::TLS13_AES_128_GCM_SHA256
+            | rustls::CipherSuite::TLS13_AES_256_GCM_SHA384
+            | rustls::CipherSuite::TLS13_CHACHA20_POLY1305_SHA256
+            | rustls::CipherSuite::TLS13_AES_128_CCM_SHA256
+            | rustls::CipherSuite::TLS13_AES_128_CCM_8_SHA256
+    )
 }
 
 #[cfg(all(feature = "tls-rustls", not(feature = "tls-openssl")))]
@@ -1392,11 +2077,161 @@ impl pingora_rustls::ResolvesServerCert for RustlsDynamicCertResolver {
             let host = sni?;
             return store
                 .resolve_alpn_challenge(host)
-                .map(|c| Arc::clone(&c.certified_key));
+                .map(|c| c.certified_key.load_full());
         }
+        let cert = store.resolve_sni_for_listener(self.listener_key.as_deref(), sni)?;
+
+        // Enforce per-vhost `ssl_protocols` against offered cipher suites when mixed versions exist.
+        let client_offers_tls13 = client_hello
+            .cipher_suites()
+            .iter()
+            .any(|&cs| is_tls13_cipher_suite(cs));
+        let client_offers_tls12 = client_hello
+            .cipher_suites()
+            .iter()
+            .any(|&cs| !is_tls13_cipher_suite(cs));
+        if (!cert.ssl_policy.allow_tls12 && !client_offers_tls13)
+            || (!cert.ssl_policy.allow_tls13 && !client_offers_tls12)
+        {
+            return None;
+        }
+
+        if cert.ssl_policy.stapling && cert.cached_ocsp_der().is_none() {
+            cert.spawn_ocsp_refresh_if_needed();
+        }
+        Some(cert.certified_key.load_full())
+    }
+}
+
+#[cfg(all(feature = "tls-rustls", not(feature = "tls-openssl")))]
+#[derive(Debug)]
+struct RustlsDynamicClientCertVerifier {
+    cert_store: Arc<ArcSwap<CertStore>>,
+    listener_key: Option<String>,
+    root_subjects: Vec<rustls::DistinguishedName>,
+}
+
+#[cfg(all(feature = "tls-rustls", not(feature = "tls-openssl")))]
+impl RustlsDynamicClientCertVerifier {
+    fn new(cert_store: Arc<ArcSwap<CertStore>>, listener_key: Option<String>) -> Self {
+        let mut root_subjects = Vec::new();
+        {
+            let store = cert_store.load();
+            for cert in store.certs_for_listener(listener_key.as_deref()) {
+                if let Some(ref roots) = cert.ssl_policy.client_root_store {
+                    root_subjects.extend(roots.subjects());
+                }
+            }
+        }
+        Self {
+            cert_store,
+            listener_key,
+            root_subjects,
+        }
+    }
+}
+
+#[cfg(all(feature = "tls-rustls", not(feature = "tls-openssl")))]
+impl pingora_rustls::ClientCertVerifier for RustlsDynamicClientCertVerifier {
+    fn offer_client_auth(&self) -> bool {
+        let store = self.cert_store.load();
         store
-            .resolve_sni_for_listener(self.listener_key.as_deref(), sni)
-            .map(|c| Arc::clone(&c.certified_key))
+            .certs_for_listener(self.listener_key.as_deref())
+            .into_iter()
+            .any(|c| c.ssl_policy.verify_mode != DownstreamVerifyMode::Off)
+    }
+
+    fn client_auth_mandatory(&self) -> bool {
+        let store = self.cert_store.load();
+        let certs = store.certs_for_listener(self.listener_key.as_deref());
+        let has_on = certs
+            .iter()
+            .any(|c| c.ssl_policy.verify_mode == DownstreamVerifyMode::On);
+        let has_non_on = certs
+            .iter()
+            .any(|c| c.ssl_policy.verify_mode != DownstreamVerifyMode::On);
+        has_on && !has_non_on
+    }
+
+    fn root_hint_subjects(&self) -> &[rustls::DistinguishedName] {
+        &self.root_subjects
+    }
+
+    fn verify_client_cert(
+        &self,
+        end_entity: &pingora_rustls::CertificateDer<'_>,
+        intermediates: &[pingora_rustls::CertificateDer<'_>],
+        now: pingora_rustls::UnixTime,
+    ) -> Result<pingora_rustls::ClientCertVerified, pingora_rustls::RusTlsError> {
+        let store = self.cert_store.load();
+        let certs = store.certs_for_listener(self.listener_key.as_deref());
+        if certs
+            .iter()
+            .any(|c| c.ssl_policy.verify_mode == DownstreamVerifyMode::OptionalNoCa)
+        {
+            return Ok(pingora_rustls::ClientCertVerified::assertion());
+        }
+        let mut last_err = None;
+        for cert in &certs {
+            if matches!(
+                cert.ssl_policy.verify_mode,
+                DownstreamVerifyMode::On | DownstreamVerifyMode::Optional
+            ) && let Some(ref verifier) = cert.ssl_policy.client_cert_verifier
+            {
+                match verifier.verify_client_cert(end_entity, intermediates, now) {
+                    Ok(verified) => return Ok(verified),
+                    Err(e) => last_err = Some(e),
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| {
+            pingora_rustls::RusTlsError::General(
+                "client certificate rejected by mTLS policy".to_owned(),
+            )
+        }))
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &pingora_rustls::CertificateDer<'_>,
+        dss: &pingora_rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, pingora_rustls::RusTlsError> {
+        pingora_rustls::install_default_crypto_provider();
+        let provider = pingora_rustls::CryptoProvider::get_default().ok_or_else(|| {
+            pingora_rustls::RusTlsError::General("CryptoProvider unavailable".to_owned())
+        })?;
+        rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &provider.signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &pingora_rustls::CertificateDer<'_>,
+        dss: &pingora_rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, pingora_rustls::RusTlsError> {
+        pingora_rustls::install_default_crypto_provider();
+        let provider = pingora_rustls::CryptoProvider::get_default().ok_or_else(|| {
+            pingora_rustls::RusTlsError::General("CryptoProvider unavailable".to_owned())
+        })?;
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &provider.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<pingora_rustls::SignatureScheme> {
+        pingora_rustls::install_default_crypto_provider();
+        pingora_rustls::CryptoProvider::get_default()
+            .map(|p| p.signature_verification_algorithms.supported_schemes())
+            .unwrap_or_default()
     }
 }
 
@@ -1409,9 +2244,9 @@ impl pingora_core::listeners::TlsAccept for NginoraTlsAccept {
     ) -> Option<Arc<dyn Any + Send + Sync>> {
         let store = self.cert_store.load();
         let sni_host = ssl.server_name().map(normalize_sni_host);
-        let (verify_policy, ca_fp) = if let Some(cert) =
-            store.resolve_sni_for_listener(self.listener_key.as_deref(), sni_host.as_deref())
-        {
+        let matched_cert =
+            store.resolve_sni_for_listener(self.listener_key.as_deref(), sni_host.as_deref());
+        let (verify_policy, ca_fp) = if let Some(cert) = matched_cert {
             let pol = cert
                 .verify_client_policy
                 .clone()
@@ -1420,28 +2255,91 @@ impl pingora_core::listeners::TlsAccept for NginoraTlsAccept {
         } else {
             ("off".to_owned(), None)
         };
+
+        let (client_verify, client_s_dn, client_i_dn, client_serial, client_fingerprint) =
+            if let Some(peer_der) = ssl.peer_certificate_der() {
+                let mut hasher = Sha1::new();
+                Sha1Digest::update(&mut hasher, peer_der);
+                let fp = hex::encode(Sha1Digest::finalize(hasher));
+                let (s_dn, i_dn, serial) = extract_peer_x509_meta_der(peer_der);
+                let status = if let Some(cert) = matched_cert
+                    && cert.ssl_policy.verify_mode == DownstreamVerifyMode::OptionalNoCa
+                {
+                    if let Some(ref verifier) = cert.ssl_policy.client_cert_verifier {
+                        let chain = ssl.peer_cert_chain_der().unwrap_or(&[]);
+                        let end_entity = pingora_rustls::CertificateDer::from(peer_der);
+                        let inters = chain.get(1..).unwrap_or(&[]);
+                        match verifier.verify_client_cert(
+                            &end_entity,
+                            inters,
+                            pingora_rustls::UnixTime::now(),
+                        ) {
+                            Ok(_) => "SUCCESS".to_owned(),
+                            Err(e) => format!("FAILED:{e}"),
+                        }
+                    } else {
+                        "FAILED:no CA configured".to_owned()
+                    }
+                } else {
+                    "SUCCESS".to_owned()
+                };
+                (status, s_dn, i_dn, serial, fp)
+            } else {
+                (
+                    "NONE".to_owned(),
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                )
+            };
+
+        let protocol_version = match ssl.version() {
+            Some("TLSv1_3") | Some("TLSv1.3") => "TLSv1.3".to_owned(),
+            Some("TLSv1_2") | Some("TLSv1.2") => "TLSv1.2".to_owned(),
+            Some(other) => other.to_owned(),
+            None => "TLSv1.3".to_owned(),
+        };
+
         Some(Arc::new(TlsConnectionMeta {
             sni_host,
             alpn_protocol: None,
-            protocol_version: ssl.version().unwrap_or("TLSv1.3").to_owned(),
+            protocol_version,
             cipher: ssl.current_cipher_name().unwrap_or("unknown").to_owned(),
             handshake_verify_client_policy: verify_policy,
             handshake_ca_fingerprint: ca_fp,
             session_reused: false,
-            client_verify: if ssl.peer_certificate_der().is_some() {
-                "SUCCESS".to_owned()
-            } else {
-                "NONE".to_owned()
-            },
-            client_s_dn: String::new(),
-            client_i_dn: String::new(),
-            client_serial: String::new(),
+            client_verify,
+            client_s_dn,
+            client_i_dn,
+            client_serial,
+            client_fingerprint,
         }))
     }
 }
 
-/// Wires the hardened TLS 1.2+ floor and RFC 8737 `acme-tls/1`-gated ALPN selection callback onto
-/// an OpenSSL [`openssl::ssl::SslAcceptorBuilder`] (`NGN-SEC-008`).
+/// Applies `ssl_prefer_server_ciphers` (`SslOptions::CIPHER_SERVER_PREFERENCE`) to an OpenSSL
+/// [`openssl::ssl::SslAcceptorBuilder`] based on the listener's active [`CertStore`] policies.
+#[cfg(feature = "tls-openssl")]
+pub fn apply_listener_cipher_preference(
+    builder: &mut openssl::ssl::SslAcceptorBuilder,
+    store: &CertStore,
+    listener_key: Option<&str>,
+) {
+    let certs = store.certs_for_listener(listener_key);
+    if certs.is_empty() {
+        return;
+    }
+    if certs.iter().any(|c| c.ssl_policy.prefer_server_ciphers) {
+        builder.set_options(openssl::ssl::SslOptions::CIPHER_SERVER_PREFERENCE);
+    } else {
+        builder.clear_options(openssl::ssl::SslOptions::CIPHER_SERVER_PREFERENCE);
+    }
+}
+
+/// Wires the hardened TLS 1.2+ floor, `ssl_prefer_server_ciphers`, non-blocking OCSP stapling,
+/// and RFC 8737 `acme-tls/1`-gated ALPN selection callback onto an OpenSSL
+/// [`openssl::ssl::SslAcceptorBuilder`] (`NGN-SEC-008`).
 #[cfg(feature = "tls-openssl")]
 pub fn configure_tls_acceptor_builder(
     builder: &mut openssl::ssl::SslAcceptorBuilder,
@@ -1458,6 +2356,37 @@ pub fn configure_tls_acceptor_builder(
         .or_err(
             ErrorType::Custom("TLSConfigError"),
             "failed to set TLS 1.2 min version",
+        )?;
+
+    apply_listener_cipher_preference(builder, &cert_store.load(), listener_key.as_deref());
+
+    // Non-blocking OCSP stapling (`ssl_stapling on;`): serve cached DER response on handshake,
+    // never performing synchronous network I/O on TLS/Tokio worker threads.
+    let ocsp_store = Arc::clone(&cert_store);
+    let ocsp_listener_key = listener_key.clone();
+    builder
+        .set_status_callback(move |ssl| {
+            let store = ocsp_store.load();
+            let sni = ssl.servername(NameType::HOST_NAME);
+            let Some(cert) = store.resolve_sni_for_listener(ocsp_listener_key.as_deref(), sni)
+            else {
+                return Ok(false);
+            };
+            if !cert.ssl_policy.stapling {
+                return Ok(false);
+            }
+            if let Some(der) = cert.cached_ocsp_der() {
+                if ssl.set_ocsp_status(&der).is_ok() {
+                    return Ok(true);
+                }
+            } else {
+                cert.spawn_ocsp_refresh_if_needed();
+            }
+            Ok(false)
+        })
+        .or_err(
+            ErrorType::Custom("TLSConfigError"),
+            "failed to register OCSP status callback",
         )?;
 
     // NGN-SEC-002: OpenSSL 3 runs `servername_callback` inside `tls_early_post_process_client_hello`
@@ -1499,6 +2428,9 @@ pub fn configure_tls_acceptor_builder(
                 || ssl.set_max_proto_version(Some(max_ver)).is_err()
             {
                 return Err(SniError::ALERT_FATAL);
+            }
+            if cert.ssl_policy.stapling && cert.cached_ocsp_der().is_none() {
+                cert.spawn_ocsp_refresh_if_needed();
             }
         }
 
@@ -1599,6 +2531,85 @@ pub fn build_tls_settings(
     build_tls_settings_for_listener(cert_store, None, enable_h2)
 }
 
+/// Builds a rustls [`pingora_rustls::ServerConfig`] with full parity: `ssl_protocols`
+/// (`TLSv1.2` / `TLSv1.3`), `WebPkiClientVerifier` mTLS, `b"acme-tls/1"` ALPN alongside
+/// `h2`/`http/1.1`, and dynamic `CertStore` resolution with OCSP stapling.
+#[cfg(all(feature = "tls-rustls", not(feature = "tls-openssl")))]
+pub fn build_rustls_server_config(
+    cert_store: Arc<ArcSwap<CertStore>>,
+    listener_key: Option<String>,
+    enable_h2: bool,
+) -> Result<pingora_rustls::ServerConfig, TlsCertError> {
+    pingora_rustls::install_default_crypto_provider();
+    let provider = pingora_rustls::CryptoProvider::get_default()
+        .cloned()
+        .ok_or_else(|| {
+            TlsCertError::InvalidSslPolicy("rustls CryptoProvider unavailable".to_owned())
+        })?;
+
+    let (allow_tls12, allow_tls13) = {
+        let store = cert_store.load();
+        let certs = store.certs_for_listener(listener_key.as_deref());
+        if certs.is_empty() {
+            (true, true)
+        } else {
+            (
+                certs.iter().any(|c| c.ssl_policy.allow_tls12),
+                certs.iter().any(|c| c.ssl_policy.allow_tls13),
+            )
+        }
+    };
+
+    let mut versions: Vec<&'static rustls::SupportedProtocolVersion> = Vec::with_capacity(2);
+    if allow_tls12 {
+        versions.push(&pingora_rustls::version::TLS12);
+    }
+    if allow_tls13 {
+        versions.push(&pingora_rustls::version::TLS13);
+    }
+    if versions.is_empty() {
+        versions.push(&pingora_rustls::version::TLS12);
+        versions.push(&pingora_rustls::version::TLS13);
+    }
+
+    let verifier = Arc::new(RustlsDynamicClientCertVerifier::new(
+        Arc::clone(&cert_store),
+        listener_key.clone(),
+    ));
+    let resolver = Arc::new(RustlsDynamicCertResolver {
+        cert_store,
+        listener_key,
+    });
+
+    let mut config = pingora_rustls::ServerConfig::builder_with_provider(provider)
+        .with_protocol_versions(&versions)
+        .map_err(|e| TlsCertError::InvalidSslPolicy(e.to_string()))?
+        .with_client_cert_verifier(verifier)
+        .with_cert_resolver(resolver);
+
+    let mut alpn = Vec::with_capacity(3);
+    if enable_h2 {
+        alpn.push(b"h2".to_vec());
+    }
+    alpn.push(b"http/1.1".to_vec());
+    alpn.push(b"acme-tls/1".to_vec());
+    config.alpn_protocols = alpn;
+    Ok(config)
+}
+
+/// Builds a Pingora rustls [`pingora_core::listeners::tls::Acceptor`] from [`build_rustls_server_config`].
+#[cfg(all(feature = "tls-rustls", not(feature = "tls-openssl")))]
+pub fn build_rustls_acceptor_for_listener(
+    cert_store: Arc<ArcSwap<CertStore>>,
+    listener_key: Option<String>,
+    enable_h2: bool,
+) -> Result<pingora_core::listeners::tls::Acceptor, TlsCertError> {
+    let config = build_rustls_server_config(cert_store, listener_key, enable_h2)?;
+    Ok(pingora_core::listeners::tls::Acceptor::from_server_config(
+        Arc::new(config),
+    ))
+}
+
 /// Builds Pingora [`pingora_core::listeners::tls::TlsSettings`] under `tls-rustls` (`NGN-SEC-002`).
 #[cfg(all(feature = "tls-rustls", not(feature = "tls-openssl")))]
 pub fn build_tls_settings_for_listener(
@@ -1612,6 +2623,10 @@ pub fn build_tls_settings_for_listener(
     };
     let callbacks: pingora_core::listeners::TlsAcceptCallbacks = Box::new(accept);
     let mut settings = pingora_core::listeners::tls::TlsSettings::with_callbacks(callbacks)?;
+    settings.set_client_cert_verifier(Arc::new(RustlsDynamicClientCertVerifier::new(
+        Arc::clone(&cert_store),
+        listener_key.clone(),
+    )));
     settings.set_cert_resolver(Arc::new(RustlsDynamicCertResolver {
         cert_store,
         listener_key,
@@ -1716,4 +2731,595 @@ fn count_wire_alpn_protocols(mut wire: &[u8]) -> usize {
         wire = after;
     }
     count
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+    fn build_aia_ocsp_extension_der(url: &str) -> Vec<u8> {
+        // AuthorityInfoAccessSyntax ::= SEQUENCE OF AccessDescription
+        // AccessDescription ::= SEQUENCE { accessMethod id-ad-ocsp (1.3.6.1.5.5.7.48.1), accessLocation [6] IA5String }
+        const OID_AD_OCSP: &[u8] = &[0x06, 0x08, 0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x30, 0x01];
+        let mut desc_inner = Vec::with_capacity(OID_AD_OCSP.len() + url.len() + 4);
+        desc_inner.extend_from_slice(OID_AD_OCSP);
+        push_der_tlv(&mut desc_inner, 0x86, url.as_bytes());
+        let mut access_desc = Vec::with_capacity(desc_inner.len() + 4);
+        push_der_tlv(&mut access_desc, 0x30, &desc_inner);
+        let mut aia_seq = Vec::with_capacity(access_desc.len() + 4);
+        push_der_tlv(&mut aia_seq, 0x30, &access_desc);
+        aia_seq
+    }
+
+    fn build_minimal_successful_ocsp_response_der() -> Vec<u8> {
+        // Minimal RFC 6960 OCSPResponse { responseStatus successful(0), responseBytes [0] { id-pkix-ocsp-basic, BasicOCSPResponse } }
+        const OID_PKIX_OCSP_BASIC: &[u8] = &[
+            0x06, 0x09, 0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x30, 0x01, 0x01,
+        ];
+        // Minimal BasicOCSPResponse stub inside OCTET STRING
+        let basic_resp = vec![
+            0x30, 0x16, 0x30, 0x08, 0xa1, 0x04, 0x18, 0x02, 0x30, 0x30, 0x30, 0x00, 0x30, 0x06,
+            0x06, 0x02, 0x2a, 0x03, 0x05, 0x00, 0x03, 0x02, 0x00, 0x00,
+        ];
+        let mut rb_inner = Vec::new();
+        rb_inner.extend_from_slice(OID_PKIX_OCSP_BASIC);
+        push_der_tlv(&mut rb_inner, 0x04, &basic_resp);
+        let mut rb_seq = Vec::new();
+        push_der_tlv(&mut rb_seq, 0x30, &rb_inner);
+        let mut rb_ctx = Vec::new();
+        push_der_tlv(&mut rb_ctx, 0xa0, &rb_seq);
+
+        let mut outer_inner = Vec::new();
+        outer_inner.extend_from_slice(&[0x0a, 0x01, 0x00]); // ENUMERATED 0 (successful)
+        outer_inner.extend_from_slice(&rb_ctx);
+        let mut out = Vec::new();
+        push_der_tlv(&mut out, 0x30, &outer_inner);
+        out
+    }
+
+    fn generate_test_ca_and_leaf(
+        domain: &str,
+        ocsp_url: Option<&str>,
+        is_client: bool,
+    ) -> TestResult<(String, String, String, String)> {
+        use rcgen::{
+            BasicConstraints, CertificateParams, CustomExtension, DistinguishedName, DnType,
+            ExtendedKeyUsagePurpose, IsCa, KeyPair, KeyUsagePurpose, PKCS_ECDSA_P256_SHA256,
+        };
+
+        let mut ca_params = CertificateParams::default();
+        ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        ca_params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+        let mut ca_dn = DistinguishedName::new();
+        ca_dn.push(DnType::CommonName, "Nginora Test CA");
+        ca_params.distinguished_name = ca_dn;
+        let ca_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)?;
+        let ca_cert = ca_params.self_signed(&ca_key)?;
+
+        let mut leaf_params = CertificateParams::new(vec![domain.to_owned()])?;
+        let mut leaf_dn = DistinguishedName::new();
+        leaf_dn.push(DnType::CommonName, domain);
+        leaf_params.distinguished_name = leaf_dn;
+        leaf_params.serial_number = Some(rcgen::SerialNumber::from(vec![0x42, 0x42]));
+        leaf_params.extended_key_usages = vec![if is_client {
+            ExtendedKeyUsagePurpose::ClientAuth
+        } else {
+            ExtendedKeyUsagePurpose::ServerAuth
+        }];
+        if let Some(url) = ocsp_url {
+            leaf_params
+                .custom_extensions
+                .push(CustomExtension::from_oid_content(
+                    &[1, 3, 6, 1, 5, 5, 7, 1, 1],
+                    build_aia_ocsp_extension_der(url),
+                ));
+        }
+        let leaf_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)?;
+        let leaf_cert = leaf_params.signed_by(&leaf_key, &ca_cert, &ca_key)?;
+        let fullchain = format!("{}\n{}", leaf_cert.pem(), ca_cert.pem());
+
+        Ok((
+            ca_cert.pem(),
+            leaf_cert.pem(),
+            fullchain,
+            leaf_key.serialize_pem(),
+        ))
+    }
+
+    #[tokio::test]
+    async fn ocsp_aia_extraction_async_fetch_and_cache_works() -> TestResult {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let ocsp_url = format!("http://{addr}/ocsp");
+        let ocsp_resp_der = build_minimal_successful_ocsp_response_der();
+        let ocsp_resp_srv = ocsp_resp_der.clone();
+
+        let srv_handle = tokio::spawn(async move {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                return false;
+            };
+            let mut buf = vec![0_u8; 4096];
+            let Ok(n) = sock.read(&mut buf).await else {
+                return false;
+            };
+            let req_text = String::from_utf8_lossy(buf.get(..n).unwrap_or(&[]));
+            let saw_ocsp_ct = req_text
+                .to_ascii_lowercase()
+                .contains("content-type: application/ocsp-request");
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/ocsp-response\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                ocsp_resp_srv.len()
+            );
+            let _ = sock.write_all(header.as_bytes()).await;
+            let _ = sock.write_all(&ocsp_resp_srv).await;
+            let _ = sock.shutdown().await;
+            saw_ocsp_ct
+        });
+
+        let (_ca_pem, _leaf_pem, fullchain_pem, leaf_key_pem) =
+            generate_test_ca_and_leaf("ocsp.example.test", Some(&ocsp_url), false)?;
+
+        let policy = CompiledDownstreamSslPolicy::from_ssl_config(
+            &SslConfig {
+                stapling: true,
+                ..SslConfig::default()
+            },
+            None,
+        )?;
+        let compiled = CompiledCert::from_pem_bytes(
+            fullchain_pem.as_bytes(),
+            leaf_key_pem.as_bytes(),
+            CertSource::File,
+            &["ocsp.example.test".to_owned()],
+            None,
+        )?
+        .with_ssl_policy(policy);
+
+        assert_eq!(compiled.ocsp_responder_urls(), &[ocsp_url]);
+        let client = reqwest::Client::builder().no_proxy().build()?;
+        let fetched = compiled.refresh_ocsp_async(&client).await?;
+        assert!(fetched);
+        assert!(srv_handle.await?);
+        assert_eq!(
+            compiled.cached_ocsp_der().as_deref(),
+            Some(ocsp_resp_der.as_slice())
+        );
+
+        #[cfg(all(feature = "tls-rustls", not(feature = "tls-openssl")))]
+        assert_eq!(
+            compiled.certified_key.load().ocsp.as_deref(),
+            Some(ocsp_resp_der.as_slice())
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn upsert_pem_preserving_policy_retains_mtls_protocols_and_stapling() -> TestResult {
+        let (ca_pem, _leaf_pem, chain1, key1) =
+            generate_test_ca_and_leaf("renew.example.test", None, false)?;
+        let (_ca2, _leaf2, chain2, key2) =
+            generate_test_ca_and_leaf("renew.example.test", None, false)?;
+
+        let policy = CompiledDownstreamSslPolicy::from_ssl_config(
+            &SslConfig {
+                verify_client: Some("on".to_owned()),
+                verify_depth: Some(3),
+                protocols: vec!["TLSv1.3".to_owned()],
+                prefer_server_ciphers: true,
+                stapling: true,
+                ..SslConfig::default()
+            },
+            Some(ca_pem.as_bytes()),
+        )?;
+
+        let cert1 = Arc::new(
+            CompiledCert::from_pem_bytes(
+                chain1.as_bytes(),
+                key1.as_bytes(),
+                CertSource::File,
+                &["renew.example.test".to_owned()],
+                None,
+            )?
+            .with_ssl_policy(policy.clone()),
+        );
+
+        let mut store = CertStore::new(false);
+        store.insert_for_listeners(&[("0.0.0.0:443".to_owned(), true)], cert1, false);
+
+        let updated = store.upsert_pem_preserving_policy(
+            chain2.as_bytes(),
+            key2.as_bytes(),
+            CertSource::Acme,
+            &["renew.example.test".to_owned()],
+            false,
+        )?;
+        let resolved = updated
+            .resolve_sni_for_listener(Some("0.0.0.0:443"), Some("renew.example.test"))
+            .ok_or("missing renewed cert")?;
+        assert_eq!(resolved.source, CertSource::Acme);
+        assert_eq!(resolved.ssl_policy.verify_mode, DownstreamVerifyMode::On);
+        assert_eq!(resolved.ssl_policy.verify_depth, 3);
+        assert!(!resolved.ssl_policy.allow_tls12);
+        assert!(resolved.ssl_policy.allow_tls13);
+        assert!(resolved.ssl_policy.prefer_server_ciphers);
+        assert!(resolved.ssl_policy.stapling);
+        assert_eq!(
+            resolved.ssl_policy.client_ca_fingerprint,
+            policy.client_ca_fingerprint
+        );
+
+        // No-SNI default_server fallback on that listener must also receive the renewed cert
+        let no_sni = updated
+            .resolve_sni_for_listener(Some("0.0.0.0:443"), None)
+            .ok_or("missing default_server renewed cert")?;
+        assert_eq!(no_sni.source, CertSource::Acme);
+        assert_eq!(no_sni.ssl_policy.verify_mode, DownstreamVerifyMode::On);
+
+        Ok(())
+    }
+
+    #[cfg(feature = "tls-openssl")]
+    #[tokio::test]
+    async fn openssl_honors_cipher_server_preference_and_ocsp_stapling() -> TestResult {
+        use openssl::ssl::{
+            SslAcceptor, SslConnector, SslMethod, SslOptions, SslVerifyMode, StatusType,
+        };
+        use pingora_core::protocols::tls::server::handshake_with_callback;
+
+        let (_ca_pem, _leaf_pem, fullchain_pem, leaf_key_pem) = generate_test_ca_and_leaf(
+            "staple.openssl.test",
+            Some("http://127.0.0.1:9999/ocsp"),
+            false,
+        )?;
+        let policy_pref_on = CompiledDownstreamSslPolicy::from_ssl_config(
+            &SslConfig {
+                prefer_server_ciphers: true,
+                stapling: true,
+                ..SslConfig::default()
+            },
+            None,
+        )?;
+        let compiled = Arc::new(
+            CompiledCert::from_pem_bytes(
+                fullchain_pem.as_bytes(),
+                leaf_key_pem.as_bytes(),
+                CertSource::File,
+                &["staple.openssl.test".to_owned()],
+                None,
+            )?
+            .with_ssl_policy(policy_pref_on),
+        );
+        let expected_ocsp = build_minimal_successful_ocsp_response_der();
+        compiled.set_cached_ocsp(expected_ocsp.clone(), None);
+
+        let mut store = CertStore::new(false);
+        store.insert(Arc::clone(&compiled), true);
+        let shared = store.into_shared();
+
+        let mut acc_b = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls())?;
+        configure_tls_acceptor_builder(&mut acc_b, Arc::clone(&shared), None, true)?;
+        assert!(
+            acc_b
+                .options()
+                .contains(SslOptions::CIPHER_SERVER_PREFERENCE)
+        );
+        let acceptor = Arc::new(acc_b.build());
+        let callbacks = Arc::new(NginoraTlsAccept::new(Arc::clone(&shared)));
+
+        // Verify clearing CIPHER_SERVER_PREFERENCE when ssl_prefer_server_ciphers is off
+        let policy_pref_off = CompiledDownstreamSslPolicy::from_ssl_config(
+            &SslConfig {
+                prefer_server_ciphers: false,
+                ..SslConfig::default()
+            },
+            None,
+        )?;
+        let cert_off = Arc::new(
+            CompiledCert::from_pem_bytes(
+                fullchain_pem.as_bytes(),
+                leaf_key_pem.as_bytes(),
+                CertSource::File,
+                &["staple.openssl.test".to_owned()],
+                None,
+            )?
+            .with_ssl_policy(policy_pref_off),
+        );
+        let mut store_off = CertStore::new(false);
+        store_off.insert(cert_off, true);
+        let mut acc_off = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls())?;
+        configure_tls_acceptor_builder(&mut acc_off, store_off.into_shared(), None, true)?;
+        assert!(
+            !acc_off
+                .options()
+                .contains(SslOptions::CIPHER_SERVER_PREFERENCE)
+        );
+
+        // Perform live TLS handshake requesting status_type = OCSP and assert stapled response arrives
+        let (c_std, s_std) = std::os::unix::net::UnixStream::pair()?;
+        s_std.set_nonblocking(true)?;
+        c_std.set_nonblocking(false)?;
+        let s_async = tokio::net::UnixStream::from_std(s_std)?;
+        let srv = tokio::spawn(async move {
+            handshake_with_callback(&acceptor, s_async, callbacks.as_ref()).await
+        });
+
+        let stapled_bytes = tokio::task::spawn_blocking(move || -> TestResult<Option<Vec<u8>>> {
+            let mut conn_b = SslConnector::builder(SslMethod::tls())?;
+            conn_b.set_verify(SslVerifyMode::NONE);
+            let connector = conn_b.build();
+            let mut cfg = connector.configure()?;
+            cfg.set_status_type(StatusType::OCSP)?;
+            let stream = cfg.connect("staple.openssl.test", c_std)?;
+            Ok(stream.ssl().ocsp_status().map(<[u8]>::to_vec))
+        })
+        .await??;
+
+        assert!(srv.await?.is_ok());
+        assert_eq!(stapled_bytes.as_deref(), Some(expected_ocsp.as_slice()));
+        Ok(())
+    }
+
+    #[cfg(all(feature = "tls-rustls", not(feature = "tls-openssl")))]
+    #[tokio::test]
+    async fn rustls_parity_x509_meta_alpn_acme_tls_protocols_and_mtls() -> TestResult {
+        use pingora_core::protocols::tls::server::handshake_with_callback;
+
+        let (client_ca_pem, client_cert_pem, _client_chain, client_key_pem) =
+            generate_test_ca_and_leaf("client.rustls.test", None, true)?;
+        let (_srv_ca, _srv_leaf, srv_chain, srv_key) =
+            generate_test_ca_and_leaf("api.rustls.test", None, false)?;
+        let (_acme_ca, _acme_leaf, acme_chain, acme_key) =
+            generate_test_ca_and_leaf("api.rustls.test", None, false)?;
+
+        // 1. Verify X.509 SAN, issuer, not_after, and expiry extraction via x509-parser
+        let mtls_policy = CompiledDownstreamSslPolicy::from_ssl_config(
+            &SslConfig {
+                verify_client: Some("on".to_owned()),
+                protocols: vec!["TLSv1.3".to_owned()],
+                ..SslConfig::default()
+            },
+            Some(client_ca_pem.as_bytes()),
+        )?;
+        let prod_cert = Arc::new(
+            CompiledCert::from_pem_bytes(
+                srv_chain.as_bytes(),
+                srv_key.as_bytes(),
+                CertSource::Api,
+                &[],
+                None,
+            )?
+            .with_ssl_policy(mtls_policy),
+        );
+        assert_eq!(prod_cert.domains, vec!["api.rustls.test".to_owned()]);
+        assert_eq!(prod_cert.issuer, "Nginora Test CA");
+        assert!(prod_cert.not_after_unix.is_some());
+
+        // Api cert domain mismatch must fail even under tls-rustls
+        let hijack = CompiledCert::from_pem_bytes(
+            srv_chain.as_bytes(),
+            srv_key.as_bytes(),
+            CertSource::Api,
+            &["evil.example.test".to_owned()],
+            None,
+        );
+        assert!(matches!(hijack, Err(TlsCertError::DomainMismatch(_))));
+
+        let acme_cert = Arc::new(CompiledCert::from_pem_bytes(
+            acme_chain.as_bytes(),
+            acme_key.as_bytes(),
+            CertSource::Acme,
+            &["api.rustls.test".to_owned()],
+            None,
+        )?);
+
+        let mut store = CertStore::new(false);
+        store.insert(Arc::clone(&prod_cert), true);
+        assert_eq!(store.domain_expiries().len(), 1);
+        let shared = store
+            .with_alpn_challenge("api.rustls.test", Arc::clone(&acme_cert))
+            .into_shared();
+
+        // Verify build_tls_settings_for_listener succeeds with WebPkiClientVerifier
+        let _settings = build_tls_settings_for_listener(Arc::clone(&shared), None, true)?;
+
+        // 2. Test build_rustls_acceptor_for_listener (TLS 1.3 only + WebPkiClientVerifier + acme-tls/1)
+        let acceptor = Arc::new(build_rustls_acceptor_for_listener(
+            Arc::clone(&shared),
+            None,
+            true,
+        )?);
+        let callbacks = Arc::new(NginoraTlsAccept::new(Arc::clone(&shared)));
+
+        // 2a. Valid mTLS client over TLS 1.3 populates $ssl_protocol, $ssl_cipher, $ssl_client_*
+        {
+            let (c_io, s_io) = tokio::io::duplex(64 * 1024);
+            let acc = Arc::clone(&acceptor);
+            let cb = Arc::clone(&callbacks);
+            let srv_task =
+                tokio::spawn(async move { handshake_with_callback(&acc, s_io, cb.as_ref()).await });
+
+            pingora_rustls::install_default_crypto_provider();
+            let provider = pingora_rustls::CryptoProvider::get_default()
+                .cloned()
+                .ok_or("no CryptoProvider")?;
+            let c_certs: Vec<pingora_rustls::CertificateDer<'static>> =
+                parse_pem_blocks(client_cert_pem.as_bytes(), "CERTIFICATE")?
+                    .into_iter()
+                    .map(pingora_rustls::CertificateDer::from)
+                    .collect();
+            let c_key = parse_private_key_pem_der(client_key_pem.as_bytes())?;
+            let client_cfg = pingora_rustls::ClientConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()?
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(AcceptAnyServerCertForTest))
+                .with_client_auth_cert(c_certs, c_key)?;
+            let connector = pingora_rustls::TlsConnector::from(Arc::new(client_cfg));
+            let sni = pingora_rustls::ServerName::try_from("api.rustls.test")?.to_owned();
+            let _c_stream = connector.connect(sni, c_io).await?;
+
+            let srv_stream = srv_task.await??;
+            let ssl_dig = srv_stream.ssl_digest().ok_or("missing rustls SslDigest")?;
+            let meta = ssl_dig
+                .extension
+                .get::<TlsConnectionMeta>()
+                .ok_or("missing rustls TlsConnectionMeta")?;
+            assert_eq!(meta.protocol_version, "TLSv1.3");
+            assert!(!meta.cipher.is_empty());
+            assert_eq!(meta.client_verify, "SUCCESS");
+            assert!(meta.client_s_dn.contains("CN=client.rustls.test"));
+            assert!(meta.client_i_dn.contains("CN=Nginora Test CA"));
+            assert_eq!(meta.client_serial, "4242");
+            assert_eq!(meta.client_fingerprint.len(), 40);
+        }
+
+        // 2b. TLS 1.2 client MUST be rejected when ssl_protocols TLSv1.3; is configured
+        {
+            let (c_io, s_io) = tokio::io::duplex(64 * 1024);
+            let acc = Arc::clone(&acceptor);
+            let cb = Arc::clone(&callbacks);
+            let srv_task =
+                tokio::spawn(async move { handshake_with_callback(&acc, s_io, cb.as_ref()).await });
+
+            let provider = pingora_rustls::CryptoProvider::get_default()
+                .cloned()
+                .ok_or("no CryptoProvider")?;
+            let tls12_cfg = pingora_rustls::ClientConfig::builder_with_provider(provider)
+                .with_protocol_versions(&[&pingora_rustls::version::TLS12])?
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(AcceptAnyServerCertForTest))
+                .with_no_client_auth();
+            let connector = pingora_rustls::TlsConnector::from(Arc::new(tls12_cfg));
+            let sni = pingora_rustls::ServerName::try_from("api.rustls.test")?.to_owned();
+            let client_res = connector.connect(sni, c_io).await;
+            assert!(
+                client_res.is_err() || srv_task.await?.is_err(),
+                "TLS 1.2 client must be rejected under ssl_protocols TLSv1.3"
+            );
+        }
+
+        // 2c. Exclusive `acme-tls/1` ALPN serves challenge CertifiedKey, mixed ALPN is rejected
+        {
+            let mut store_no_mtls = CertStore::new(false);
+            let prod_no_mtls = Arc::new(CompiledCert::from_pem_bytes(
+                srv_chain.as_bytes(),
+                srv_key.as_bytes(),
+                CertSource::File,
+                &["api.rustls.test".to_owned()],
+                None,
+            )?);
+            store_no_mtls.insert(prod_no_mtls, true);
+            let shared_acme = store_no_mtls
+                .with_alpn_challenge("api.rustls.test", Arc::clone(&acme_cert))
+                .into_shared();
+            let acme_acc = Arc::new(build_rustls_acceptor_for_listener(
+                Arc::clone(&shared_acme),
+                None,
+                true,
+            )?);
+            let acme_cb = Arc::new(NginoraTlsAccept::new(Arc::clone(&shared_acme)));
+
+            let (c_io, s_io) = tokio::io::duplex(64 * 1024);
+            let acc = Arc::clone(&acme_acc);
+            let cb = Arc::clone(&acme_cb);
+            let srv_task =
+                tokio::spawn(async move { handshake_with_callback(&acc, s_io, cb.as_ref()).await });
+
+            let provider = pingora_rustls::CryptoProvider::get_default()
+                .cloned()
+                .ok_or("no CryptoProvider")?;
+            let mut client_cfg =
+                pingora_rustls::ClientConfig::builder_with_provider(Arc::clone(&provider))
+                    .with_safe_default_protocol_versions()?
+                    .dangerous()
+                    .with_custom_certificate_verifier(Arc::new(AcceptAnyServerCertForTest))
+                    .with_no_client_auth();
+            client_cfg.alpn_protocols = vec![b"acme-tls/1".to_vec()];
+            let connector = pingora_rustls::TlsConnector::from(Arc::new(client_cfg));
+            let sni = pingora_rustls::ServerName::try_from("api.rustls.test")?.to_owned();
+            let c_stream = connector.connect(sni, c_io).await?;
+            assert_eq!(
+                c_stream.get_ref().1.alpn_protocol(),
+                Some(b"acme-tls/1".as_slice())
+            );
+            let expected_chal_der = acme_cert.leaf_der.as_slice();
+            let presented = c_stream
+                .get_ref()
+                .1
+                .peer_certificates()
+                .and_then(|c| c.first())
+                .map(|c| c.as_ref());
+            assert_eq!(presented, Some(expected_chal_der));
+            assert!(srv_task.await?.is_ok());
+
+            // Mixed ALPN offer ["acme-tls/1", "http/1.1"] MUST be rejected
+            let (c_io2, s_io2) = tokio::io::duplex(64 * 1024);
+            let acc2 = Arc::clone(&acme_acc);
+            let cb2 = Arc::clone(&acme_cb);
+            let srv_task2 =
+                tokio::spawn(
+                    async move { handshake_with_callback(&acc2, s_io2, cb2.as_ref()).await },
+                );
+            let mut bad_cfg = pingora_rustls::ClientConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()?
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(AcceptAnyServerCertForTest))
+                .with_no_client_auth();
+            bad_cfg.alpn_protocols = vec![b"acme-tls/1".to_vec(), b"http/1.1".to_vec()];
+            let bad_conn = pingora_rustls::TlsConnector::from(Arc::new(bad_cfg));
+            let sni2 = pingora_rustls::ServerName::try_from("api.rustls.test")?.to_owned();
+            let res2 = bad_conn.connect(sni2, c_io2).await;
+            assert!(res2.is_err() || srv_task2.await?.is_err());
+        }
+
+        Ok(())
+    }
+
+    #[cfg(all(feature = "tls-rustls", not(feature = "tls-openssl")))]
+    #[derive(Debug)]
+    struct AcceptAnyServerCertForTest;
+
+    #[cfg(all(feature = "tls-rustls", not(feature = "tls-openssl")))]
+    impl pingora_rustls::ServerCertVerifier for AcceptAnyServerCertForTest {
+        fn verify_server_cert(
+            &self,
+            _: &pingora_rustls::CertificateDer<'_>,
+            _: &[pingora_rustls::CertificateDer<'_>],
+            _: &pingora_rustls::ServerName<'_>,
+            _: &[u8],
+            _: pingora_rustls::UnixTime,
+        ) -> Result<pingora_rustls::ServerCertVerified, pingora_rustls::RusTlsError> {
+            Ok(pingora_rustls::ServerCertVerified::assertion())
+        }
+
+        fn verify_tls12_signature(
+            &self,
+            _: &[u8],
+            _: &pingora_rustls::CertificateDer<'_>,
+            _: &pingora_rustls::DigitallySignedStruct,
+        ) -> Result<rustls::client::danger::HandshakeSignatureValid, pingora_rustls::RusTlsError>
+        {
+            Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+        }
+
+        fn verify_tls13_signature(
+            &self,
+            _: &[u8],
+            _: &pingora_rustls::CertificateDer<'_>,
+            _: &pingora_rustls::DigitallySignedStruct,
+        ) -> Result<rustls::client::danger::HandshakeSignatureValid, pingora_rustls::RusTlsError>
+        {
+            Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+        }
+
+        fn supported_verify_schemes(&self) -> Vec<pingora_rustls::SignatureScheme> {
+            pingora_rustls::CryptoProvider::get_default()
+                .map(|p| p.signature_verification_algorithms.supported_schemes())
+                .unwrap_or_default()
+        }
+    }
 }
