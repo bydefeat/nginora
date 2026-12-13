@@ -105,6 +105,9 @@ end
 return {1, sleep_us, 0}
 "#;
 
+/// Alias for [`REDIS_GCRA_LUA_SCRIPT`].
+pub const GCRA_REDIS_LUA_SCRIPT: &str = REDIS_GCRA_LUA_SCRIPT;
+
 // ============================================================================
 // Fixed-Capacity Sharded Set-Associative Exact GCRA Rate Limiter (`limit_req`)
 // ============================================================================
@@ -728,6 +731,22 @@ impl RateLimitZoneRegistry {
         self
     }
 
+    /// Compiles and attaches a [`crate::redis::RedisRateLimitClient`] from the configured
+    /// `rate_limit_backend` URL when present.
+    pub fn with_redis_backend(mut self) -> Result<Self, WafError> {
+        if let Some(ref cfg) = self.backend_config {
+            let client = crate::redis::RedisRateLimitClient::from_backend_config(cfg)?;
+            self.distributed_client = Some(Arc::new(client));
+        }
+        Ok(self)
+    }
+
+    /// Returns `true` if a live [`DistributedRateLimitClient`] is attached.
+    #[must_use]
+    pub fn has_distributed_client(&self) -> bool {
+        self.distributed_client.is_some()
+    }
+
     /// Returns `true` if a `rate_limit_backend` is configured on this registry.
     #[must_use]
     pub const fn has_backend_config(&self) -> bool {
@@ -879,6 +898,60 @@ impl RateLimitZoneRegistry {
         }
 
         table.check(normalized.as_ref(), directive, self.default_status)
+    }
+
+    /// Asynchronously evaluates a slice of `limit_req` directives using the distributed Redis
+    /// backend (honoring `fail_open` fallback to local [`GcraTable`] vs `fail_closed`).
+    pub async fn check_all_async<'a, F>(
+        &self,
+        directives: &[LimitReqDirective],
+        mut resolve_key: F,
+    ) -> GcraDecision
+    where
+        F: FnMut(&str) -> &'a str,
+    {
+        let mut max_sleep = Duration::ZERO;
+        let mut min_remaining = u32::MAX;
+        let mut dry_run_hit: Option<GcraDecision> = None;
+
+        for dir in directives {
+            let Some(table) = self.zones.get(&dir.zone) else {
+                continue;
+            };
+            let key = resolve_key(table.key_expr());
+            match self.check_one_async(dir, key).await {
+                GcraDecision::Allow {
+                    sleep,
+                    remaining_burst,
+                } => {
+                    if sleep > max_sleep {
+                        max_sleep = sleep;
+                    }
+                    if remaining_burst < min_remaining {
+                        min_remaining = remaining_burst;
+                    }
+                }
+                dry @ GcraDecision::DryRunWouldReject { .. } => {
+                    dry_run_hit = Some(dry);
+                }
+                rejected @ GcraDecision::Rejected { .. } => return rejected,
+            }
+        }
+
+        if let Some(dry) = dry_run_hit
+            && max_sleep == Duration::ZERO
+        {
+            return dry;
+        }
+
+        GcraDecision::Allow {
+            sleep: max_sleep,
+            remaining_burst: if min_remaining == u32::MAX {
+                0
+            } else {
+                min_remaining
+            },
+        }
     }
 }
 
