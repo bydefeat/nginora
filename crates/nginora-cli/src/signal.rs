@@ -33,7 +33,8 @@ use crate::diagnostics::{
 };
 use crate::lifecycle::{
     LifecycleError, OverlayHandoff, RollbackRingBuffer, SdNotify, apply_global_directives,
-    resolve_prefix_path, validate_runtime_security_paths,
+    is_unix_socket_ready, process_is_alive, read_pid_file_allowing_self, resolve_prefix_path,
+    validate_runtime_security_paths, verify_daemon_pid_transition,
 };
 
 /// POSIX and synthetic lifecycle events handled by [`SignalOrchestrator`] and
@@ -852,6 +853,11 @@ impl SignalOrchestrator {
         })?;
 
         // 3. Resolve replacement binary executable and spawn with `-u` (+ `--strict` per NGN-SEC-032)
+        let is_daemon = validated_cfg.main.daemon;
+        let pid_path = resolve_prefix_path(&self.options.prefix, &validated_cfg.main.pid);
+        let self_pid = i32::try_from(std::process::id()).ok();
+        let prior_pid_in_file = read_pid_file_allowing_self(&pid_path).ok();
+
         let upgrade_sock_path =
             resolve_prefix_path(&self.options.prefix, &validated_cfg.main.upgrade_sock);
         if cfg!(target_os = "linux")
@@ -880,40 +886,107 @@ impl SignalOrchestrator {
                 exe.display()
             ),
         })?;
+        let spawned_pid = child.id();
 
-        // 4. Poll early child status + Linux `upgrade_sock` bind readiness in 5ms steps up to
-        // `upgrade_child_check_delay`: catches immediate boot failures cleanly while avoiding
-        // Pingora's 1s `No incoming socket transfer` stall once `upgrade_sock` is bound.
-        let check_delay = self.options.upgrade_child_check_delay;
+        // 4. Poll child / daemonized grandchild status, `upgrade_sock` bind readiness, and PID
+        // transition in 5ms steps:
+        // - In `daemon off;` mode, `child` itself is the server process; any exit (including 0)
+        //   indicates premature termination.
+        // - In `daemon on;` mode, Pingora's pre-Tokio `daemonize()` double-forks and exits `0`
+        //   from the intermediate parent while the grandchild daemon survives, writes `pid_path`
+        //   (`new_pid != old_pid` && `kill(new_pid, 0)`), and binds `upgrade_sock` (on Linux).
+        let check_delay = if is_daemon && !self.options.upgrade_child_check_delay.is_zero() {
+            self.options
+                .upgrade_child_check_delay
+                .max(Duration::from_millis(400))
+        } else {
+            self.options.upgrade_child_check_delay
+        };
+
+        let mut child_reaped = false;
+        let mut parent_exited_zero = false;
+        let mut observed_new_pid: Option<i32> = None;
+
         if !check_delay.is_zero() {
             let poll_step = Duration::from_millis(5);
             let deadline = Instant::now() + check_delay;
             loop {
-                match child.try_wait() {
-                    Ok(Some(status)) => {
+                if !child_reaped {
+                    match child.try_wait() {
+                        Ok(Some(status)) => {
+                            child_reaped = true;
+                            if is_daemon && status.success() {
+                                parent_exited_zero = true;
+                            } else {
+                                let _ = std::fs::remove_file(&handoff_path);
+                                return Err(ReloadError::UpgradeFailed {
+                                    code: DiagnosticCode::E0402,
+                                    reason: format!(
+                                        "replacement process (PID {spawned_pid}) exited prematurely with status {status}"
+                                    ),
+                                });
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(err) => {
+                            return Err(ReloadError::UpgradeFailed {
+                                code: DiagnosticCode::E0402,
+                                reason: format!(
+                                    "failed to inspect replacement process status: {err}"
+                                ),
+                            });
+                        }
+                    }
+                }
+
+                if !is_daemon {
+                    if cfg!(target_os = "linux") && is_unix_socket_ready(&upgrade_sock_path) {
+                        tokio::time::sleep(Duration::from_millis(2)).await;
+                        break;
+                    }
+                } else {
+                    if let Some(npid) =
+                        verify_daemon_pid_transition(&pid_path, prior_pid_in_file, self_pid)
+                    {
+                        observed_new_pid = Some(npid);
+                    } else if let Some(prev_npid) = observed_new_pid
+                        && !process_is_alive(prev_npid)
+                    {
                         let _ = std::fs::remove_file(&handoff_path);
                         return Err(ReloadError::UpgradeFailed {
                             code: DiagnosticCode::E0402,
                             reason: format!(
-                                "replacement process (PID {}) exited prematurely with status {status}",
-                                child.id()
+                                "daemonized upgrade grandchild (PID {prev_npid}) exited prematurely"
                             ),
                         });
                     }
-                    Ok(None) => {}
-                    Err(err) => {
-                        return Err(ReloadError::UpgradeFailed {
-                            code: DiagnosticCode::E0402,
-                            reason: format!("failed to inspect replacement process status: {err}"),
-                        });
-                    }
-                }
 
-                if cfg!(target_os = "linux")
-                    && std::fs::symlink_metadata(&upgrade_sock_path).is_ok()
-                {
-                    tokio::time::sleep(Duration::from_millis(2)).await;
-                    break;
+                    if let Some(npid) = observed_new_pid
+                        && process_is_alive(npid)
+                    {
+                        if cfg!(target_os = "linux") {
+                            if is_unix_socket_ready(&upgrade_sock_path) {
+                                tokio::time::sleep(Duration::from_millis(10)).await;
+                                if process_is_alive(npid)
+                                    && is_unix_socket_ready(&upgrade_sock_path)
+                                {
+                                    break;
+                                }
+                            }
+                        } else if parent_exited_zero {
+                            tokio::time::sleep(Duration::from_millis(25)).await;
+                            if process_is_alive(npid) {
+                                break;
+                            }
+                            let _ = std::fs::remove_file(&handoff_path);
+                            return Err(ReloadError::UpgradeFailed {
+                                code: DiagnosticCode::E0402,
+                                reason: format!(
+                                    "daemonized upgrade grandchild (PID {npid}) exited prematurely"
+                                ),
+                            });
+                        }
+                    }
                 }
 
                 let now = Instant::now();
@@ -924,30 +997,66 @@ impl SignalOrchestrator {
             }
         }
 
-        match child.try_wait() {
-            Ok(Some(status)) => {
+        if !child_reaped {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    if is_daemon && status.success() {
+                        parent_exited_zero = true;
+                    } else {
+                        let _ = std::fs::remove_file(&handoff_path);
+                        return Err(ReloadError::UpgradeFailed {
+                            code: DiagnosticCode::E0402,
+                            reason: format!(
+                                "replacement process (PID {spawned_pid}) exited prematurely with status {status}"
+                            ),
+                        });
+                    }
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    return Err(ReloadError::UpgradeFailed {
+                        code: DiagnosticCode::E0402,
+                        reason: format!("failed to inspect replacement process status: {err}"),
+                    });
+                }
+            }
+        }
+
+        if is_daemon && !check_delay.is_zero() {
+            if let Some(npid) = verify_daemon_pid_transition(&pid_path, prior_pid_in_file, self_pid)
+            {
+                observed_new_pid = Some(npid);
+            }
+            let Some(npid) = observed_new_pid.filter(|&p| process_is_alive(p)) else {
                 let _ = std::fs::remove_file(&handoff_path);
                 return Err(ReloadError::UpgradeFailed {
                     code: DiagnosticCode::E0402,
                     reason: format!(
-                        "replacement process (PID {}) exited prematurely with status {status}",
-                        child.id()
+                        "daemonized replacement process did not transition PID file '{}' to a live process (parent_exited_zero={parent_exited_zero})",
+                        pid_path.display()
                     ),
                 });
-            }
-            Ok(None) => {}
-            Err(err) => {
+            };
+            if cfg!(target_os = "linux") && !is_unix_socket_ready(&upgrade_sock_path) {
+                let _ = std::fs::remove_file(&handoff_path);
                 return Err(ReloadError::UpgradeFailed {
                     code: DiagnosticCode::E0402,
-                    reason: format!("failed to inspect replacement process status: {err}"),
+                    reason: format!(
+                        "daemonized replacement process (PID {npid}) failed to bind upgrade_sock '{}'",
+                        upgrade_sock_path.display()
+                    ),
                 });
             }
         }
 
+        let handoff_pid =
+            observed_new_pid.unwrap_or_else(|| i32::try_from(spawned_pid).unwrap_or(0));
+
         // 5. Mark PID file ownership handed off so old process will not unlink new PID on exit
         self.pid_handoff_flag.store(true, Ordering::Release);
         tracing::info!(
-            new_pid = child.id(),
+            new_pid = handoff_pid,
+            daemon = is_daemon,
             handoff_overlay = %handoff_path.display(),
             "spawned Tier-2 upgrade successor; initiating socket transfer and graceful drain"
         );
@@ -1317,5 +1426,195 @@ impl ShutdownSignalWatch for NginoraSignalWatch {
                 return shutdown_signal;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use tempfile::TempDir;
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    fn write_executable_script(path: &Path, body: &str) -> TestResult {
+        fs::write(path, body)?;
+        let mut perms = fs::metadata(path)?.permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(path, perms)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn daemon_on_tier2_upgrade_accepts_parent_exit_zero_and_grandchild_pid_transition()
+    -> TestResult {
+        let dir = TempDir::new()?;
+        let conf_path = dir.path().join("nginora.conf");
+        let pid_path = dir.path().join("nginora.pid");
+        let sock_path = dir.path().join("upgrade.sock");
+        let script_path = dir.path().join("mock_daemon_upgrade.sh");
+
+        fs::write(
+            &conf_path,
+            "daemon on;\npid nginora.pid;\nupgrade_sock upgrade.sock;\n",
+        )?;
+        // Seed prior PID before upgrade
+        crate::lifecycle::write_pid_file_atomic(&pid_path, 999_999)?;
+
+        // Simulate Pingora double-fork: spawn a detached sleeper grandchild, write its PID to
+        // pid_path (and on Linux bind upgrade_sock), then parent exits 0 immediately!
+        let linux_sock_snippet = if cfg!(target_os = "linux") {
+            format!(
+                "python3 -c \"import socket,os; s=socket.socket(socket.AF_UNIX); s.bind('{}'); s.listen(1); import time; time.sleep(5)\" >/dev/null 2>&1 &\nNEW_PID=$!\n",
+                sock_path.display()
+            )
+        } else {
+            "/bin/sleep 5 >/dev/null 2>&1 &\nNEW_PID=$!\n".to_owned()
+        };
+
+        let script = format!(
+            "#!/bin/sh\nset -e\n{linux_sock_snippet}printf '%s\\n' \"$NEW_PID\" > \"{}\"\nexit 0\n",
+            pid_path.display()
+        );
+        write_executable_script(&script_path, &script)?;
+
+        let mut cfg = NginoraConfig::default();
+        cfg.main.daemon = true;
+        cfg.main.pid = "nginora.pid".to_owned();
+        cfg.main.upgrade_sock = "upgrade.sock".to_owned();
+
+        let mut opts = OrchestratorOptions::new(conf_path, dir.path().to_path_buf());
+        opts.binary_path = Some(script_path);
+        opts.upgrade_child_check_delay = Duration::from_millis(500);
+
+        let pid_handoff = Arc::new(AtomicBool::new(false));
+        let orch = SignalOrchestrator::bootstrap(
+            opts,
+            cfg,
+            RuntimeOverlay::default(),
+            SdNotify::default(),
+            Arc::clone(&pid_handoff),
+        )?;
+
+        let res = orch.initiate_tier2_upgrade().await;
+        // Clean up the background grandchild before asserting
+        if let Ok(grandchild_pid) = read_pid_file_allowing_self(&pid_path) {
+            let _ = nix::sys::signal::kill(
+                nix::unistd::Pid::from_raw(grandchild_pid),
+                nix::sys::signal::Signal::SIGKILL,
+            );
+        }
+
+        let sig = res?;
+        if cfg!(target_os = "linux") {
+            assert!(matches!(sig, ShutdownSignal::GracefulUpgrade));
+        } else {
+            assert!(matches!(sig, ShutdownSignal::GracefulTerminate));
+        }
+        assert!(
+            pid_handoff.load(Ordering::Acquire),
+            "PID handoff flag must be marked true on successful daemon on; Tier-2 upgrade"
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn daemon_on_tier2_upgrade_fails_when_grandchild_missing_or_parent_exits_nonzero()
+    -> TestResult {
+        let dir = TempDir::new()?;
+        let conf_path = dir.path().join("nginora.conf");
+        let pid_path = dir.path().join("nginora.pid");
+        fs::write(&conf_path, "daemon on;\npid nginora.pid;\n")?;
+        crate::lifecycle::write_pid_file_atomic(&pid_path, 999_999)?;
+
+        let mut cfg = NginoraConfig::default();
+        cfg.main.daemon = true;
+        cfg.main.pid = "nginora.pid".to_owned();
+
+        // Case 1: Parent exits 0, but no live grandchild transitions the PID file
+        let exit0_no_grandchild = dir.path().join("exit0_no_grandchild.sh");
+        write_executable_script(&exit0_no_grandchild, "#!/bin/sh\nexit 0\n")?;
+
+        let mut opts1 = OrchestratorOptions::new(conf_path.clone(), dir.path().to_path_buf());
+        opts1.binary_path = Some(exit0_no_grandchild);
+        opts1.upgrade_child_check_delay = Duration::from_millis(100);
+
+        let handoff1 = Arc::new(AtomicBool::new(false));
+        let orch1 = SignalOrchestrator::bootstrap(
+            opts1,
+            cfg.clone(),
+            RuntimeOverlay::default(),
+            SdNotify::default(),
+            Arc::clone(&handoff1),
+        )?;
+        let err1 = orch1.initiate_tier2_upgrade().await;
+        assert!(matches!(
+            err1,
+            Err(ReloadError::UpgradeFailed {
+                code: DiagnosticCode::E0402,
+                ..
+            })
+        ));
+        assert!(!handoff1.load(Ordering::Acquire));
+
+        // Case 2: Parent exits non-zero
+        let exit1_script = dir.path().join("exit1.sh");
+        write_executable_script(&exit1_script, "#!/bin/sh\nexit 1\n")?;
+
+        let mut opts2 = OrchestratorOptions::new(conf_path.clone(), dir.path().to_path_buf());
+        opts2.binary_path = Some(exit1_script);
+        opts2.upgrade_child_check_delay = Duration::from_millis(200);
+
+        let handoff2 = Arc::new(AtomicBool::new(false));
+        let orch2 = SignalOrchestrator::bootstrap(
+            opts2,
+            cfg,
+            RuntimeOverlay::default(),
+            SdNotify::default(),
+            Arc::clone(&handoff2),
+        )?;
+        let err2 = orch2.initiate_tier2_upgrade().await;
+        assert!(matches!(
+            err2,
+            Err(ReloadError::UpgradeFailed {
+                code: DiagnosticCode::E0402,
+                ..
+            })
+        ));
+        assert!(!handoff2.load(Ordering::Acquire));
+
+        // Case 3: daemon off; must still reject an immediate ExitStatus(0) child
+        let mut fg_cfg = NginoraConfig::default();
+        fg_cfg.main.daemon = false;
+        let fg_conf_path = dir.path().join("fg.conf");
+        fs::write(&fg_conf_path, "daemon off;\n")?;
+        let fg_exit0 = dir.path().join("fg_exit0.sh");
+        write_executable_script(&fg_exit0, "#!/bin/sh\nexit 0\n")?;
+
+        let mut opts3 = OrchestratorOptions::new(fg_conf_path, dir.path().to_path_buf());
+        opts3.binary_path = Some(fg_exit0);
+        opts3.upgrade_child_check_delay = Duration::from_millis(100);
+
+        let handoff3 = Arc::new(AtomicBool::new(false));
+        let orch3 = SignalOrchestrator::bootstrap(
+            opts3,
+            fg_cfg,
+            RuntimeOverlay::default(),
+            SdNotify::default(),
+            Arc::clone(&handoff3),
+        )?;
+        let err3 = orch3.initiate_tier2_upgrade().await;
+        assert!(matches!(
+            err3,
+            Err(ReloadError::UpgradeFailed {
+                code: DiagnosticCode::E0402,
+                ..
+            })
+        ));
+        assert!(!handoff3.load(Ordering::Acquire));
+
+        Ok(())
     }
 }

@@ -7,7 +7,7 @@ use std::collections::VecDeque;
 use std::fmt::Write as _;
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::UnixDatagram;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -660,6 +660,40 @@ pub fn write_pid_file_atomic(path: &Path, pid: u32) -> Result<(), LifecycleError
 /// file opened with `O_NOFOLLOW | O_NONBLOCK`) from `path` (`NGN-SEC-041`).
 pub fn read_pid_file(path: &Path) -> Result<i32, LifecycleError> {
     read_pid_file_internal(path, false)
+}
+
+/// Reads and validates a PID (`> 1`, `<= 64` bytes, non-symlink regular file) without rejecting
+/// the caller's own PID, for comparing PID file transitions during Tier-2 upgrades.
+pub fn read_pid_file_allowing_self(path: &Path) -> Result<i32, LifecycleError> {
+    read_pid_file_internal(path, true)
+}
+
+/// Checks whether `pid_path` has transitioned to a live daemon PID distinct from both
+/// `prior_pid` and `self_pid` (`new_pid != old_pid` and `kill(new_pid, 0)`).
+#[must_use]
+pub fn verify_daemon_pid_transition(
+    pid_path: &Path,
+    prior_pid: Option<i32>,
+    self_pid: Option<i32>,
+) -> Option<i32> {
+    let pid = read_pid_file_allowing_self(pid_path).ok()?;
+    if pid <= 1 || Some(pid) == prior_pid || Some(pid) == self_pid {
+        return None;
+    }
+    if process_is_alive(pid) {
+        Some(pid)
+    } else {
+        None
+    }
+}
+
+/// Returns `true` when `path` exists as a non-symlink Unix domain socket (`upgrade_sock` bound).
+#[must_use]
+pub fn is_unix_socket_ready(path: &Path) -> bool {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => !meta.file_type().is_symlink() && meta.file_type().is_socket(),
+        Err(_) => false,
+    }
 }
 
 fn read_pid_file_internal(path: &Path, allow_self: bool) -> Result<i32, LifecycleError> {
@@ -1700,5 +1734,92 @@ impl RollbackRingBuffer {
                 )
             }),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::net::UnixListener as StdUnixListener;
+    use std::process::{Command, Stdio};
+    use tempfile::TempDir;
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    #[test]
+    fn verify_daemon_pid_transition_enforces_distinct_live_pid() -> TestResult {
+        let dir = TempDir::new()?;
+        let pid_path = dir.path().join("nginora.pid");
+
+        // Missing PID file -> None
+        assert_eq!(verify_daemon_pid_transition(&pid_path, None, None), None);
+
+        let self_pid = i32::try_from(std::process::id())?;
+        write_pid_file_atomic(&pid_path, std::process::id())?;
+        assert_eq!(
+            verify_daemon_pid_transition(&pid_path, None, Some(self_pid)),
+            None,
+            "self PID must not count as transitioned daemon PID"
+        );
+
+        // Spawn a short-lived background child so we have a real live distinct PID
+        let mut child = Command::new("/bin/sleep")
+            .arg("5")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let child_pid = i32::try_from(child.id())?;
+        write_pid_file_atomic(&pid_path, child.id())?;
+
+        // Matches prior_pid -> None
+        assert_eq!(
+            verify_daemon_pid_transition(&pid_path, Some(child_pid), Some(self_pid)),
+            None
+        );
+
+        // Distinct from prior_pid & self_pid and alive -> Some(child_pid)
+        assert_eq!(
+            verify_daemon_pid_transition(&pid_path, Some(999_999), Some(self_pid)),
+            Some(child_pid)
+        );
+
+        // Kill child and reap -> no longer alive -> None
+        let _ = child.kill();
+        let _ = child.wait();
+        assert_eq!(
+            verify_daemon_pid_transition(&pid_path, Some(999_999), Some(self_pid)),
+            None
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn is_unix_socket_ready_distinguishes_socket_from_regular_file_and_symlink() -> TestResult {
+        let dir = tempfile::Builder::new()
+            .prefix("ngn-sock-")
+            .tempdir_in("/tmp")?;
+        let regular_path = dir.path().join("not_a_sock");
+        fs::write(&regular_path, b"hello")?;
+        assert!(!is_unix_socket_ready(&regular_path));
+
+        let sock_path = dir.path().join("upgrade.sock");
+        assert!(!is_unix_socket_ready(&sock_path));
+
+        match StdUnixListener::bind(&sock_path) {
+            Ok(_listener) => {
+                assert!(is_unix_socket_ready(&sock_path));
+                let link_path = dir.path().join("link.sock");
+                std::os::unix::fs::symlink(&sock_path, &link_path)?;
+                assert!(!is_unix_socket_ready(&link_path));
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+                // Sandbox denies AF_UNIX bind; regular/missing checks above succeeded.
+            }
+            Err(err) => return Err(err.into()),
+        }
+
+        Ok(())
     }
 }
