@@ -2,18 +2,20 @@
 //! configuration semantic checks (`NGN-E0145`).
 
 use std::collections::{BTreeSet, HashMap};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
+use instant_acme::RetryPolicy;
 use nginora_config::{
     AcmeChallenge, AcmeConfig, Diagnostic, DiagnosticCode, ListenConfig, NginoraConfig,
 };
 
 use crate::challenge::{Alpn01ChallengeMap, Http01ChallengeMap, normalize_sni_domain};
-use crate::client::{AcmeOrderClient, InstantAcmeClient};
-use crate::dns::Dns01Provider;
+use crate::client::{AcmeOrderClient, ExternalAccountBindingConfig, InstantAcmeClient};
+use crate::dns::{Dns01Provider, Dns01ProviderConfig, DnsHttpTransport, build_dns01_provider};
 use crate::error::AcmeError;
 use crate::storage::{CertPersistence, CertificateSummary, IssuedCertificate};
 
@@ -256,6 +258,32 @@ fn is_plaintext_port_80(listen: &ListenConfig) -> bool {
     addr == "80" || addr.ends_with(":80")
 }
 
+/// Context passed to custom [`AcmeOrderClientFactory`] closures when building or
+/// rebuilding the underlying ACME client during [`AcmeManager::reconfigure`].
+pub struct AcmeClientBuildContext<'a> {
+    /// Effective [`AcmeConfig`] snapshot.
+    pub acme_config: &'a AcmeConfig,
+    /// Certificate & account persistence handle.
+    pub persistence: &'a CertPersistence,
+    /// Shared lock-free HTTP-01 challenge map.
+    pub http01: &'a Http01ChallengeMap,
+    /// Shared lock-free TLS-ALPN-01 challenge map.
+    pub alpn01: &'a Alpn01ChallengeMap,
+    /// Active DNS-01 challenge solver, if `challenge` is `dns-01`.
+    pub dns01: Option<Arc<dyn Dns01Provider>>,
+    /// Active External Account Binding settings, if configured.
+    pub eab: Option<&'a ExternalAccountBindingConfig>,
+}
+
+/// Factory closure used to construct or rebuild an [`AcmeOrderClient`] during Tier-1 `reconfigure()`.
+pub type AcmeOrderClientFactory = Arc<
+    dyn Fn(&AcmeClientBuildContext<'_>) -> Result<Arc<dyn AcmeOrderClient>, AcmeError>
+        + Send
+        + Sync,
+>;
+
+struct OrderClientSlot(Arc<dyn AcmeOrderClient>);
+
 /// Builder for [`AcmeManager`].
 pub struct AcmeManagerBuilder {
     acme_config: AcmeConfig,
@@ -264,7 +292,13 @@ pub struct AcmeManagerBuilder {
     alpn01: Alpn01ChallengeMap,
     registry: AcmeCertRegistry,
     dns01: Option<Arc<dyn Dns01Provider>>,
+    dns_transport: Option<Arc<dyn DnsHttpTransport>>,
+    dns01_config: Dns01ProviderConfig,
+    eab: Option<ExternalAccountBindingConfig>,
+    custom_ca_root_pem: Option<PathBuf>,
+    retry_policy: Option<RetryPolicy>,
     client: Option<Arc<dyn AcmeOrderClient>>,
+    client_factory: Option<AcmeOrderClientFactory>,
     update_sink: Option<Arc<dyn CertStoreUpdateSink>>,
     lease_ttl: Duration,
     manual_renew_cooldown: Duration,
@@ -281,7 +315,13 @@ impl AcmeManagerBuilder {
             alpn01: Alpn01ChallengeMap::new(),
             registry: AcmeCertRegistry::new(),
             dns01: None,
+            dns_transport: None,
+            dns01_config: Dns01ProviderConfig::default(),
+            eab: None,
+            custom_ca_root_pem: None,
+            retry_policy: None,
             client: None,
+            client_factory: None,
             update_sink: None,
             lease_ttl: Duration::from_secs(15 * 60),
             manual_renew_cooldown: DEFAULT_MANUAL_RENEW_COOLDOWN,
@@ -341,11 +381,65 @@ impl AcmeManagerBuilder {
         self
     }
 
+    /// Registers a redirect-disabled [`DnsHttpTransport`] so [`AcmeManager::reconfigure`] can
+    /// dynamically build and rebuild `cloudflare`, `route53`, and `webhook` challenge solvers.
+    #[must_use]
+    pub fn with_dns_http_transport(mut self, transport: Arc<dyn DnsHttpTransport>) -> Self {
+        self.dns_transport = Some(transport);
+        self
+    }
+
+    /// Configures explicit `zone_id` / `webhook_url` overrides for built-in DNS-01 providers.
+    #[must_use]
+    pub fn with_dns01_config(mut self, config: Dns01ProviderConfig) -> Self {
+        self.dns01_config = config;
+        self
+    }
+
+    /// Configures External Account Binding (`kid` + base64url HMAC key) for ACME account setup.
+    #[must_use]
+    pub fn with_external_account_binding(mut self, eab: ExternalAccountBindingConfig) -> Self {
+        self.eab = Some(eab);
+        self
+    }
+
+    /// Optionally configures External Account Binding (`kid` + base64url HMAC key).
+    #[must_use]
+    pub fn with_optional_external_account_binding(
+        mut self,
+        eab: Option<ExternalAccountBindingConfig>,
+    ) -> Self {
+        self.eab = eab;
+        self
+    }
+
+    /// Configures a custom trusted CA root PEM file for the built-in [`InstantAcmeClient`].
+    #[must_use]
+    pub fn with_custom_ca_root(mut self, pem_path: impl Into<PathBuf>) -> Self {
+        self.custom_ca_root_pem = Some(pem_path.into());
+        self
+    }
+
+    /// Configures a custom polling [`RetryPolicy`] for the built-in [`InstantAcmeClient`].
+    #[must_use]
+    pub const fn with_retry_policy(mut self, policy: RetryPolicy) -> Self {
+        self.retry_policy = Some(policy);
+        self
+    }
+
     /// Overrides the ACME CA order client (defaults to [`InstantAcmeClient`]; inject
     /// [`crate::MockAcmeCaClient`] for offline tests).
     #[must_use]
     pub fn with_order_client(mut self, client: Arc<dyn AcmeOrderClient>) -> Self {
         self.client = Some(client);
+        self
+    }
+
+    /// Supplies a factory closure used to build and rebuild the [`AcmeOrderClient`] whenever
+    /// Tier-1 `reconfigure()` detects directory, challenge, DNS provider/token, or EAB changes.
+    #[must_use]
+    pub fn with_order_client_factory(mut self, factory: AcmeOrderClientFactory) -> Self {
+        self.client_factory = Some(factory);
         self
     }
 
@@ -375,14 +469,84 @@ impl AcmeManagerBuilder {
     #[must_use]
     pub fn build(self) -> AcmeManager {
         let persistence = CertPersistence::new(&self.acme_config.storage);
-        let client = self.client.unwrap_or_else(|| {
-            Arc::new(InstantAcmeClient::new(
-                persistence.clone(),
-                self.http01.clone(),
-                self.alpn01.clone(),
-                self.dns01.clone(),
-            ))
-        });
+        let effective_dns01_cfg = self
+            .dns01_config
+            .with_acme_config_fallback(&self.acme_config);
+        let effective_eab = if let Some(explicit) = self.eab {
+            Some(explicit)
+        } else {
+            match ExternalAccountBindingConfig::from_acme_config(&self.acme_config) {
+                Ok(eab) => eab,
+                Err(err) => {
+                    tracing::warn!(error = %err, "invalid ACME EAB configuration in `acme` block");
+                    None
+                }
+            }
+        };
+
+        let initial_dns01 = if let Some(explicit) = self.dns01 {
+            Some(explicit)
+        } else if let (AcmeChallenge::Dns01 { provider }, Some(transport)) =
+            (&self.acme_config.challenge, &self.dns_transport)
+        {
+            match build_dns01_provider(
+                provider,
+                self.acme_config.dns_token.as_ref(),
+                &effective_dns01_cfg,
+                Arc::clone(transport),
+            ) {
+                Ok(p) => Some(p),
+                Err(err) => {
+                    tracing::warn!(
+                        provider = %provider,
+                        error = %err,
+                        "failed to build initial ACME DNS-01 provider"
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
+        let fixed_custom_client = self.client.is_some() && self.client_factory.is_none();
+        let initial_client = if let Some(explicit) = self.client {
+            explicit
+        } else if let Some(factory) = &self.client_factory {
+            let ctx = AcmeClientBuildContext {
+                acme_config: &self.acme_config,
+                persistence: &persistence,
+                http01: &self.http01,
+                alpn01: &self.alpn01,
+                dns01: initial_dns01.clone(),
+                eab: effective_eab.as_ref(),
+            };
+            match factory(&ctx) {
+                Ok(c) => c,
+                Err(err) => {
+                    tracing::warn!(error = %err, "custom ACME client factory failed; falling back to default client");
+                    build_default_instant_client(
+                        &persistence,
+                        &self.http01,
+                        &self.alpn01,
+                        initial_dns01.clone(),
+                        effective_eab.clone(),
+                        self.custom_ca_root_pem.as_ref(),
+                        self.retry_policy,
+                    )
+                }
+            }
+        } else {
+            build_default_instant_client(
+                &persistence,
+                &self.http01,
+                &self.alpn01,
+                initial_dns01.clone(),
+                effective_eab.clone(),
+                self.custom_ca_root_pem.as_ref(),
+                self.retry_policy,
+            )
+        };
 
         AcmeManager {
             config: ArcSwap::from_pointee(self.acme_config),
@@ -391,7 +555,17 @@ impl AcmeManagerBuilder {
             alpn01: self.alpn01,
             registry: self.registry,
             persistence,
-            client,
+            dns01: ArcSwap::from_pointee(initial_dns01),
+            dns01_config: ArcSwap::from_pointee(self.dns01_config),
+            dns_transport: self.dns_transport,
+            eab: ArcSwap::from_pointee(effective_eab),
+            custom_ca_root_pem: self.custom_ca_root_pem,
+            retry_policy: self.retry_policy,
+            client: ArcSwap::from_pointee(OrderClientSlot(initial_client)),
+            client_factory: self.client_factory,
+            fixed_custom_client,
+            client_generation: AtomicU64::new(1),
+            reconfigure_lock: std::sync::Mutex::new(()),
             update_sink: self.update_sink,
             lease_ttl: self.lease_ttl,
             manual_renew_cooldown: self.manual_renew_cooldown,
@@ -400,6 +574,27 @@ impl AcmeManagerBuilder {
             renewal_errors_total: AtomicU64::new(0),
         }
     }
+}
+
+fn build_default_instant_client(
+    persistence: &CertPersistence,
+    http01: &Http01ChallengeMap,
+    alpn01: &Alpn01ChallengeMap,
+    dns01: Option<Arc<dyn Dns01Provider>>,
+    eab: Option<ExternalAccountBindingConfig>,
+    custom_ca_root_pem: Option<&PathBuf>,
+    retry_policy: Option<RetryPolicy>,
+) -> Arc<dyn AcmeOrderClient> {
+    let mut client =
+        InstantAcmeClient::new(persistence.clone(), http01.clone(), alpn01.clone(), dns01)
+            .with_optional_external_account_binding(eab);
+    if let Some(root) = custom_ca_root_pem {
+        client = client.with_custom_ca_root(root);
+    }
+    if let Some(policy) = retry_policy {
+        client = client.with_retry_policy(policy);
+    }
+    Arc::new(client)
 }
 
 /// Central Control Plane Automated TLS coordinator (`nginora-acme`).
@@ -413,7 +608,18 @@ pub struct AcmeManager {
     alpn01: Alpn01ChallengeMap,
     registry: AcmeCertRegistry,
     persistence: CertPersistence,
-    client: Arc<dyn AcmeOrderClient>,
+    dns01: ArcSwap<Option<Arc<dyn Dns01Provider>>>,
+    dns01_config: ArcSwap<Dns01ProviderConfig>,
+    dns_transport: Option<Arc<dyn DnsHttpTransport>>,
+    eab: ArcSwap<Option<ExternalAccountBindingConfig>>,
+    custom_ca_root_pem: Option<PathBuf>,
+    retry_policy: Option<RetryPolicy>,
+    client: ArcSwap<OrderClientSlot>,
+    client_factory: Option<AcmeOrderClientFactory>,
+    fixed_custom_client: bool,
+    client_generation: AtomicU64,
+    /// Control-Plane-only serialization for `reconfigure()` (never acquired on Data Plane).
+    reconfigure_lock: std::sync::Mutex<()>,
     update_sink: Option<Arc<dyn CertStoreUpdateSink>>,
     lease_ttl: Duration,
     manual_renew_cooldown: Duration,
@@ -484,14 +690,193 @@ impl AcmeManager {
         self.domain_groups.load_full()
     }
 
+    /// Returns the monotonic generation counter of the active underlying ACME client/solver
+    /// (`1` on initial build; incremented each time [`Self::reconfigure`] rebuilds it).
+    #[must_use]
+    pub fn client_generation(&self) -> u64 {
+        self.client_generation.load(Ordering::SeqCst)
+    }
+
+    /// Returns the currently active DNS-01 challenge solver, if any.
+    #[must_use]
+    pub fn current_dns01_provider(&self) -> Option<Arc<dyn Dns01Provider>> {
+        self.dns01.load().as_ref().clone()
+    }
+
+    /// Returns the currently active External Account Binding configuration, if any.
+    #[must_use]
+    pub fn current_eab_config(&self) -> Option<ExternalAccountBindingConfig> {
+        self.eab.load().as_ref().clone()
+    }
+
+    /// Returns the currently active [`Dns01ProviderConfig`] overrides.
+    #[must_use]
+    pub fn current_dns01_config(&self) -> Dns01ProviderConfig {
+        (*self.dns01_config.load_full()).clone()
+    }
+
     /// Atomically updates the active [`AcmeConfig`] and managed virtual-host domains during a
     /// Tier-1 soft reload (`SIGHUP` or `POST /v1/config/reload`).
+    ///
+    /// Rebuilds the underlying ACME client and challenge solver whenever `directory`,
+    /// `challenge` type, `dns_provider`, `dns_token`, or EAB settings change.
     pub fn reconfigure(&self, nginora_config: &NginoraConfig) {
-        if let Some(acme) = &nginora_config.acme {
-            self.config.store(Arc::new(acme.clone()));
+        if let Err(err) = self.reconfigure_internal(nginora_config, None) {
+            tracing::warn!(error = %err, "ACME reconfigure reported an error rebuilding DNS-01 solver/client");
         }
+    }
+
+    /// Atomically updates [`AcmeConfig`], managed domains, External Account Binding (`eab`), and
+    /// [`Dns01ProviderConfig`] overrides during a Tier-1 soft reload, returning `Ok(true)` if the
+    /// underlying ACME client and challenge solver were rebuilt.
+    pub fn reconfigure_with_options(
+        &self,
+        nginora_config: &NginoraConfig,
+        eab: Option<ExternalAccountBindingConfig>,
+        dns_config: Dns01ProviderConfig,
+    ) -> Result<bool, AcmeError> {
+        self.reconfigure_internal(nginora_config, Some((eab, dns_config)))
+    }
+
+    fn reconfigure_internal(
+        &self,
+        nginora_config: &NginoraConfig,
+        extra_opts: Option<(Option<ExternalAccountBindingConfig>, Dns01ProviderConfig)>,
+    ) -> Result<bool, AcmeError> {
+        let _guard = self
+            .reconfigure_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+        let prev_cfg = self.config.load_full();
+        let prev_eab = self.eab.load_full();
+        let prev_dns_cfg = self.dns01_config.load_full();
+
+        let next_cfg = nginora_config
+            .acme
+            .as_ref()
+            .cloned()
+            .unwrap_or_else(|| (*prev_cfg).clone());
+
+        let (next_eab, next_dns_cfg) = match extra_opts {
+            Some((eab, dns_cfg)) => {
+                let resolved_eab = match eab {
+                    Some(explicit) => Some(explicit),
+                    None => ExternalAccountBindingConfig::from_acme_config(&next_cfg)?,
+                };
+                (resolved_eab, dns_cfg)
+            }
+            None => {
+                let eab_from_cfg = ExternalAccountBindingConfig::from_acme_config(&next_cfg)?;
+                let eab = if prev_cfg.eab_kid != next_cfg.eab_kid
+                    || prev_cfg.eab_hmac_key != next_cfg.eab_hmac_key
+                {
+                    eab_from_cfg
+                } else {
+                    (*prev_eab).clone().or(eab_from_cfg)
+                };
+                (eab, (*prev_dns_cfg).clone())
+            }
+        };
+
+        let effective_next_dns_cfg = next_dns_cfg.with_acme_config_fallback(&next_cfg);
+
+        let needs_rebuild = prev_cfg.directory != next_cfg.directory
+            || prev_cfg.challenge != next_cfg.challenge
+            || prev_cfg.dns_token != next_cfg.dns_token
+            || prev_cfg.dns_zone_id != next_cfg.dns_zone_id
+            || prev_cfg.dns_webhook_url != next_cfg.dns_webhook_url
+            || prev_cfg.eab_kid != next_cfg.eab_kid
+            || prev_cfg.eab_hmac_key != next_cfg.eab_hmac_key
+            || prev_cfg.storage != next_cfg.storage
+            || prev_eab.as_ref() != &next_eab
+            || prev_dns_cfg.as_ref() != &next_dns_cfg;
+
+        let mut rebuild_error: Option<AcmeError> = None;
+        let mut rebuilt = false;
+
+        if needs_rebuild {
+            let next_dns01 = match &next_cfg.challenge {
+                AcmeChallenge::Http01 | AcmeChallenge::TlsAlpn01 => None,
+                AcmeChallenge::Dns01 { provider } => {
+                    if let Some(transport) = &self.dns_transport {
+                        match build_dns01_provider(
+                            provider,
+                            next_cfg.dns_token.as_ref(),
+                            &effective_next_dns_cfg,
+                            Arc::clone(transport),
+                        ) {
+                            Ok(built) => Some(built),
+                            Err(err) => {
+                                rebuild_error = Some(err);
+                                None
+                            }
+                        }
+                    } else if prev_cfg.challenge == next_cfg.challenge
+                        && prev_cfg.dns_token == next_cfg.dns_token
+                        && prev_cfg.dns_zone_id == next_cfg.dns_zone_id
+                        && prev_cfg.dns_webhook_url == next_cfg.dns_webhook_url
+                        && prev_dns_cfg.as_ref() == &next_dns_cfg
+                    {
+                        self.dns01.load().as_ref().clone()
+                    } else {
+                        None
+                    }
+                }
+            };
+
+            self.dns01.store(Arc::new(next_dns01.clone()));
+
+            let persistence_for_client = CertPersistence::new(&next_cfg.storage);
+            if let Some(factory) = &self.client_factory {
+                let ctx = AcmeClientBuildContext {
+                    acme_config: &next_cfg,
+                    persistence: &persistence_for_client,
+                    http01: &self.http01,
+                    alpn01: &self.alpn01,
+                    dns01: next_dns01,
+                    eab: next_eab.as_ref(),
+                };
+                match factory(&ctx) {
+                    Ok(new_client) => {
+                        self.client.store(Arc::new(OrderClientSlot(new_client)));
+                        self.client_generation.fetch_add(1, Ordering::SeqCst);
+                        rebuilt = true;
+                    }
+                    Err(err) => {
+                        if rebuild_error.is_none() {
+                            rebuild_error = Some(err);
+                        }
+                    }
+                }
+            } else if !self.fixed_custom_client {
+                let new_client = build_default_instant_client(
+                    &persistence_for_client,
+                    &self.http01,
+                    &self.alpn01,
+                    next_dns01,
+                    next_eab.clone(),
+                    self.custom_ca_root_pem.as_ref(),
+                    self.retry_policy,
+                );
+                self.client.store(Arc::new(OrderClientSlot(new_client)));
+                self.client_generation.fetch_add(1, Ordering::SeqCst);
+                rebuilt = true;
+            }
+        }
+
+        if nginora_config.acme.is_some() {
+            self.config.store(Arc::new(next_cfg));
+        }
+        self.eab.store(Arc::new(next_eab));
+        self.dns01_config.store(Arc::new(next_dns_cfg));
         let groups = extract_acme_domain_groups(nginora_config);
         self.domain_groups.store(Arc::new(groups));
+
+        match rebuild_error {
+            Some(err) => Err(err),
+            None => Ok(rebuilt),
+        }
     }
 
     /// Loads all previously issued `0600` certificates from disk on startup (`spawn_blocking`),
@@ -666,7 +1051,8 @@ impl AcmeManager {
             .await?;
 
         let cfg = self.config.load_full();
-        let order_res = self.client.issue_certificate(&cfg, domains).await;
+        let client_slot = self.client.load_full();
+        let order_res = client_slot.0.issue_certificate(&cfg, domains).await;
 
         let publish_res = match order_res {
             Ok(cert) => {

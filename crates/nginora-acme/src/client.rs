@@ -1,15 +1,18 @@
 //! RFC 8555 ACME order execution client built on `instant-acme` (`>= 0.8`), plus an offline
 //! challenge-verifying `MockAcmeCaClient` for deterministic unit and conformance tests.
 
+use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use instant_acme::{
-    Account, AccountCredentials, AuthorizationStatus, ChallengeType, Identifier, NewAccount,
-    NewOrder, Order, OrderStatus, RetryPolicy,
+    Account, AccountCredentials, AuthorizationStatus, ChallengeType, ExternalAccountKey,
+    HttpClient, Identifier, NewAccount, NewOrder, Order, OrderStatus, RetryPolicy,
 };
 use nginora_config::{AcmeChallenge, AcmeConfig, SecretString};
 use rcgen::{
@@ -36,6 +39,131 @@ pub trait AcmeOrderClient: Send + Sync + 'static {
     ) -> BoxFuture<'a, Result<IssuedCertificate, AcmeError>>;
 }
 
+/// External Account Binding (RFC 8555 §7.3.4) configuration (`kid` + base64url HMAC key)
+/// required by CAs such as ZeroSSL or Google Trust Services during account creation.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ExternalAccountBindingConfig {
+    /// Key identifier (`kid`) provided by the ACME CA.
+    pub kid: String,
+    /// Base64url-encoded (with or without `=` padding) HMAC-SHA256 secret key.
+    pub hmac_key_b64url: SecretString,
+}
+
+impl fmt::Debug for ExternalAccountBindingConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ExternalAccountBindingConfig")
+            .field("kid", &self.kid)
+            .field("hmac_key_b64url", &self.hmac_key_b64url)
+            .finish()
+    }
+}
+
+impl ExternalAccountBindingConfig {
+    /// Creates an [`ExternalAccountBindingConfig`] from `kid` and a base64url-encoded HMAC key.
+    #[must_use]
+    pub fn new(kid: impl Into<String>, hmac_key_b64url: SecretString) -> Self {
+        Self {
+            kid: kid.into(),
+            hmac_key_b64url,
+        }
+    }
+
+    /// Extracts EAB credentials from [`AcmeConfig`] (`eab_kid` and `eab_hmac_key`) if configured.
+    pub fn from_acme_config(config: &AcmeConfig) -> Result<Option<Self>, AcmeError> {
+        let kid = config
+            .eab_kid
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(ToOwned::to_owned);
+        let hmac_key = config
+            .eab_hmac_key
+            .as_ref()
+            .filter(|v| !v.expose().trim().is_empty())
+            .cloned();
+        match (kid, hmac_key) {
+            (Some(k), Some(secret)) => Ok(Some(Self {
+                kid: k,
+                hmac_key_b64url: secret,
+            })),
+            (None, None) => Ok(None),
+            _ => Err(AcmeError::Config(
+                "both `eab_kid` and `eab_hmac_key` must be configured together in `acme {}`"
+                    .to_owned(),
+            )),
+        }
+    }
+
+    /// Loads EAB credentials from `NGINORA_ACME_EAB_KID` and `NGINORA_ACME_EAB_HMAC_KEY`
+    /// environment variables if both are set and non-empty.
+    pub fn from_env() -> Result<Option<Self>, AcmeError> {
+        Self::from_env_with(|key| std::env::var(key).ok())
+    }
+
+    /// Loads EAB credentials using a custom environment-lookup function (for deterministic tests).
+    pub fn from_env_with<F>(mut get_env: F) -> Result<Option<Self>, AcmeError>
+    where
+        F: FnMut(&str) -> Option<String>,
+    {
+        let kid = get_env("NGINORA_ACME_EAB_KID")
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty());
+        let hmac_key = get_env("NGINORA_ACME_EAB_HMAC_KEY")
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty());
+        match (kid, hmac_key) {
+            (Some(k), Some(secret)) => Ok(Some(Self {
+                kid: k,
+                hmac_key_b64url: SecretString::new(secret),
+            })),
+            (None, None) => Ok(None),
+            _ => Err(AcmeError::Config(
+                "both `NGINORA_ACME_EAB_KID` and `NGINORA_ACME_EAB_HMAC_KEY` must be set together"
+                    .to_owned(),
+            )),
+        }
+    }
+
+    /// Validates `kid` and base64url-decodes the raw HMAC key bytes.
+    pub fn decode_hmac_key(&self) -> Result<Vec<u8>, AcmeError> {
+        let kid = self.kid.trim();
+        if kid.is_empty() {
+            return Err(AcmeError::Config(
+                "ACME External Account Binding `kid` must not be empty".to_owned(),
+            ));
+        }
+        let raw_b64 = self.hmac_key_b64url.expose().trim().trim_end_matches('=');
+        if raw_b64.is_empty() {
+            return Err(AcmeError::Config(
+                "ACME External Account Binding HMAC key must not be empty".to_owned(),
+            ));
+        }
+        let decoded = URL_SAFE_NO_PAD.decode(raw_b64).map_err(|err| {
+            AcmeError::Config(format!(
+                "invalid base64url ACME External Account Binding HMAC key: {err}"
+            ))
+        })?;
+        if decoded.is_empty() {
+            return Err(AcmeError::Config(
+                "decoded ACME External Account Binding HMAC key must not be empty".to_owned(),
+            ));
+        }
+        Ok(decoded)
+    }
+
+    /// Converts this configuration into an [`instant_acme::ExternalAccountKey`].
+    pub fn to_external_account_key(&self) -> Result<ExternalAccountKey, AcmeError> {
+        let key_bytes = self.decode_hmac_key()?;
+        Ok(ExternalAccountKey::new(
+            self.kid.trim().to_owned(),
+            &key_bytes,
+        ))
+    }
+}
+
+/// Factory closure producing an [`instant_acme::HttpClient`] (used for custom TLS roots or tests).
+pub type AcmeHttpClientFactory = Arc<dyn Fn() -> Box<dyn HttpClient> + Send + Sync>;
+
 /// Production RFC 8555 ACME client powered by `instant-acme`.
 pub struct InstantAcmeClient {
     persistence: CertPersistence,
@@ -43,6 +171,8 @@ pub struct InstantAcmeClient {
     alpn01: Alpn01ChallengeMap,
     dns01: Option<Arc<dyn Dns01Provider>>,
     custom_ca_root_pem: Option<PathBuf>,
+    http_client_factory: Option<AcmeHttpClientFactory>,
+    eab: Option<ExternalAccountBindingConfig>,
     retry_policy: RetryPolicy,
     cached_account: ArcSwap<Option<(String, Account)>>,
     /// Control-Plane singleflight guard preventing concurrent account registrations from racing (`NGN-SEC-064`).
@@ -54,6 +184,7 @@ impl std::fmt::Debug for InstantAcmeClient {
         f.debug_struct("InstantAcmeClient")
             .field("persistence", &self.persistence)
             .field("has_dns01", &self.dns01.is_some())
+            .field("has_eab", &self.eab.is_some())
             .field("custom_ca_root_pem", &self.custom_ca_root_pem)
             .finish()
     }
@@ -87,6 +218,8 @@ impl InstantAcmeClient {
             alpn01,
             dns01,
             custom_ca_root_pem: None,
+            http_client_factory: None,
+            eab: None,
             retry_policy: RetryPolicy::new()
                 .initial_delay(Duration::from_millis(500))
                 .backoff(2.0)
@@ -103,6 +236,45 @@ impl InstantAcmeClient {
         self
     }
 
+    /// Configures External Account Binding (`kid` + base64url HMAC key) for account registration.
+    #[must_use]
+    pub fn with_external_account_binding(mut self, eab: ExternalAccountBindingConfig) -> Self {
+        self.eab = Some(eab);
+        self
+    }
+
+    /// Optionally configures External Account Binding (`kid` + base64url HMAC key).
+    #[must_use]
+    pub fn with_optional_external_account_binding(
+        mut self,
+        eab: Option<ExternalAccountBindingConfig>,
+    ) -> Self {
+        self.eab = eab;
+        self
+    }
+
+    /// Overrides the `instant-acme` HTTP transport factory (primarily for mock/in-memory CA tests).
+    #[must_use]
+    pub fn with_http_client_factory<F>(mut self, factory: F) -> Self
+    where
+        F: Fn() -> Box<dyn HttpClient> + Send + Sync + 'static,
+    {
+        self.http_client_factory = Some(Arc::new(factory));
+        self
+    }
+
+    /// Returns the configured External Account Binding settings, if any.
+    #[must_use]
+    pub const fn external_account_binding(&self) -> Option<&ExternalAccountBindingConfig> {
+        self.eab.as_ref()
+    }
+
+    /// Returns the registered DNS-01 provider, if any.
+    #[must_use]
+    pub const fn dns01_provider(&self) -> Option<&Arc<dyn Dns01Provider>> {
+        self.dns01.as_ref()
+    }
+
     /// Overrides the polling [`RetryPolicy`] used while waiting for ACME order readiness.
     #[must_use]
     pub const fn with_retry_policy(mut self, policy: RetryPolicy) -> Self {
@@ -111,7 +283,9 @@ impl InstantAcmeClient {
     }
 
     fn build_account_builder(&self) -> Result<instant_acme::AccountBuilder, AcmeError> {
-        if let Some(root_pem) = &self.custom_ca_root_pem {
+        if let Some(factory) = &self.http_client_factory {
+            Ok(Account::builder_with_http(factory()))
+        } else if let Some(root_pem) = &self.custom_ca_root_pem {
             Ok(Account::builder_with_root(root_pem)?)
         } else {
             Ok(Account::builder()?)
@@ -163,6 +337,18 @@ impl InstantAcmeClient {
         };
         let contact_vec: Vec<&str> = mailto.as_deref().into_iter().collect();
 
+        let effective_eab = match &self.eab {
+            Some(explicit) => Some(explicit.clone()),
+            None => match ExternalAccountBindingConfig::from_acme_config(config)? {
+                Some(from_cfg) => Some(from_cfg),
+                None => ExternalAccountBindingConfig::from_env()?,
+            },
+        };
+        let eab_key = effective_eab
+            .as_ref()
+            .map(ExternalAccountBindingConfig::to_external_account_key)
+            .transpose()?;
+
         let builder = self.build_account_builder()?;
         let (account, credentials) = builder
             .create(
@@ -172,7 +358,7 @@ impl InstantAcmeClient {
                     only_return_existing: false,
                 },
                 config.directory.clone(),
-                None,
+                eab_key.as_ref(),
             )
             .await?;
 
