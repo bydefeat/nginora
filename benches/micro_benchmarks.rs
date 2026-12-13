@@ -728,7 +728,7 @@ fn bench_suite_router(
             let mut engine = VarEngine::new(&var_tables, &ctx, &mut bag);
             let out =
                 ProxyPassRewriter::rewrite(&pp_raw, black_box(raw_target), &mut engine, false);
-            black_box(out);
+            let _ = black_box(out);
         });
         results.push(res);
     }
@@ -752,7 +752,7 @@ fn bench_suite_router(
                 let mut bag = LazyVarBag::new();
                 let mut engine = VarEngine::new(&var_tables, &ctx, &mut bag);
                 let out = ProxyPassRewriter::rewrite(&pp_prefix, raw_target, &mut engine, false);
-                black_box(out);
+                let _ = black_box(out);
             }
         });
         results.push(res);
@@ -779,7 +779,7 @@ fn bench_suite_router(
             let mut engine = VarEngine::new(&var_tables, &ctx, &mut bag);
             let out =
                 ProxyPassRewriter::rewrite(&pp_dynamic, black_box(raw_target), &mut engine, false);
-            black_box(out);
+            let _ = black_box(out);
         });
         results.push(res);
     }
