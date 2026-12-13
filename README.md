@@ -69,6 +69,21 @@ flowchart LR
 
 ---
 
+## Installation
+
+Install prebuilt Linux binaries (`.deb`, `.rpm`, or portable static OpenSSL `.tar.gz` with automatic `SHA256SUMS` verification and Tier-2 zero-downtime upgrade if already running):
+
+```bash
+# Install latest release (auto-detects Linux x86_64/aarch64, glibc/musl, deb/rpm/tar)
+curl -fsSL https://nginora.com/install.sh | sudo sh
+
+# Pin a specific version or install binary-only without systemd
+curl -fsSL https://nginora.com/install.sh | sudo sh -s -- --version v0.1.0
+curl -fsSL https://nginora.com/install.sh | sh -s -- --no-systemd
+```
+
+---
+
 ## Quick Start (Target Production UX)
 
 ### 1. Write or Reuse an Nginx `.conf` File

@@ -182,10 +182,13 @@ jobs:
           ARCHIVE_BASENAME="nginora-${VERSION_TAG}-${TARGET}"
           STAGE="dist/${ARCHIVE_BASENAME}"
 
-          mkdir -p "${STAGE}/examples" "${STAGE}/systemd"
+          mkdir -p "${STAGE}/examples" "${STAGE}/systemd" "${STAGE}/logrotate"
           install -m 0755 "target/${TARGET}/release/nginora" "${STAGE}/nginora"
           install -m 0644 examples/nginora.conf examples/nginx-dropin.conf "${STAGE}/examples/"
           install -m 0644 packaging/systemd/nginora.service "${STAGE}/systemd/nginora.service"
+          install -m 0644 packaging/systemd/nginora.sysusers "${STAGE}/systemd/nginora.sysusers"
+          install -m 0644 packaging/systemd/nginora.tmpfiles "${STAGE}/systemd/nginora.tmpfiles"
+          install -m 0644 packaging/logrotate/nginora "${STAGE}/logrotate/nginora"
           install -m 0644 README.md LICENSE "${STAGE}/"
 
           tar -C dist -czf "dist/${ARCHIVE_BASENAME}.tar.gz" "${ARCHIVE_BASENAME}"
@@ -428,6 +431,9 @@ jobs:
       id-token: write
       attestations: write
     steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
       - name: Download all release packages and SBOM
         uses: actions/download-artifact@v4
         with:
@@ -488,3 +494,4 @@ jobs:
             dist/SHA256SUMS
             dist/SHA256SUMS.sig
             dist/SHA256SUMS.pem
+            scripts/install.sh
