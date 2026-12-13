@@ -222,7 +222,7 @@ jobs:
           Architecture: ${DEB_ARCH}
           Installed-Size: ${INSTALLED_KB}
           Maintainer: Nginora Maintainers <maintainers@nginora.io>
-          Homepage: https://github.com/nginora/nginora
+          Homepage: https://github.com/dev2k6/nginora
           Depends: libc6, adduser, ca-certificates
           Recommends: logrotate
           Description: High-performance Pingora reverse proxy, API gateway, and WAF

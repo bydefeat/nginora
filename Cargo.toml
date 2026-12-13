@@ -73,9 +73,7 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.85"
 license = "Apache-2.0"
-repository = "https://github.com/nginora/nginora"
-homepage = "https://github.com/nginora/nginora"
-authors = ["Nginora Contributors"]
+repository = "https://github.com/dev2k6/nginora"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
@@ -188,4 +186,3 @@ wiremock = "0.6"
 insta = { version = "1", features = ["yaml", "json"] }
 proptest = "1"
 tempfile = "3"
-rand = "0.9"

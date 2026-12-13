@@ -1,6 +1,6 @@
 [Unit]
 Description=Nginora — High-Performance Pingora Reverse Proxy, API Gateway & WAF
-Documentation=https://github.com/nginora/nginora
+Documentation=https://github.com/dev2k6/nginora
 After=network-online.target remote-fs.target nss-lookup.target
 Wants=network-online.target
 

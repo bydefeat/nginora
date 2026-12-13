@@ -4,7 +4,7 @@ Release:        1%{?dist}
 Summary:        High-performance Pingora reverse proxy, API gateway, and WAF
 
 License:        Apache-2.0
-URL:            https://github.com/nginora/nginora
+URL:            https://github.com/dev2k6/nginora
 Source0:        %{name}-%{version}.tar.gz
 
 BuildRequires:  cargo >= 1.85

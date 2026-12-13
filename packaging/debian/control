@@ -12,9 +12,9 @@ Build-Depends:
  clang,
  perl
 Standards-Version: 4.6.2
-Homepage: https://github.com/nginora/nginora
-Vcs-Git: https://github.com/nginora/nginora.git
-Vcs-Browser: https://github.com/nginora/nginora
+Homepage: https://github.com/dev2k6/nginora
+Vcs-Git: https://github.com/dev2k6/nginora.git
+Vcs-Browser: https://github.com/dev2k6/nginora
 Rules-Requires-Root: no
 
 Package: nginora
