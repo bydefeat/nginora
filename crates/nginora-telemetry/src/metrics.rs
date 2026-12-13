@@ -1,8 +1,12 @@
-//! Prometheus metrics catalog (`docs/OPERATIONS_AND_DEPLOYMENT.md` §3.1), `/metrics` text
-//! exposition encoder, and lightweight async scrape endpoint listener.
+//! Prometheus metrics catalog (`docs/OPERATIONS_AND_DEPLOYMENT.md` §3.1), bounded-cardinality
+//! protection (`NGN-SEC-018`), `/metrics` text exposition encoder, and concurrency-gated async
+//! scrape endpoint listener (`NGN-SEC-066`).
 
+use std::collections::hash_map::RandomState;
+use std::hash::{BuildHasher, Hasher};
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use nginora_config::{MetricsConfig, ReloadTier};
@@ -12,12 +16,21 @@ use prometheus::{
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpListener;
-use tokio::sync::watch;
+use tokio::sync::{Semaphore, watch};
 
 use crate::error::TelemetryError;
 
 /// Standard Prometheus text exposition `Content-Type` header value.
 pub const PROMETHEUS_CONTENT_TYPE: &str = "text/plain; version=0.0.4; charset=utf-8";
+
+/// Default maximum distinct label-tuple time series across a [`MetricsRegistry`] (`NGN-SEC-018`).
+pub const DEFAULT_MAX_METRIC_SERIES: usize = 4096;
+
+/// Fallback label value emitted when [`MetricsRegistry`] reaches its `max_series` cardinality cap.
+pub const METRIC_OVERFLOW_LABEL: &str = "_overflow";
+
+/// Default maximum concurrent `/metrics` HTTP scrape tasks (`NGN-SEC-066`).
+pub const DEFAULT_MAX_CONCURRENT_SCRAPES: usize = 64;
 
 /// Default latency histogram buckets (`0.001..=10.0` seconds) specified in
 /// `docs/OPERATIONS_AND_DEPLOYMENT.md` §3.1.
@@ -140,6 +153,37 @@ const METRIC_DESCRIPTORS: [MetricDescriptor; 17] = [
     },
 ];
 
+/// Normalizes an HTTP request method into a bounded `&'static str` label (`NGN-SEC-018`).
+///
+/// Standard RFC 9110 / RFC 5789 HTTP methods map to their canonical uppercase static strings;
+/// arbitrary or attacker-supplied extension tokens map to `"OTHER"`, preventing unbounded
+/// Prometheus time-series heap growth.
+#[inline]
+#[must_use]
+pub fn normalize_http_method(method: &str) -> &'static str {
+    if method.eq_ignore_ascii_case("GET") {
+        "GET"
+    } else if method.eq_ignore_ascii_case("POST") {
+        "POST"
+    } else if method.eq_ignore_ascii_case("HEAD") {
+        "HEAD"
+    } else if method.eq_ignore_ascii_case("PUT") {
+        "PUT"
+    } else if method.eq_ignore_ascii_case("DELETE") {
+        "DELETE"
+    } else if method.eq_ignore_ascii_case("OPTIONS") {
+        "OPTIONS"
+    } else if method.eq_ignore_ascii_case("PATCH") {
+        "PATCH"
+    } else if method.eq_ignore_ascii_case("CONNECT") {
+        "CONNECT"
+    } else if method.eq_ignore_ascii_case("TRACE") {
+        "TRACE"
+    } else {
+        "OTHER"
+    }
+}
+
 /// Maps an HTTP numeric status code into a bounded-cardinality `status_class` label value.
 #[inline]
 #[must_use]
@@ -179,13 +223,113 @@ impl UpstreamHealthState {
     }
 }
 
+/// Lock-free fixed-capacity open-addressed hash table bounding total distinct Prometheus
+/// label-tuple time series across a [`MetricsRegistry`] (`NGN-SEC-018`).
+struct SeriesCardinalityGuard {
+    table: Box<[AtomicU64]>,
+    mask: usize,
+    count: AtomicUsize,
+    max_series: usize,
+    hash_state: RandomState,
+}
+
+impl SeriesCardinalityGuard {
+    const MAX_PROBES: usize = 16;
+
+    fn new(max_series: usize) -> Self {
+        let capped_max = max_series.max(1);
+        let raw_slots = capped_max.saturating_mul(4).max(64);
+        let slot_count = raw_slots.checked_next_power_of_two().unwrap_or(65_536);
+        let mut slots = Vec::with_capacity(slot_count);
+        slots.resize_with(slot_count, || AtomicU64::new(0));
+        Self {
+            table: slots.into_boxed_slice(),
+            mask: slot_count - 1,
+            count: AtomicUsize::new(0),
+            max_series: capped_max,
+            hash_state: RandomState::new(),
+        }
+    }
+
+    #[inline]
+    fn fingerprint(&self, metric_id: u8, labels: &[&str]) -> u64 {
+        let mut hasher = self.hash_state.build_hasher();
+        hasher.write_u8(metric_id);
+        for lbl in labels {
+            hasher.write_usize(lbl.len());
+            hasher.write(lbl.as_bytes());
+        }
+        let h = hasher.finish();
+        if h == 0 { 1 } else { h }
+    }
+
+    #[inline]
+    fn try_reserve_series_slot(&self) -> bool {
+        let mut cur = self.count.load(Ordering::Acquire);
+        while cur < self.max_series {
+            match self.count.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return true,
+                Err(actual) => cur = actual,
+            }
+        }
+        false
+    }
+
+    /// Returns `true` if `(metric_id, labels)` was already admitted or fits within `max_series`;
+    /// returns `false` once the cardinality ceiling is reached so callers fall back to
+    /// [`METRIC_OVERFLOW_LABEL`].
+    #[inline]
+    fn admit(&self, metric_id: u8, labels: &[&str]) -> bool {
+        let fp = self.fingerprint(metric_id, labels);
+        let base = usize::try_from(fp).unwrap_or(0);
+
+        for step in 0..Self::MAX_PROBES {
+            let idx = base.wrapping_add(step) & self.mask;
+            let Some(slot) = self.table.get(idx) else {
+                return false;
+            };
+            let current = slot.load(Ordering::Acquire);
+            if current == fp {
+                return true;
+            }
+            if current == 0 {
+                if !self.try_reserve_series_slot() {
+                    return false;
+                }
+                match slot.compare_exchange(0, fp, Ordering::AcqRel, Ordering::Acquire) {
+                    Ok(_) => return true,
+                    Err(actual) => {
+                        self.count.fetch_sub(1, Ordering::Release);
+                        if actual == fp {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    #[inline]
+    fn active_count(&self) -> usize {
+        self.count.load(Ordering::Acquire)
+    }
+}
+
 /// Isolated, lock-free Prometheus metrics registry containing all 17 Nginora metrics.
 ///
-/// All Data Plane recording helpers use `get_metric_with_label_values` and ignore impossible
-/// arity mismatches rather than panicking, upholding the Zero-Panic Data Plane invariant.
+/// All Data Plane recording helpers use `get_metric_with_label_values`, normalize unbounded
+/// labels (`normalize_http_method`), enforce a lock-free `max_series` cardinality cap, and
+/// ignore impossible arity mismatches rather than panicking.
 #[derive(Clone)]
 pub struct MetricsRegistry {
     registry: Registry,
+    cardinality: Arc<SeriesCardinalityGuard>,
     /// `nginora_http_requests_total{server, location, method, status_class}`
     pub http_requests_total: IntCounterVec,
     /// `nginora_http_request_duration_seconds{server, location}`
@@ -207,7 +351,7 @@ pub struct MetricsRegistry {
     /// `nginora_waf_body_truncated_total{server, location}`
     pub waf_body_truncated_total: IntCounterVec,
     /// `nginora_ratelimit_rejections_total{zone}`
-    pub ratelimit_rejections_total: IntCounterVec,
+    pub ratelimit_rejections_total: IntGaugeOrCounterVecAlias,
     /// `nginora_tls_cert_expiry_timestamp_seconds{domain}`
     pub tls_cert_expiry_timestamp_seconds: IntGaugeVec,
     /// `nginora_acme_renewal_errors_total{domain, challenge}`
@@ -222,22 +366,37 @@ pub struct MetricsRegistry {
     pub mirror_dropped_total: IntCounterVec,
 }
 
+type IntGaugeOrCounterVecAlias = IntCounterVec;
+
 impl std::fmt::Debug for MetricsRegistry {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("MetricsRegistry")
             .field("snapshot_epoch", &self.config_snapshot_epoch.get())
             .field("access_log_dropped", &self.access_log_dropped_total.get())
+            .field("active_series", &self.active_series_count())
+            .field("max_series", &self.max_series())
             .finish()
     }
 }
 
 impl MetricsRegistry {
-    /// Constructs a new isolated [`MetricsRegistry`] with all 17 Nginora collectors registered.
+    /// Constructs a new isolated [`MetricsRegistry`] with all 17 Nginora collectors registered
+    /// and the default [`DEFAULT_MAX_METRIC_SERIES`] (`4,096`) cardinality cap.
     ///
     /// # Errors
     ///
     /// Returns [`TelemetryError::Prometheus`] only if collector registration fails.
     pub fn new() -> Result<Self, TelemetryError> {
+        Self::with_max_series(DEFAULT_MAX_METRIC_SERIES)
+    }
+
+    /// Constructs a new isolated [`MetricsRegistry`] with an explicit maximum distinct label-series
+    /// cardinality ceiling (`NGN-SEC-018`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TelemetryError::Prometheus`] only if collector registration fails.
+    pub fn with_max_series(max_series: usize) -> Result<Self, TelemetryError> {
         let registry = Registry::new();
 
         let http_requests_total = IntCounterVec::new(
@@ -391,6 +550,7 @@ impl MetricsRegistry {
 
         Ok(Self {
             registry,
+            cardinality: Arc::new(SeriesCardinalityGuard::new(max_series)),
             http_requests_total,
             http_request_duration_seconds,
             upstream_request_duration_seconds,
@@ -418,8 +578,22 @@ impl MetricsRegistry {
         &self.registry
     }
 
+    /// Returns the number of distinct non-overflow label-tuple series admitted so far.
+    #[inline]
+    #[must_use]
+    pub fn active_series_count(&self) -> usize {
+        self.cardinality.active_count()
+    }
+
+    /// Returns the configured maximum distinct label-tuple series ceiling (`NGN-SEC-018`).
+    #[inline]
+    #[must_use]
+    pub fn max_series(&self) -> usize {
+        self.cardinality.max_series
+    }
+
     /// Records a completed downstream HTTP request (`nginora_http_requests_total` and
-    /// `nginora_http_request_duration_seconds`).
+    /// `nginora_http_request_duration_seconds`), normalizing `method` via [`normalize_http_method`].
     #[inline]
     pub fn record_http_request(
         &self,
@@ -429,18 +603,37 @@ impl MetricsRegistry {
         status: u16,
         duration: Duration,
     ) {
+        let norm_method = normalize_http_method(method);
         let status_class = http_status_class(status);
-        if let Ok(counter) = self.http_requests_total.get_metric_with_label_values(&[
-            server,
-            location,
-            method,
-            status_class,
-        ]) {
+
+        let req_labels = if self
+            .cardinality
+            .admit(1, &[server, location, norm_method, status_class])
+        {
+            [server, location, norm_method, status_class]
+        } else {
+            [
+                METRIC_OVERFLOW_LABEL,
+                METRIC_OVERFLOW_LABEL,
+                norm_method,
+                status_class,
+            ]
+        };
+        if let Ok(counter) = self
+            .http_requests_total
+            .get_metric_with_label_values(&req_labels)
+        {
             counter.inc();
         }
+
+        let dur_labels = if self.cardinality.admit(2, &[server, location]) {
+            [server, location]
+        } else {
+            [METRIC_OVERFLOW_LABEL, METRIC_OVERFLOW_LABEL]
+        };
         if let Ok(histogram) = self
             .http_request_duration_seconds
-            .get_metric_with_label_values(&[server, location])
+            .get_metric_with_label_values(&dur_labels)
         {
             histogram.observe(duration.as_secs_f64());
         }
@@ -449,9 +642,14 @@ impl MetricsRegistry {
     /// Records an upstream backend response latency (`nginora_upstream_request_duration_seconds`).
     #[inline]
     pub fn record_upstream_request(&self, upstream: &str, server: &str, duration: Duration) {
+        let labels = if self.cardinality.admit(3, &[upstream, server]) {
+            [upstream, server]
+        } else {
+            [METRIC_OVERFLOW_LABEL, METRIC_OVERFLOW_LABEL]
+        };
         if let Ok(histogram) = self
             .upstream_request_duration_seconds
-            .get_metric_with_label_values(&[upstream, server])
+            .get_metric_with_label_values(&labels)
         {
             histogram.observe(duration.as_secs_f64());
         }
@@ -460,9 +658,14 @@ impl MetricsRegistry {
     /// Updates an upstream server's health status gauge (`1` healthy, `0.5` draining, `0` unhealthy).
     #[inline]
     pub fn set_upstream_health(&self, upstream: &str, server: &str, state: UpstreamHealthState) {
+        let labels = if self.cardinality.admit(4, &[upstream, server]) {
+            [upstream, server]
+        } else {
+            [METRIC_OVERFLOW_LABEL, METRIC_OVERFLOW_LABEL]
+        };
         if let Ok(gauge) = self
             .upstream_health_status
-            .get_metric_with_label_values(&[upstream, server])
+            .get_metric_with_label_values(&labels)
         {
             gauge.set(state.as_gauge_value());
         }
@@ -471,9 +674,14 @@ impl MetricsRegistry {
     /// Sets the active connection count for an upstream cluster (`nginora_upstream_active_connections`).
     #[inline]
     pub fn set_upstream_active_connections(&self, upstream: &str, count: i64) {
+        let label = if self.cardinality.admit(5, &[upstream]) {
+            upstream
+        } else {
+            METRIC_OVERFLOW_LABEL
+        };
         if let Ok(gauge) = self
             .upstream_active_connections
-            .get_metric_with_label_values(&[upstream])
+            .get_metric_with_label_values(&[label])
         {
             gauge.set(count);
         }
@@ -482,9 +690,14 @@ impl MetricsRegistry {
     /// Increments the active connection gauge for an upstream cluster by 1.
     #[inline]
     pub fn inc_upstream_active_connections(&self, upstream: &str) {
+        let label = if self.cardinality.admit(5, &[upstream]) {
+            upstream
+        } else {
+            METRIC_OVERFLOW_LABEL
+        };
         if let Ok(gauge) = self
             .upstream_active_connections
-            .get_metric_with_label_values(&[upstream])
+            .get_metric_with_label_values(&[label])
         {
             gauge.inc();
         }
@@ -493,9 +706,14 @@ impl MetricsRegistry {
     /// Decrements the active connection gauge for an upstream cluster by 1.
     #[inline]
     pub fn dec_upstream_active_connections(&self, upstream: &str) {
+        let label = if self.cardinality.admit(5, &[upstream]) {
+            upstream
+        } else {
+            METRIC_OVERFLOW_LABEL
+        };
         if let Ok(gauge) = self
             .upstream_active_connections
-            .get_metric_with_label_values(&[upstream])
+            .get_metric_with_label_values(&[label])
         {
             gauge.dec();
         }
@@ -504,9 +722,14 @@ impl MetricsRegistry {
     /// Sets the active downstream concurrent connection count for a listener (`nginora_connections_active`).
     #[inline]
     pub fn set_connections_active(&self, listener: &str, count: i64) {
+        let label = if self.cardinality.admit(6, &[listener]) {
+            listener
+        } else {
+            METRIC_OVERFLOW_LABEL
+        };
         if let Ok(gauge) = self
             .connections_active
-            .get_metric_with_label_values(&[listener])
+            .get_metric_with_label_values(&[label])
         {
             gauge.set(count);
         }
@@ -515,9 +738,14 @@ impl MetricsRegistry {
     /// Increments the active downstream connection gauge for a listener by 1.
     #[inline]
     pub fn inc_connections_active(&self, listener: &str) {
+        let label = if self.cardinality.admit(6, &[listener]) {
+            listener
+        } else {
+            METRIC_OVERFLOW_LABEL
+        };
         if let Ok(gauge) = self
             .connections_active
-            .get_metric_with_label_values(&[listener])
+            .get_metric_with_label_values(&[label])
         {
             gauge.inc();
         }
@@ -526,9 +754,14 @@ impl MetricsRegistry {
     /// Decrements the active downstream connection gauge for a listener by 1.
     #[inline]
     pub fn dec_connections_active(&self, listener: &str) {
+        let label = if self.cardinality.admit(6, &[listener]) {
+            listener
+        } else {
+            METRIC_OVERFLOW_LABEL
+        };
         if let Ok(gauge) = self
             .connections_active
-            .get_metric_with_label_values(&[listener])
+            .get_metric_with_label_values(&[label])
         {
             gauge.dec();
         }
@@ -548,9 +781,14 @@ impl MetricsRegistry {
     /// Records a configuration reload attempt with explicit label strings.
     #[inline]
     pub fn record_config_reload_raw(&self, tier: &str, result: &str) {
+        let labels = if self.cardinality.admit(7, &[tier, result]) {
+            [tier, result]
+        } else {
+            [METRIC_OVERFLOW_LABEL, METRIC_OVERFLOW_LABEL]
+        };
         if let Ok(counter) = self
             .config_reload_total
-            .get_metric_with_label_values(&[tier, result])
+            .get_metric_with_label_values(&labels)
         {
             counter.inc();
         }
@@ -573,10 +811,16 @@ impl MetricsRegistry {
     /// Records a WAF security event (`nginora_waf_events_total`).
     #[inline]
     pub fn record_waf_event(&self, action: &str, rule_id: &str, category: &str) {
-        if let Ok(counter) = self
-            .waf_events_total
-            .get_metric_with_label_values(&[action, rule_id, category])
-        {
+        let labels = if self.cardinality.admit(9, &[action, rule_id, category]) {
+            [action, rule_id, category]
+        } else {
+            [
+                METRIC_OVERFLOW_LABEL,
+                METRIC_OVERFLOW_LABEL,
+                METRIC_OVERFLOW_LABEL,
+            ]
+        };
+        if let Ok(counter) = self.waf_events_total.get_metric_with_label_values(&labels) {
             counter.inc();
         }
     }
@@ -584,9 +828,14 @@ impl MetricsRegistry {
     /// Records a truncated WAF request body event (`nginora_waf_body_truncated_total`).
     #[inline]
     pub fn record_waf_body_truncated(&self, server: &str, location: &str) {
+        let labels = if self.cardinality.admit(10, &[server, location]) {
+            [server, location]
+        } else {
+            [METRIC_OVERFLOW_LABEL, METRIC_OVERFLOW_LABEL]
+        };
         if let Ok(counter) = self
             .waf_body_truncated_total
-            .get_metric_with_label_values(&[server, location])
+            .get_metric_with_label_values(&labels)
         {
             counter.inc();
         }
@@ -595,9 +844,14 @@ impl MetricsRegistry {
     /// Records a rate-limit rejection (`nginora_ratelimit_rejections_total`).
     #[inline]
     pub fn record_ratelimit_rejection(&self, zone: &str) {
+        let label = if self.cardinality.admit(11, &[zone]) {
+            zone
+        } else {
+            METRIC_OVERFLOW_LABEL
+        };
         if let Ok(counter) = self
             .ratelimit_rejections_total
-            .get_metric_with_label_values(&[zone])
+            .get_metric_with_label_values(&[label])
         {
             counter.inc();
         }
@@ -606,9 +860,14 @@ impl MetricsRegistry {
     /// Sets a domain's TLS certificate expiry Unix timestamp (`nginora_tls_cert_expiry_timestamp_seconds`).
     #[inline]
     pub fn set_tls_cert_expiry(&self, domain: &str, not_after_unix_seconds: i64) {
+        let label = if self.cardinality.admit(12, &[domain]) {
+            domain
+        } else {
+            METRIC_OVERFLOW_LABEL
+        };
         if let Ok(gauge) = self
             .tls_cert_expiry_timestamp_seconds
-            .get_metric_with_label_values(&[domain])
+            .get_metric_with_label_values(&[label])
         {
             gauge.set(not_after_unix_seconds);
         }
@@ -617,9 +876,14 @@ impl MetricsRegistry {
     /// Records an ACME issuance or renewal failure (`nginora_acme_renewal_errors_total`).
     #[inline]
     pub fn record_acme_renewal_error(&self, domain: &str, challenge: &str) {
+        let labels = if self.cardinality.admit(13, &[domain, challenge]) {
+            [domain, challenge]
+        } else {
+            [METRIC_OVERFLOW_LABEL, METRIC_OVERFLOW_LABEL]
+        };
         if let Ok(counter) = self
             .acme_renewal_errors_total
-            .get_metric_with_label_values(&[domain, challenge])
+            .get_metric_with_label_values(&labels)
         {
             counter.inc();
         }
@@ -628,9 +892,14 @@ impl MetricsRegistry {
     /// Records an HTTP cache lookup outcome (`nginora_cache_requests_total`, e.g. `HIT`/`MISS`/`STALE`/`BYPASS`).
     #[inline]
     pub fn record_cache_request(&self, zone: &str, status: &str) {
+        let labels = if self.cardinality.admit(14, &[zone, status]) {
+            [zone, status]
+        } else {
+            [METRIC_OVERFLOW_LABEL, METRIC_OVERFLOW_LABEL]
+        };
         if let Ok(counter) = self
             .cache_requests_total
-            .get_metric_with_label_values(&[zone, status])
+            .get_metric_with_label_values(&labels)
         {
             counter.inc();
         }
@@ -639,9 +908,14 @@ impl MetricsRegistry {
     /// Records a dynamic upstream DNS lookup error (`nginora_dns_lookup_errors_total`).
     #[inline]
     pub fn record_dns_lookup_error(&self, upstream: &str) {
+        let label = if self.cardinality.admit(15, &[upstream]) {
+            upstream
+        } else {
+            METRIC_OVERFLOW_LABEL
+        };
         if let Ok(counter) = self
             .dns_lookup_errors_total
-            .get_metric_with_label_values(&[upstream])
+            .get_metric_with_label_values(&[label])
         {
             counter.inc();
         }
@@ -663,9 +937,14 @@ impl MetricsRegistry {
     /// Records a dropped shadow traffic mirror request (`nginora_mirror_dropped_total`).
     #[inline]
     pub fn record_mirror_dropped(&self, mirror: &str) {
+        let label = if self.cardinality.admit(17, &[mirror]) {
+            mirror
+        } else {
+            METRIC_OVERFLOW_LABEL
+        };
         if let Ok(counter) = self
             .mirror_dropped_total
-            .get_metric_with_label_values(&[mirror])
+            .get_metric_with_label_values(&[label])
         {
             counter.inc();
         }
@@ -715,16 +994,22 @@ impl MetricsRegistry {
     }
 }
 
-/// Lightweight dedicated async HTTP/1.1 scrape endpoint server for `metrics { listen ...; path ...; }`.
+/// Lightweight dedicated async HTTP/1.1 scrape endpoint server for `metrics { listen ...; path ...; }`,
+/// gated by an `Arc<Semaphore>` capping concurrent scrape tasks (`NGN-SEC-066`).
 pub struct MetricsServer {
     listener: TcpListener,
     local_addr: SocketAddr,
     path: String,
     registry: Arc<MetricsRegistry>,
+    max_concurrent_scrapes: usize,
+    semaphore: Arc<Semaphore>,
 }
 
 impl MetricsServer {
-    /// Binds the Prometheus scrape listener specified by [`MetricsConfig`].
+    /// Binds the Prometheus scrape listener specified by [`MetricsConfig`] with the default
+    /// [`DEFAULT_MAX_CONCURRENT_SCRAPES`] (`64`) task concurrency limit.
+    ///
+    /// Emits a warning log if `config.listen` binds to a non-loopback address (`NGN-SEC-066`).
     ///
     /// # Errors
     ///
@@ -733,19 +1018,51 @@ impl MetricsServer {
         config: &MetricsConfig,
         registry: Arc<MetricsRegistry>,
     ) -> Result<Self, TelemetryError> {
+        Self::bind_with_max_concurrent_scrapes(config, registry, DEFAULT_MAX_CONCURRENT_SCRAPES)
+            .await
+    }
+
+    /// Binds the Prometheus scrape listener with an explicit `max_concurrent_scrapes` semaphore limit.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TelemetryError::Io`] if binding the TCP socket fails.
+    pub async fn bind_with_max_concurrent_scrapes(
+        config: &MetricsConfig,
+        registry: Arc<MetricsRegistry>,
+        max_concurrent_scrapes: usize,
+    ) -> Result<Self, TelemetryError> {
         let listener = TcpListener::bind(&config.listen).await?;
         let local_addr = listener.local_addr()?;
+        if !local_addr.ip().is_loopback() {
+            tracing::warn!(
+                listen = %local_addr,
+                "Prometheus /metrics listener is bound to a non-loopback address; restrict exposure via firewall or bind to 127.0.0.1"
+            );
+        }
         let path = if config.path.is_empty() {
             "/metrics".to_owned()
         } else {
             config.path.clone()
         };
+        let cap = max_concurrent_scrapes.max(1);
         Ok(Self {
             listener,
             local_addr,
             path,
             registry,
+            max_concurrent_scrapes: cap,
+            semaphore: Arc::new(Semaphore::new(cap)),
         })
+    }
+
+    /// Overrides the maximum concurrent scrape limit on an already-bound [`MetricsServer`].
+    #[must_use]
+    pub fn with_max_concurrent_scrapes(mut self, max_concurrent_scrapes: usize) -> Self {
+        let cap = max_concurrent_scrapes.max(1);
+        self.max_concurrent_scrapes = cap;
+        self.semaphore = Arc::new(Semaphore::new(cap));
+        self
     }
 
     /// Returns the bound local [`SocketAddr`] (useful when binding to ephemeral port `:0` in tests).
@@ -753,6 +1070,20 @@ impl MetricsServer {
     #[must_use]
     pub const fn local_addr(&self) -> SocketAddr {
         self.local_addr
+    }
+
+    /// Returns the configured maximum number of concurrent scrape tasks (`NGN-SEC-066`).
+    #[inline]
+    #[must_use]
+    pub const fn max_concurrent_scrapes(&self) -> usize {
+        self.max_concurrent_scrapes
+    }
+
+    /// Returns a clone of the underlying concurrency-limiting [`Semaphore`].
+    #[inline]
+    #[must_use]
+    pub fn scrape_semaphore(&self) -> Arc<Semaphore> {
+        Arc::clone(&self.semaphore)
     }
 
     /// Serves a single HTTP/1.1 scrape connection over any async bidirectional byte stream
@@ -772,7 +1103,45 @@ impl MetricsServer {
         handle_scrape_connection(stream, expected_path, registry).await
     }
 
-    /// Serves `GET <path>` (and `HEAD <path>`) until `shutdown` transitions to `true`.
+    /// Serves a single HTTP/1.1 scrape connection gated by `semaphore` (`NGN-SEC-066`).
+    ///
+    /// If all `max_concurrent_scrapes` permits are currently held, immediately responds with
+    /// `503 Service Unavailable` and returns `Ok(false)` without reading or encoding metrics.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`std::io::Error`] if writing the response fails.
+    pub async fn serve_stream_gated<S>(
+        mut stream: S,
+        expected_path: &str,
+        registry: &MetricsRegistry,
+        semaphore: &Semaphore,
+    ) -> Result<bool, std::io::Error>
+    where
+        S: AsyncRead + AsyncWrite + Unpin,
+    {
+        match semaphore.try_acquire() {
+            Ok(_permit) => {
+                handle_scrape_connection(stream, expected_path, registry).await?;
+                Ok(true)
+            }
+            Err(_) => {
+                let _ = tokio::time::timeout(Duration::from_secs(2), async {
+                    stream
+                        .write_all(
+                            b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
+                        .await?;
+                    stream.flush().await
+                })
+                .await;
+                Ok(false)
+            }
+        }
+    }
+
+    /// Serves `GET <path>` (and `HEAD <path>`) until `shutdown` transitions to `true`, strictly
+    /// capping active spawned scrape tasks via `self.semaphore` (`NGN-SEC-066`).
     ///
     /// # Errors
     ///
@@ -783,8 +1152,25 @@ impl MetricsServer {
             if *shutdown.borrow() {
                 return Ok(());
             }
+
+            let permit = tokio::select! {
+                changed = shutdown.changed() => {
+                    if changed.is_err() || *shutdown.borrow() {
+                        return Ok(());
+                    }
+                    continue;
+                }
+                acquired = Arc::clone(&self.semaphore).acquire_owned() => {
+                    match acquired {
+                        Ok(p) => p,
+                        Err(_) => return Ok(()),
+                    }
+                }
+            };
+
             tokio::select! {
                 changed = shutdown.changed() => {
+                    drop(permit);
                     if changed.is_err() || *shutdown.borrow() {
                         return Ok(());
                     }
@@ -795,10 +1181,12 @@ impl MetricsServer {
                             let registry = Arc::clone(&self.registry);
                             let expected_path = Arc::clone(&path);
                             tokio::spawn(async move {
+                                let _held_permit = permit;
                                 let _ = handle_scrape_connection(stream, &expected_path, &registry).await;
                             });
                         }
                         Err(err) => {
+                            drop(permit);
                             tracing::warn!(error = %err, "metrics scrape accept error");
                         }
                     }
@@ -831,12 +1219,11 @@ where
                 return Ok(filled);
             }
             filled = filled.saturating_add(n);
-            if let Some(window) = buf.get(..filled) {
-                if window.windows(4).any(|w| w == b"\r\n\r\n")
-                    || window.windows(2).any(|w| w == b"\n\n")
-                {
-                    return Ok(filled);
-                }
+            if let Some(window) = buf.get(..filled)
+                && (window.windows(4).any(|w| w == b"\r\n\r\n")
+                    || window.windows(2).any(|w| w == b"\n\n"))
+            {
+                return Ok(filled);
             }
         }
     })

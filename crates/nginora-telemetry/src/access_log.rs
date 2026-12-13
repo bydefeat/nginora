@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use nginora_config::AccessLogConfig;
@@ -27,6 +28,10 @@ pub const DEFAULT_ACCESS_LOG_BUFFER_BYTES: usize = 64 * 1024;
 
 /// Default periodic flush interval (`5s`, `SPECS.md` FR-087).
 pub const DEFAULT_ACCESS_LOG_FLUSH_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Default maximum total in-flight heap bytes buffered inside [`AccessLogPipeline`]'s MPSC queue
+/// (`16 MiB`, `NGN-SEC-061`).
+pub const DEFAULT_ACCESS_LOG_MAX_QUEUED_BYTES: usize = 16 * 1024 * 1024;
 
 /// Canonical Nginx `combined` `log_format` template.
 pub const NGINX_COMBINED_FORMAT: &str = "$remote_addr - $remote_user [$time_local] \"$request\" $status $body_bytes_sent \"$http_referer\" \"$http_user_agent\"";
@@ -106,6 +111,39 @@ pub struct AccessLogRecord {
     /// Optional lazily-allocated custom variables referenced by user-defined `log_format` templates
     /// (`None` on the standard fast path for zero map allocation).
     pub extra_vars: Option<BTreeMap<String, String>>,
+}
+
+impl AccessLogRecord {
+    /// Estimates the total in-memory footprint (struct + dynamic heap strings) of this record
+    /// for bounded queue byte-budget enforcement (`NGN-SEC-061`).
+    #[must_use]
+    pub fn estimated_bytes(&self) -> usize {
+        let mut total = std::mem::size_of::<Self>()
+            .saturating_add(self.client_ip.len())
+            .saturating_add(self.host.len())
+            .saturating_add(self.server_name.len())
+            .saturating_add(self.scheme.len())
+            .saturating_add(self.method.len())
+            .saturating_add(self.uri.len())
+            .saturating_add(self.proto.len())
+            .saturating_add(self.waf_action.len())
+            .saturating_add(self.remote_user.as_ref().map_or(0, String::len))
+            .saturating_add(self.normalized_uri.as_ref().map_or(0, String::len))
+            .saturating_add(self.upstream.as_ref().map_or(0, String::len))
+            .saturating_add(self.upstream_addr.as_ref().map_or(0, String::len))
+            .saturating_add(self.cache_status.as_ref().map_or(0, String::len))
+            .saturating_add(self.tls_proto.as_ref().map_or(0, String::len))
+            .saturating_add(self.ssl_cipher.as_ref().map_or(0, String::len))
+            .saturating_add(self.referer.as_ref().map_or(0, String::len))
+            .saturating_add(self.user_agent.as_ref().map_or(0, String::len))
+            .saturating_add(self.x_forwarded_for.as_ref().map_or(0, String::len));
+        if let Some(ref extra) = self.extra_vars {
+            for (k, v) in extra {
+                total = total.saturating_add(k.len()).saturating_add(v.len());
+            }
+        }
+        total.max(64)
+    }
 }
 
 impl Default for AccessLogRecord {
@@ -544,20 +582,36 @@ const fn is_var_ident_char(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
 
-/// Appends `value` to `out` using Nginx's `escape=default` (`\xHH`) escaping for control bytes,
-/// quotes (`"`), and backslashes (`\`) so untrusted client inputs can never inject fake log lines.
+/// Escapes a string using Nginx `escape=default` (`\xHH`) rules, neutralizing ASCII C0/DEL
+/// controls, Unicode C1 controls (`U+0080..=U+009F`, e.g. `U+009B` CSI), Unicode line/paragraph
+/// separators (`U+2028`, `U+2029`), double quotes (`"`), and backslashes (`\`) (`NGN-SEC-061`).
+#[must_use]
+pub fn escape_nginx_log_str(value: &str) -> String {
+    let mut out = Vec::with_capacity(value.len());
+    write_nginx_escaped(&mut out, value);
+    String::from_utf8(out).unwrap_or_default()
+}
+
+/// Appends `value` to `out` using Nginx's `escape=default` (`\xHH`) escaping for control
+/// characters (`ch.is_control()` covering ASCII C0/DEL and Unicode C1 `U+0080..=U+009F`),
+/// `U+2028`/`U+2029`, quotes (`"`), and backslashes (`\`) (`NGN-SEC-061`).
 #[inline]
 fn write_nginx_escaped(out: &mut Vec<u8>, value: &str) {
-    for &b in value.as_bytes() {
-        if b < 0x20 || b == 0x7F || b == b'"' || b == b'\\' {
-            let hi = UPPER_HEX.get(usize::from(b >> 4)).copied().unwrap_or(b'0');
-            let lo = UPPER_HEX
-                .get(usize::from(b & 0x0F))
-                .copied()
-                .unwrap_or(b'0');
-            out.extend_from_slice(&[b'\\', b'x', hi, lo]);
+    let mut utf8_buf = [0_u8; 4];
+    for ch in value.chars() {
+        if ch == '"' || ch == '\\' || ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}') {
+            let encoded = ch.encode_utf8(&mut utf8_buf);
+            for &b in encoded.as_bytes() {
+                let hi = UPPER_HEX.get(usize::from(b >> 4)).copied().unwrap_or(b'0');
+                let lo = UPPER_HEX
+                    .get(usize::from(b & 0x0F))
+                    .copied()
+                    .unwrap_or(b'0');
+                out.extend_from_slice(&[b'\\', b'x', hi, lo]);
+            }
         } else {
-            out.push(b);
+            let encoded = ch.encode_utf8(&mut utf8_buf);
+            out.extend_from_slice(encoded.as_bytes());
         }
     }
 }
@@ -671,8 +725,21 @@ fn render_nginx_var(var: &CompiledLogVar, record: &AccessLogRecord, out: &mut Ve
     }
 }
 
+struct QueuedRecord {
+    record: Box<AccessLogRecord>,
+    reserved_bytes: usize,
+    queued_bytes: Arc<AtomicUsize>,
+}
+
+impl Drop for QueuedRecord {
+    fn drop(&mut self) {
+        self.queued_bytes
+            .fetch_sub(self.reserved_bytes, Ordering::Release);
+    }
+}
+
 enum WriterCommand {
-    Record(Box<AccessLogRecord>),
+    Record(QueuedRecord),
     Flush(oneshot::Sender<Result<(), String>>),
     Reopen(oneshot::Sender<Result<(), String>>),
     Shutdown(oneshot::Sender<Result<(), String>>),
@@ -733,16 +800,60 @@ impl SinkBackend {
 }
 
 async fn open_append_file(path: &Path) -> Result<tokio::fs::File, std::io::Error> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            tokio::fs::create_dir_all(parent).await?;
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        match tokio::fs::symlink_metadata(parent).await {
+            Ok(parent_meta) => {
+                if parent_meta.file_type().is_symlink() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "refusing to open access_log inside symlink directory",
+                    ));
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                tokio::fs::create_dir_all(parent).await?;
+            }
+            Err(err) => return Err(err),
         }
     }
-    OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-        .await
+
+    match tokio::fs::symlink_metadata(path).await {
+        Ok(existing_meta) => {
+            if existing_meta.file_type().is_symlink() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "refusing to open symlink access_log target",
+                ));
+            }
+            if !existing_meta.file_type().is_file() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "access_log target must be a regular file",
+                ));
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err),
+    }
+
+    let mut opts = OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        opts.mode(0o640);
+        opts.custom_flags(nix::libc::O_NOFOLLOW);
+    }
+    let file = opts.open(path).await?;
+    let opened_meta = file.metadata().await?;
+    if !opened_meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "opened access_log descriptor is not a regular file",
+        ));
+    }
+    Ok(file)
 }
 
 /// Non-blocking Data Plane access log pipeline backed by a bounded MPSC channel and a single
@@ -760,6 +871,8 @@ pub struct AccessLogPipeline {
     formatter: Arc<AccessLogFormatter>,
     tx: Option<mpsc::Sender<WriterCommand>>,
     metrics: Arc<MetricsRegistry>,
+    queued_bytes: Arc<AtomicUsize>,
+    max_queued_bytes: usize,
 }
 
 impl std::fmt::Debug for AccessLogPipeline {
@@ -767,6 +880,8 @@ impl std::fmt::Debug for AccessLogPipeline {
         f.debug_struct("AccessLogPipeline")
             .field("enabled", &self.enabled)
             .field("formatter", &self.formatter)
+            .field("queued_bytes", &self.queued_bytes())
+            .field("max_queued_bytes", &self.max_queued_bytes)
             .finish()
     }
 }
@@ -780,33 +895,37 @@ impl AccessLogPipeline {
             formatter: Arc::new(AccessLogFormatter::Json),
             tx: None,
             metrics,
+            queued_bytes: Arc::new(AtomicUsize::new(0)),
+            max_queued_bytes: DEFAULT_ACCESS_LOG_MAX_QUEUED_BYTES,
         }
     }
 
     /// Opens an [`AccessLogPipeline`] from an [`AccessLogConfig`] and `http.log_formats` table
-    /// using the default bounded queue capacity (`16,384`).
+    /// using the default bounded queue capacity (`16,384`) and byte limit (`16 MiB`).
     ///
     /// Must be called from an active Tokio runtime context (spawns the dedicated async writer task).
     ///
     /// # Errors
     ///
     /// Returns [`TelemetryError`] if the referenced `log_format` does not exist or if opening the
-    /// target log file fails.
+    /// target log file fails (including rejecting symlinks via `O_NOFOLLOW`).
     pub async fn open(
         config: &AccessLogConfig,
         custom_formats: &BTreeMap<String, String>,
         metrics: Arc<MetricsRegistry>,
     ) -> Result<Self, TelemetryError> {
-        Self::open_with_capacity(
+        Self::open_with_limits(
             config,
             custom_formats,
             metrics,
             DEFAULT_ACCESS_LOG_CHANNEL_CAPACITY,
+            DEFAULT_ACCESS_LOG_MAX_QUEUED_BYTES,
         )
         .await
     }
 
-    /// Opens an [`AccessLogPipeline`] with an explicit bounded MPSC queue capacity.
+    /// Opens an [`AccessLogPipeline`] with an explicit bounded MPSC queue capacity and the
+    /// default [`DEFAULT_ACCESS_LOG_MAX_QUEUED_BYTES`] (`16 MiB`) byte ceiling.
     ///
     /// # Errors
     ///
@@ -817,7 +936,34 @@ impl AccessLogPipeline {
         metrics: Arc<MetricsRegistry>,
         channel_capacity: usize,
     ) -> Result<Self, TelemetryError> {
-        if config.off || config.target == "off" || config.target.is_empty() {
+        Self::open_with_limits(
+            config,
+            custom_formats,
+            metrics,
+            channel_capacity,
+            DEFAULT_ACCESS_LOG_MAX_QUEUED_BYTES,
+        )
+        .await
+    }
+
+    /// Opens an [`AccessLogPipeline`] with explicit entry-count and total-byte queue caps
+    /// (`NGN-SEC-061`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TelemetryError`] if compiling the format or opening the target log file fails.
+    pub async fn open_with_limits(
+        config: &AccessLogConfig,
+        custom_formats: &BTreeMap<String, String>,
+        metrics: Arc<MetricsRegistry>,
+        channel_capacity: usize,
+        max_queued_bytes: usize,
+    ) -> Result<Self, TelemetryError> {
+        if config.off
+            || config.target == "off"
+            || config.target == "/dev/null"
+            || config.target.is_empty()
+        {
             return Ok(Self::disabled(metrics));
         }
 
@@ -845,6 +991,7 @@ impl AccessLogPipeline {
             sink,
             metrics,
             channel_capacity,
+            max_queued_bytes,
             buffer_bytes,
             flush_interval,
         ))
@@ -864,11 +1011,38 @@ impl AccessLogPipeline {
     where
         W: AsyncWrite + Send + 'static,
     {
+        Self::with_custom_writer_and_limits(
+            formatter,
+            writer,
+            metrics,
+            channel_capacity,
+            DEFAULT_ACCESS_LOG_MAX_QUEUED_BYTES,
+            buffer_bytes,
+            flush_interval,
+        )
+    }
+
+    /// Creates an [`AccessLogPipeline`] writing to an arbitrary async sink with both entry-count
+    /// and total-byte queue limits (`NGN-SEC-061`).
+    #[must_use]
+    pub fn with_custom_writer_and_limits<W>(
+        formatter: AccessLogFormatter,
+        writer: W,
+        metrics: Arc<MetricsRegistry>,
+        channel_capacity: usize,
+        max_queued_bytes: usize,
+        buffer_bytes: usize,
+        flush_interval: Duration,
+    ) -> Self
+    where
+        W: AsyncWrite + Send + 'static,
+    {
         Self::spawn_writer_task(
             formatter,
             SinkBackend::Custom(Box::pin(writer)),
             metrics,
             channel_capacity,
+            max_queued_bytes,
             buffer_bytes,
             flush_interval.max(Duration::from_millis(5)),
         )
@@ -879,10 +1053,13 @@ impl AccessLogPipeline {
         mut sink: SinkBackend,
         metrics: Arc<MetricsRegistry>,
         channel_capacity: usize,
+        max_queued_bytes: usize,
         buffer_bytes: usize,
         flush_interval: Duration,
     ) -> Self {
         let cap = channel_capacity.max(1);
+        let byte_cap = max_queued_bytes.max(64);
+        let queued_bytes = Arc::new(AtomicUsize::new(0));
         let (tx, mut rx) = mpsc::channel::<WriterCommand>(cap);
         let shared_formatter = Arc::new(formatter);
         let writer_formatter = Arc::clone(&shared_formatter);
@@ -897,10 +1074,12 @@ impl AccessLogPipeline {
                 tokio::select! {
                     maybe_cmd = rx.recv() => {
                         match maybe_cmd {
-                            Some(WriterCommand::Record(record)) => {
-                                if writer_formatter.format_into(&record, &mut write_buf).is_ok()
-                                    && write_buf.len() >= buffer_bytes
-                                {
+                            Some(WriterCommand::Record(queued)) => {
+                                let formatted_ok = writer_formatter
+                                    .format_into(&queued.record, &mut write_buf)
+                                    .is_ok();
+                                drop(queued);
+                                if formatted_ok && write_buf.len() >= buffer_bytes {
                                     if let Err(err) = sink.write_all_and_flush(&write_buf).await {
                                         tracing::warn!(error = %err, "access_log write error");
                                     }
@@ -927,9 +1106,9 @@ impl AccessLogPipeline {
                             }
                             Some(WriterCommand::Shutdown(ack)) => {
                                 // Drain any records already enqueued before Shutdown.
-                                while let Ok(queued) = rx.try_recv() {
-                                    if let WriterCommand::Record(record) = queued {
-                                        let _ = writer_formatter.format_into(&record, &mut write_buf);
+                                while let Ok(queued_cmd) = rx.try_recv() {
+                                    if let WriterCommand::Record(queued) = queued_cmd {
+                                        let _ = writer_formatter.format_into(&queued.record, &mut write_buf);
                                     }
                                 }
                                 let res = sink
@@ -964,6 +1143,8 @@ impl AccessLogPipeline {
             formatter: shared_formatter,
             tx: Some(tx),
             metrics,
+            queued_bytes,
+            max_queued_bytes: byte_cap,
         }
     }
 
@@ -972,6 +1153,20 @@ impl AccessLogPipeline {
     #[must_use]
     pub const fn is_enabled(&self) -> bool {
         self.enabled
+    }
+
+    /// Returns the currently reserved in-flight queue bytes waiting for the writer task.
+    #[inline]
+    #[must_use]
+    pub fn queued_bytes(&self) -> usize {
+        self.queued_bytes.load(Ordering::Acquire)
+    }
+
+    /// Returns the configured maximum in-flight queue byte ceiling (`NGN-SEC-061`).
+    #[inline]
+    #[must_use]
+    pub const fn max_queued_bytes(&self) -> usize {
+        self.max_queued_bytes
     }
 
     /// Returns a reference to the precompiled [`AccessLogFormatter`].
@@ -983,8 +1178,9 @@ impl AccessLogPipeline {
 
     /// Enqueues an [`AccessLogRecord`] non-blockingly from the Data Plane (`ProxyHttp::logging`).
     ///
-    /// Returns `true` if enqueued (or if logging is disabled), and `false` if dropped due to
-    /// disk backpressure (incrementing `nginora_access_log_dropped_total`).
+    /// Enforces BOTH the bounded channel entry capacity AND [`AccessLogPipeline::max_queued_bytes`]
+    /// (`NGN-SEC-061`). Returns `true` if enqueued (or if logging is disabled), and `false` if
+    /// dropped due to disk/memory backpressure (incrementing `nginora_access_log_dropped_total`).
     #[inline]
     pub fn try_log(&self, record: AccessLogRecord) -> bool {
         if !self.enabled {
@@ -993,9 +1189,40 @@ impl AccessLogPipeline {
         let Some(tx) = &self.tx else {
             return true;
         };
-        match tx.try_send(WriterCommand::Record(Box::new(record))) {
+
+        let needed = record.estimated_bytes();
+        let mut cur = self.queued_bytes.load(Ordering::Acquire);
+        let reserved = loop {
+            let Some(next) = cur.checked_add(needed) else {
+                break false;
+            };
+            if next > self.max_queued_bytes {
+                break false;
+            }
+            match self.queued_bytes.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break true,
+                Err(actual) => cur = actual,
+            }
+        };
+        if !reserved {
+            self.metrics.inc_access_log_dropped();
+            return false;
+        }
+
+        let guard = QueuedRecord {
+            record: Box::new(record),
+            reserved_bytes: needed,
+            queued_bytes: Arc::clone(&self.queued_bytes),
+        };
+        match tx.try_send(WriterCommand::Record(guard)) {
             Ok(()) => true,
             Err(_) => {
+                // `guard` dropped here, automatically refunding `reserved_bytes`.
                 self.metrics.inc_access_log_dropped();
                 false
             }

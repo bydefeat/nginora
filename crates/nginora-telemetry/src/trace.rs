@@ -3,13 +3,16 @@
 
 use std::borrow::Cow;
 use std::fmt;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use nginora_config::TracingConfig;
 use serde::{Deserialize, Serialize};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
+use tokio::task::JoinHandle;
 
 use crate::error::{TelemetryError, TraceContextError};
 use crate::request_id::{next_non_zero_bytes16, next_non_zero_u64};
@@ -25,6 +28,21 @@ pub const DEFAULT_SPAN_QUEUE_CAPACITY: usize = 8192;
 
 /// Maximum number of vendor `key=value` entries allowed in W3C `tracestate`.
 pub const MAX_TRACESTATE_ENTRIES: usize = 32;
+
+/// Maximum byte length accepted for an incoming W3C `tracestate` header (`NGN-SEC-060`).
+pub const MAX_TRACESTATE_HEADER_BYTES: usize = 4096;
+
+/// Maximum number of attributes recorded on any single OpenTelemetry span (`NGN-SEC-060`).
+pub const MAX_SPAN_ATTRIBUTES: usize = 64;
+
+/// Default maximum span count per OTLP/HTTP JSON export batch (`NGN-SEC-061`).
+pub const DEFAULT_OTLP_BATCH_SIZE: usize = 512;
+
+/// Default periodic flush interval for the OTLP/HTTP background exporter (`NGN-SEC-061`).
+pub const DEFAULT_OTLP_FLUSH_INTERVAL: Duration = Duration::from_secs(2);
+
+/// Default strict per-batch HTTP export timeout for the OTLP/HTTP exporter (`NGN-SEC-061`).
+pub const DEFAULT_OTLP_EXPORT_TIMEOUT: Duration = Duration::from_secs(3);
 
 const LOWER_HEX: [u8; 16] = *b"0123456789abcdef";
 
@@ -510,13 +528,20 @@ impl TraceState {
 
     /// Parses and validates a W3C `tracestate` header value.
     ///
-    /// Rejects CR/LF or control characters and enforces W3C key/value grammar and the 32-member
-    /// ceiling (dropping excess trailing members beyond 32 per W3C truncation guidance).
+    /// Enforces a strict [`MAX_TRACESTATE_HEADER_BYTES`] (`4,096`-byte) header length ceiling,
+    /// rejects CR/LF or control characters, validates W3C key/value grammar, and halts scanning
+    /// once [`MAX_TRACESTATE_ENTRIES`] (`32`) entries have been collected (`NGN-SEC-060`).
     ///
     /// # Errors
     ///
-    /// Returns [`TraceContextError::InvalidTraceState`] if any non-empty member violates W3C syntax.
+    /// Returns [`TraceContextError::InvalidTraceState`] if the header exceeds `4,096` bytes or
+    /// any inspected non-empty member violates W3C syntax.
     pub fn parse(header_value: &str) -> Result<Self, TraceContextError> {
+        if header_value.len() > MAX_TRACESTATE_HEADER_BYTES {
+            return Err(TraceContextError::InvalidTraceState(
+                "tracestate exceeds 4096-byte maximum length",
+            ));
+        }
         if header_value
             .bytes()
             .any(|b| (b < 0x20 && b != b'\t') || b > 0x7E)
@@ -528,6 +553,9 @@ impl TraceState {
 
         let mut entries: Vec<(String, String)> = Vec::new();
         for member in header_value.split(',') {
+            if entries.len() >= MAX_TRACESTATE_ENTRIES {
+                break;
+            }
             let trimmed = member.trim_matches(|c| c == ' ' || c == '\t');
             if trimmed.is_empty() {
                 continue;
@@ -548,15 +576,12 @@ impl TraceState {
                     "invalid tracestate value syntax",
                 ));
             }
-            // Deduplicate duplicate keys keeping first appearance per W3C spec.
             if entries.iter().any(|(existing, _)| existing == key) {
                 return Err(TraceContextError::InvalidTraceState(
                     "duplicate key in tracestate",
                 ));
             }
-            if entries.len() < MAX_TRACESTATE_ENTRIES {
-                entries.push((key.to_owned(), val.to_owned()));
-            }
+            entries.push((key.to_owned(), val.to_owned()));
         }
 
         Ok(Self { entries })
@@ -873,6 +898,7 @@ pub struct SpanBuilder<'a> {
     kind: SpanKind,
     parent: Option<ExtractedTraceContext>,
     explicit_sampled: Option<bool>,
+    trust_incoming_sampling: Option<bool>,
     initial_attributes: Vec<SpanAttribute>,
 }
 
@@ -903,22 +929,36 @@ impl<'a> SpanBuilder<'a> {
         self
     }
 
-    /// Adds an initial span attribute (recorded only if the resulting span is sampled).
+    /// Controls whether an incoming `traceparent` `01` sampled flag is trusted (`NGN-SEC-060`).
+    ///
+    /// Defaults to the parent [`OtelTracer::trust_incoming_sampling`] policy (`false` by default
+    /// at untrusted internet ingress).
+    #[must_use]
+    pub const fn with_trust_incoming_sampling(mut self, trust: bool) -> Self {
+        self.trust_incoming_sampling = Some(trust);
+        self
+    }
+
+    /// Adds an initial span attribute (recorded only if the resulting span is sampled, capped at
+    /// [`MAX_SPAN_ATTRIBUTES`]).
     #[must_use]
     pub fn with_attribute(
         mut self,
         key: impl Into<Cow<'static, str>>,
         value: impl Into<SpanAttributeValue>,
     ) -> Self {
-        self.initial_attributes.push(SpanAttribute {
-            key: key.into(),
-            value: value.into(),
-        });
+        if self.initial_attributes.len() < MAX_SPAN_ATTRIBUTES {
+            self.initial_attributes.push(SpanAttribute {
+                key: key.into(),
+                value: value.into(),
+            });
+        }
         self
     }
 
     /// Starts the span, generating a fresh [`SpanId`] (and [`TraceId`] if root) and applying
-    /// parent-based + deterministic ratio sampling.
+    /// deterministic ratio sampling (honoring incoming `01` flags ONLY when
+    /// `trust_incoming_sampling` is enabled — `NGN-SEC-060`).
     #[must_use]
     pub fn start(mut self) -> TraceSpanHandle {
         let (trace_id, parent_span_id, tracestate, parent_sampled) = match self.parent {
@@ -931,24 +971,33 @@ impl<'a> SpanBuilder<'a> {
             None => (TraceId::generate(), None, None, None),
         };
 
+        let trust_parent_flag = self
+            .trust_incoming_sampling
+            .unwrap_or_else(|| self.tracer.trust_incoming_sampling());
+
         let sampled = if let Some(explicit) = self.explicit_sampled {
             explicit
         } else if !self.tracer.is_enabled() {
-            // Preserve incoming sampled bit for transparent W3C propagation even when local OTLP
-            // export is disabled, without allocating local span attributes.
-            parent_sampled.unwrap_or(false)
-        } else if let Some(p_sampled) = parent_sampled {
+            if trust_parent_flag {
+                parent_sampled.unwrap_or(false)
+            } else {
+                false
+            }
+        } else if trust_parent_flag && let Some(p_sampled) = parent_sampled {
             p_sampled
         } else {
             self.tracer.should_sample(trace_id)
         };
 
         let record_locally = sampled && self.tracer.is_enabled();
-        let attributes = if record_locally {
+        let mut attributes = if record_locally {
             std::mem::take(&mut self.initial_attributes)
         } else {
             Vec::new()
         };
+        if attributes.len() > MAX_SPAN_ATTRIBUTES {
+            attributes.truncate(MAX_SPAN_ATTRIBUTES);
+        }
 
         TraceSpanHandle {
             trace_id,
@@ -1062,19 +1111,27 @@ impl TraceSpanHandle {
         }
     }
 
-    /// Records a typed attribute on this span (no-op with zero allocation if unsampled).
+    /// Records a typed attribute on this span (no-op with zero allocation if unsampled or once
+    /// [`MAX_SPAN_ATTRIBUTES`] `64` attributes have been recorded — `NGN-SEC-060`).
     #[inline]
     pub fn set_attribute(
         &mut self,
         key: impl Into<Cow<'static, str>>,
         value: impl Into<SpanAttributeValue>,
     ) {
-        if self.record_locally {
+        if self.record_locally && self.attributes.len() < MAX_SPAN_ATTRIBUTES {
             self.attributes.push(SpanAttribute {
                 key: key.into(),
                 value: value.into(),
             });
         }
+    }
+
+    /// Returns the number of attributes currently recorded on this span.
+    #[inline]
+    #[must_use]
+    pub fn attributes_len(&self) -> usize {
+        self.attributes.len()
     }
 
     /// Records an HTTP status code attribute (`http.response.status_code`) and updates span status
@@ -1178,10 +1235,13 @@ struct OtelTracerInner {
     sample_threshold: u64,
     always_sample: bool,
     never_sample: bool,
+    trust_incoming_sampling: AtomicBool,
     tx: mpsc::Sender<FinishedSpan>,
     _retained_rx: Option<mpsc::Receiver<FinishedSpan>>,
     exported_enqueued: AtomicU64,
     dropped_spans: AtomicU64,
+    exported_spans: AtomicU64,
+    export_errors: AtomicU64,
 }
 
 impl fmt::Debug for OtelTracer {
@@ -1191,7 +1251,10 @@ impl fmt::Debug for OtelTracer {
             .field("service_name", &self.inner.service_name)
             .field("otlp_endpoint", &self.inner.otlp_endpoint)
             .field("sample_ratio", &self.inner.sample_ratio)
+            .field("trust_incoming_sampling", &self.trust_incoming_sampling())
             .field("dropped_spans", &self.dropped_spans_count())
+            .field("exported_spans", &self.exported_spans_count())
+            .field("export_errors", &self.export_errors_count())
             .finish()
     }
 }
@@ -1293,13 +1356,39 @@ impl OtelTracer {
                 sample_threshold,
                 always_sample,
                 never_sample,
+                trust_incoming_sampling: AtomicBool::new(false),
                 tx,
                 _retained_rx: retained,
                 exported_enqueued: AtomicU64::new(0),
                 dropped_spans: AtomicU64::new(0),
+                exported_spans: AtomicU64::new(0),
+                export_errors: AtomicU64::new(0),
             },
             returned_rx,
         )
+    }
+
+    /// Configures whether incoming `traceparent` `01` sampled flags from downstream clients are
+    /// trusted (`false` by default at untrusted internet ingress — `NGN-SEC-060`).
+    #[must_use]
+    pub fn with_trust_incoming_sampling(self, trust: bool) -> Self {
+        self.set_trust_incoming_sampling(trust);
+        self
+    }
+
+    /// Atomically updates the `trust_incoming_sampling` policy on this [`OtelTracer`].
+    #[inline]
+    pub fn set_trust_incoming_sampling(&self, trust: bool) {
+        self.inner
+            .trust_incoming_sampling
+            .store(trust, Ordering::Release);
+    }
+
+    /// Returns `true` if incoming `traceparent` `01` flags are trusted.
+    #[inline]
+    #[must_use]
+    pub fn trust_incoming_sampling(&self) -> bool {
+        self.inner.trust_incoming_sampling.load(Ordering::Acquire)
     }
 
     /// Returns `true` if OTLP span recording is active.
@@ -1343,6 +1432,7 @@ impl OtelTracer {
             kind,
             parent: None,
             explicit_sampled: None,
+            trust_incoming_sampling: None,
             initial_attributes: Vec::new(),
         }
     }
@@ -1399,6 +1489,151 @@ impl OtelTracer {
     #[must_use]
     pub fn dropped_spans_count(&self) -> u64 {
         self.inner.dropped_spans.load(Ordering::Relaxed)
+    }
+
+    /// Returns the total number of spans successfully shipped by the background OTLP exporter.
+    #[inline]
+    #[must_use]
+    pub fn exported_spans_count(&self) -> u64 {
+        self.inner.exported_spans.load(Ordering::Relaxed)
+    }
+
+    /// Returns the total number of failed or timed-out OTLP batch export attempts.
+    #[inline]
+    #[must_use]
+    pub fn export_errors_count(&self) -> u64 {
+        self.inner.export_errors.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    fn record_export_success(&self, count: usize) {
+        let n = u64::try_from(count).unwrap_or(u64::MAX);
+        self.inner.exported_spans.fetch_add(n, Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn record_export_error(&self) {
+        self.inner.export_errors.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Spawns a dedicated background OTLP/HTTP JSON exporter task reading from `receiver`
+    /// with strict bounded connect/export timeouts and HTTP redirects disabled (`NGN-SEC-061`).
+    ///
+    /// If tracing is disabled or `otlp_endpoint` is not a valid `http://` / `https://` URL,
+    /// spawns a lightweight drain task or returns `None`.
+    pub fn spawn_otlp_exporter(
+        &self,
+        receiver: OtelSpanReceiver,
+        options: OtlpExporterOptions,
+        shutdown: watch::Receiver<bool>,
+    ) -> Option<JoinHandle<()>> {
+        if !self.is_enabled() {
+            return None;
+        }
+        let transport = match ReqwestOtlpTransport::new(options.export_timeout) {
+            Ok(t) => Arc::new(t),
+            Err(err) => {
+                tracing::warn!(error = %err, "failed to build reqwest OTLP client; spans will not export");
+                return None;
+            }
+        };
+        self.spawn_otlp_exporter_with_transport(receiver, options, transport, shutdown)
+    }
+
+    /// Spawns the bounded-timeout OTLP/HTTP JSON background exporter task with an injected
+    /// [`OtlpTransport`] (used in production with [`ReqwestOtlpTransport`] and in offline/sandboxed
+    /// timeout tests).
+    pub fn spawn_otlp_exporter_with_transport(
+        &self,
+        mut receiver: OtelSpanReceiver,
+        options: OtlpExporterOptions,
+        transport: Arc<dyn OtlpTransport>,
+        mut shutdown: watch::Receiver<bool>,
+    ) -> Option<JoinHandle<()>> {
+        if !self.is_enabled() {
+            return None;
+        }
+        let Some(endpoint_url) = normalize_otlp_traces_url(self.otlp_endpoint()) else {
+            tracing::warn!(
+                endpoint = %self.otlp_endpoint(),
+                "invalid OTLP/HTTP endpoint URL (must begin with http:// or https://)"
+            );
+            return None;
+        };
+
+        let tracer = self.clone();
+        let batch_cap = options.batch_size.max(1);
+        let flush_interval = options.flush_interval.max(Duration::from_millis(10));
+        let export_timeout = options.export_timeout.max(Duration::from_millis(10));
+
+        Some(tokio::spawn(async move {
+            let mut batch: Vec<FinishedSpan> = Vec::with_capacity(batch_cap.min(512));
+            let mut ticker = tokio::time::interval(flush_interval);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+            loop {
+                if *shutdown.borrow() {
+                    break;
+                }
+                tokio::select! {
+                    changed = shutdown.changed() => {
+                        if changed.is_err() || *shutdown.borrow() {
+                            break;
+                        }
+                    }
+                    maybe_span = receiver.recv() => {
+                        match maybe_span {
+                            Some(span) => {
+                                batch.push(span);
+                                if batch.len() < batch_cap {
+                                    let extra = receiver.drain_batch(batch_cap - batch.len());
+                                    batch.extend(extra);
+                                }
+                                if batch.len() >= batch_cap {
+                                    flush_otlp_batch(
+                                        &tracer,
+                                        transport.as_ref(),
+                                        &endpoint_url,
+                                        &mut batch,
+                                        export_timeout,
+                                    )
+                                    .await;
+                                }
+                            }
+                            None => break,
+                        }
+                    }
+                    _ = ticker.tick() => {
+                        if !batch.is_empty() {
+                            flush_otlp_batch(
+                                &tracer,
+                                transport.as_ref(),
+                                &endpoint_url,
+                                &mut batch,
+                                export_timeout,
+                            )
+                            .await;
+                        }
+                    }
+                }
+            }
+
+            // Bounded final drain on graceful shutdown.
+            if batch.len() < batch_cap {
+                let remaining = receiver.drain_batch(batch_cap - batch.len());
+                batch.extend(remaining);
+            }
+            if !batch.is_empty() {
+                flush_otlp_batch(
+                    &tracer,
+                    transport.as_ref(),
+                    &endpoint_url,
+                    &mut batch,
+                    export_timeout,
+                )
+                .await;
+            }
+        }))
     }
 
     /// Encodes a slice of [`FinishedSpan`]s into an OpenTelemetry OTLP/HTTP `v1/traces`
@@ -1574,4 +1809,156 @@ struct OtlpJsonStatus<'a> {
     code: u8,
     #[serde(skip_serializing_if = "Option::is_none")]
     message: Option<&'a str>,
+}
+
+/// Boxed future returned by [`OtlpTransport::export_json`].
+pub type BoxExportFuture<'a> = Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>>;
+
+/// Pluggable async OTLP/HTTP JSON transport (`NGN-SEC-061`).
+pub trait OtlpTransport: Send + Sync {
+    /// Ships a serialized OTLP/HTTP `v1/traces` JSON batch to `endpoint_url`.
+    fn export_json<'a>(&'a self, endpoint_url: &'a str, json_body: String) -> BoxExportFuture<'a>;
+}
+
+/// Configuration knobs for the background OTLP/HTTP span batch exporter (`NGN-SEC-061`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OtlpExporterOptions {
+    /// Maximum spans bundled into a single HTTP POST batch (default `512`).
+    pub batch_size: usize,
+    /// Periodic batch flush interval (default `2s`).
+    pub flush_interval: Duration,
+    /// Hard wall-clock timeout per HTTP export request (default `3s`).
+    pub export_timeout: Duration,
+}
+
+impl Default for OtlpExporterOptions {
+    fn default() -> Self {
+        Self {
+            batch_size: DEFAULT_OTLP_BATCH_SIZE,
+            flush_interval: DEFAULT_OTLP_FLUSH_INTERVAL,
+            export_timeout: DEFAULT_OTLP_EXPORT_TIMEOUT,
+        }
+    }
+}
+
+/// Production `reqwest`-backed OTLP/HTTP JSON exporter transport with redirects disabled,
+/// ambient proxy environment variables ignored, and strict connect/request timeouts.
+pub struct ReqwestOtlpTransport {
+    client: reqwest::Client,
+}
+
+impl ReqwestOtlpTransport {
+    /// Builds a hardened [`ReqwestOtlpTransport`] with the given `export_timeout`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error string only if TLS backend initialization in `reqwest` fails.
+    pub fn new(export_timeout: Duration) -> Result<Self, String> {
+        let timeout = export_timeout.max(Duration::from_millis(50));
+        let connect_timeout = timeout.min(Duration::from_secs(2));
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(connect_timeout)
+            .timeout(timeout)
+            .pool_idle_timeout(Duration::from_secs(30))
+            .build()
+            .map_err(|e| e.to_string())?;
+        Ok(Self { client })
+    }
+}
+
+impl OtlpTransport for ReqwestOtlpTransport {
+    fn export_json<'a>(&'a self, endpoint_url: &'a str, json_body: String) -> BoxExportFuture<'a> {
+        Box::pin(async move {
+            let resp = self
+                .client
+                .post(endpoint_url)
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .body(json_body)
+                .send()
+                .await
+                .map_err(|e| e.to_string())?;
+            if resp.status().is_success() {
+                Ok(())
+            } else {
+                Err(format!("OTLP collector returned HTTP {}", resp.status()))
+            }
+        })
+    }
+}
+
+/// Normalizes an `otlp_endpoint` configuration string into an OTLP/HTTP `v1/traces` URL.
+///
+/// Accepts `http://` and `https://` URLs without CR/LF or whitespace; appends `/v1/traces`
+/// when no explicit path (or only `/`) is present.
+#[must_use]
+pub fn normalize_otlp_traces_url(raw_endpoint: &str) -> Option<String> {
+    let trimmed = raw_endpoint.trim();
+    if trimmed.is_empty() || trimmed.bytes().any(|b| b <= 0x20 || b > 0x7E) {
+        return None;
+    }
+    let after_scheme = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("https://"))?;
+    if after_scheme.is_empty() || after_scheme.starts_with('/') {
+        return None;
+    }
+    if let Some((authority, path_part)) = after_scheme.split_once('/') {
+        if authority.is_empty() {
+            return None;
+        }
+        if path_part.is_empty() {
+            Some(format!("{trimmed}v1/traces"))
+        } else {
+            Some(trimmed.to_owned())
+        }
+    } else {
+        Some(format!("{trimmed}/v1/traces"))
+    }
+}
+
+async fn flush_otlp_batch(
+    tracer: &OtelTracer,
+    transport: &dyn OtlpTransport,
+    endpoint_url: &str,
+    batch: &mut Vec<FinishedSpan>,
+    export_timeout: Duration,
+) {
+    if batch.is_empty() {
+        return;
+    }
+    let count = batch.len();
+    let encoded = match tracer.encode_otlp_json_batch(batch) {
+        Ok(json) => json,
+        Err(err) => {
+            batch.clear();
+            tracer.record_export_error();
+            tracing::warn!(error = %err, "failed to serialize OTLP JSON span batch");
+            return;
+        }
+    };
+    batch.clear();
+
+    match tokio::time::timeout(export_timeout, transport.export_json(endpoint_url, encoded)).await {
+        Ok(Ok(())) => {
+            tracer.record_export_success(count);
+        }
+        Ok(Err(err)) => {
+            tracer.record_export_error();
+            tracing::debug!(
+                endpoint = %endpoint_url,
+                error = %err,
+                "OTLP/HTTP trace batch export failed (degrading gracefully)"
+            );
+        }
+        Err(_) => {
+            tracer.record_export_error();
+            tracing::debug!(
+                endpoint = %endpoint_url,
+                timeout_ms = export_timeout.as_millis(),
+                "OTLP/HTTP trace batch export timed out (degrading gracefully)"
+            );
+        }
+    }
 }
