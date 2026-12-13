@@ -179,6 +179,21 @@ impl AdminClient {
         self.request("GET", path_and_query, None).await
     }
 
+    /// Queries `GET /v1/stats`, falling back gracefully to `GET /v1/status` when connecting to
+    /// an older `v0.1.x` Admin API server that returns `404`, `405`, or `501`.
+    ///
+    /// Returns `(response, is_legacy_status)`.
+    pub async fn get_stats_with_fallback(
+        &self,
+    ) -> Result<(AdminHttpResponse, bool), AdminClientError> {
+        let stats_resp = self.get("/v1/stats").await?;
+        if matches!(stats_resp.status, 404 | 405 | 501) {
+            let status_resp = self.get("/v1/status").await?;
+            return Ok((status_resp, true));
+        }
+        Ok((stats_resp, false))
+    }
+
     /// Executes an HTTP `POST` request with an optional JSON body against `path_and_query`.
     pub async fn post_json(
         &self,
@@ -643,5 +658,127 @@ fn decode_chunked_body(mut buf: &[u8]) -> Result<Vec<u8>, AdminClientError> {
         }
         out.extend_from_slice(chunk_data);
         buf = buf.get(chunk_len.saturating_add(2)..).unwrap_or(&[]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::net::TcpListener;
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    #[test]
+    fn endpoint_parse_recognizes_uds_tcp_and_https() {
+        let prefix = Path::new("/etc/nginora");
+        assert_eq!(
+            AdminEndpoint::parse("unix:run/admin.sock", prefix),
+            AdminEndpoint::Unix(PathBuf::from("/etc/nginora/run/admin.sock"))
+        );
+        assert_eq!(
+            AdminEndpoint::parse("/tmp/nginora-admin.sock", prefix),
+            AdminEndpoint::Unix(PathBuf::from("/tmp/nginora-admin.sock"))
+        );
+        assert_eq!(
+            AdminEndpoint::parse("http://127.0.0.1:9090/", prefix),
+            AdminEndpoint::Tcp("127.0.0.1:9090".to_owned())
+        );
+        assert_eq!(
+            AdminEndpoint::parse("https://127.0.0.1:9443/", prefix),
+            AdminEndpoint::Https("https://127.0.0.1:9443".to_owned())
+        );
+    }
+
+    async fn spawn_mock_http_server(
+        responses: Vec<(&'static str, u16, &'static str)>,
+    ) -> Result<(String, tokio::task::JoinHandle<()>), std::io::Error> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?.to_string();
+        let handle = tokio::spawn(async move {
+            for (expected_prefix, status, body) in responses {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0_u8; 2048];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(buf.get(..n).unwrap_or(&[]));
+                let (actual_status, actual_body) = if req.contains(expected_prefix) {
+                    (status, body)
+                } else {
+                    (400, "{\"error\":\"unexpected request\"}")
+                };
+                let reason = match actual_status {
+                    200 => "OK",
+                    401 => "Unauthorized",
+                    404 => "Not Found",
+                    _ => "Error",
+                };
+                let wire = format!(
+                    "HTTP/1.1 {actual_status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{actual_body}",
+                    actual_body.len()
+                );
+                let _ = stream.write_all(wire.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+        Ok((addr, handle))
+    }
+
+    #[tokio::test]
+    async fn get_stats_with_fallback_uses_stats_then_falls_back_to_status_on_404() -> TestResult {
+        // Case 1: Modern server supports /v1/stats
+        let (addr1, srv1) = match spawn_mock_http_server(vec![(
+            "GET /v1/stats HTTP/1.1",
+            200,
+            "{\"epoch\":5,\"active_connections\":12}",
+        )])
+        .await
+        {
+            Ok(v) => v,
+            Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => return Ok(()),
+            Err(err) => return Err(err.into()),
+        };
+
+        let client1 = AdminClient::new(AdminEndpoint::Tcp(addr1)).with_bearer_token(None);
+        let (resp1, is_legacy1) = client1.get_stats_with_fallback().await?;
+        assert!(!is_legacy1);
+        assert_eq!(resp1.status, 200);
+        assert!(resp1.body.contains("\"epoch\":5"));
+        srv1.await?;
+
+        // Case 2: Older v0.1.x server returns 404 on /v1/stats -> falls back to /v1/status
+        let (addr2, srv2) = spawn_mock_http_server(vec![
+            ("GET /v1/stats HTTP/1.1", 404, "{\"error\":\"not found\"}"),
+            (
+                "GET /v1/status HTTP/1.1",
+                200,
+                "{\"pid\":4321,\"version\":\"0.1.0\",\"epoch\":2,\"active_connections\":3}",
+            ),
+        ])
+        .await?;
+
+        let client2 = AdminClient::new(AdminEndpoint::Tcp(addr2))
+            .with_bearer_token(Some("tok-123".to_owned()));
+        let (resp2, is_legacy2) = client2.get_stats_with_fallback().await?;
+        assert!(is_legacy2);
+        assert_eq!(resp2.status, 200);
+        assert!(resp2.body.contains("\"pid\":4321"));
+        srv2.await?;
+
+        // Case 3: Auth failure (401) must NOT silently fall back
+        let (addr3, srv3) = spawn_mock_http_server(vec![(
+            "GET /v1/stats HTTP/1.1",
+            401,
+            "{\"error\":\"unauthorized\"}",
+        )])
+        .await?;
+
+        let client3 = AdminClient::new(AdminEndpoint::Tcp(addr3)).with_bearer_token(None);
+        let (resp3, is_legacy3) = client3.get_stats_with_fallback().await?;
+        assert!(!is_legacy3);
+        assert_eq!(resp3.status, 401);
+        srv3.await?;
+
+        Ok(())
     }
 }
