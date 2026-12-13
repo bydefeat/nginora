@@ -53,11 +53,12 @@ Every single test case below MUST have deterministic unit + `insta` snapshot tes
 3. **`ConfigDiff` Monotonicity**: Generate random config mutations; assert that mutating any non-listener directive ALWAYS classifies as `Tier1Soft`, and adding/removing/altering any `listen` socket ALWAYS classifies as `Tier2Upgrade`.
 
 ### 2.3 Continuous Fuzzing (`fuzz/fuzz_targets/`)
-Four mandatory `cargo-fuzz` (libFuzzer) targets seeded from real-world `nginx.conf` repositories, `nginx-tests`, and OWASP CRS corpora:
-1. `fuzz_conf_parser`: Feeds arbitrary bytes to `nginora_ast::parse_str` + `nginora_config::compile_from_str`.
-2. `fuzz_uri_and_proxy_pass`: Feeds arbitrary raw HTTP request targets + `location`/`proxy_pass` configs to URI normalizer & `ProxyPassRewriter`.
-3. `fuzz_waf_engine`: Feeds arbitrary headers, URIs, and bounded bodies into `nginora-waf` — asserts zero panics, zero OOM, and bounded execution time (`< 5 ms` worst-case on 64 KiB adversarial input to prove ReDoS immunity).
-4. `fuzz_var_expansion`: Feeds arbitrary variable templates and request headers into `VarEngine`.
+Five mandatory `cargo-fuzz` (libFuzzer) targets seeded from real-world `nginx.conf` repositories, `nginx-tests`, OWASP CRS, and FastCGI wire corpora:
+1. `conf_parser`: Feeds arbitrary bytes to `nginora_ast::parse_str` + `nginora_ast::format_config` + `nginora_config::compile_from_str`.
+2. `uri_proxy_pass`: Feeds arbitrary raw HTTP request targets + `location`/`proxy_pass` configs to URI normalizer & `ProxyPassRewriter`.
+3. `waf_engine`: Feeds arbitrary headers, URIs, and bounded bodies into `nginora-waf` — asserts zero panics, zero OOM, and bounded execution time (`< 5 ms` worst-case on 64 KiB adversarial input to prove ReDoS immunity).
+4. `var_expansion`: Feeds arbitrary variable templates and request headers into `VarEngine`.
+5. `fastcgi_codec`: Feeds arbitrary binary FastCGI v1.0 record streams and name-value parameter frames into `nginora-fastcgi` — asserts zero panics, bounded allocations, and strict protocol error handling.
 
 ---
 
@@ -108,8 +109,18 @@ To guarantee **true drop-in behavioral fidelity** (not just our interpretation o
    - Strips nondeterministic headers (`Date`, `Server` when default, `X-Request-ID`) and normalizes header casing for HTTP/1.1 vs HTTP/2 comparison.
 3. **Exact Parity Assertion**:
    - Asserts identical HTTP status code, identical response headers, identical response body, AND identical `upstream_received` payload (exact raw URI, query string, method, forwarded headers) between `nginx:stable` and `nginora`.
-4. **Explicit Divergence Allowlist (`tests/differential/allowlist.toml`)**:
-   - Any intentional divergence where Nginora fixes an Nginx bug (e.g., safe `if`, `server_tokens off` default in Nginora profile, strict RFC smuggling rejection) MUST be explicitly registered with a `case_id`, `reason`, and link to [SPECS.md](../SPECS.md). Unregistered divergences fail CI immediately!
+4. **Explicit Divergence Allowlist (`crates/nginora-conformance/src/allowlist.rs`)**:
+   - Any intentional divergence where Nginora fixes an Nginx bug or enforces a stricter security invariant MUST be explicitly registered with a `case_id`, `reason`, and link to [SPECS.md](../SPECS.md#intentional-security-divergences-from-stock-nginx-agentsmd-invariant-7). Unregistered divergences fail CI immediately!
+   - **Registered Intentional Security Divergences (`v0.1.0`)**:
+     - `NGN-SEC-035`: Unconditional canonical root containment (`403 Forbidden`) on static file symlinks escaping `root`, even when `disable_symlinks off;` is configured.
+     - `NGN-SEC-019`: RFC 9110 `414 URI Too Long` / `431 Request Header Fields Too Large` for oversized request lines/headers exceeding `large_client_header_buffers`.
+     - `NGN-SEC-005`: Default `upstream_deny_cidrs` SSRF protection blocking loopback, link-local/metadata, IPv4-mapped IPv6 (`::ffff:0:0/96`), and `unix:` sockets on dynamic `$var` `proxy_pass` targets (overridable via `upstream_deny_cidrs off;`).
+     - Safe `if` execution preserving parent `proxy_pass`/`try_files`/`add_header`, and `add_header ... inherit;`.
+
+### 4.2 Verified `v0.1.0` Suite Counts
+- **Conformance & Live Differential (`nginora-conformance`)**: `18` YAML suites, `112` runtime cases, `2` compile-error cases, `73` live differential cases verified against `/opt/homebrew/bin/nginx 1.31.8` (`0` unregistered divergences), plus `6` live-wire security conformance tests (`live_security_conformance.rs`).
+- **Top-Level Integration Suites (`tests/*.rs`)**: `fastcgi_e2e` (`6`), `waf_security_integration` (`12`), `acme_tls_integration` (`9`), `admin_api_integration` (`12`), `reload_zero_drop` (`3`) — `42` total integration tests.
+- **Fuzz Targets (`fuzz/Cargo.toml`)**: `5` targets (`conf_parser`, `uri_proxy_pass`, `waf_engine`, `var_expansion`, `fastcgi_codec`).
 
 ---
 
@@ -204,7 +215,7 @@ PR Fast Gate (< 8 min):
 
 Nightly Deep Gate:
   - Full L5 E2E Suite (Tier-2 Linux FD Upgrade, Pebble ACME, Redis Rate Limit, Dynamic DNS)
-  - 4-hour cargo-fuzz campaign across all 4 fuzz targets
+  - 4-hour cargo-fuzz campaign across all 5 fuzz targets
   - Benchmark regression check (fails if P99 regresses > 10% or RSS > 10%)
 
 Release Candidate Gate (Required before tagging vX.Y.Z):

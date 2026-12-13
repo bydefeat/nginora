@@ -59,9 +59,9 @@ flowchart LR
 
 ### Exit Criteria
 - [x] `proptest` router equivalence oracle (`nginora-router` 10/10 tests, `0` mismatches).
-- [x] Conformance suite passes `100%` (`13/13` YAML suites, `88/88` runtime cases).
-- [x] Differential testing against official `nginx` (`1.31.8`, `NGINORA_DIFF_NGINX=1`) passes `64/64` cases with `0` undocumented divergences.
-- [x] Microbenchmark SLO gates PASS (`100k`-route lookup P99 `197.6 ns` vs `< 2 µs` SLO; 1,000-vhost compile P99 `228.68 ms` vs `< 250 ms` SLO); end-to-end B1/B2/B4/B5 `wrk2`/`h2load` comparison harness wired in `benches/scripts/`.
+- [x] Conformance suite passes `100%` (`18/18` YAML suites, `112/112` runtime cases, `2/2` compile-error cases + `6/6` live-wire security conformance tests).
+- [x] Differential testing against official `nginx` (`1.31.8`, `NGINORA_DIFF_NGINX=1`) passes `73/73` cases with `0` unregistered divergences.
+- [x] Post-remediation microbenchmark SLO gates PASS (`100k`-route lookup P99 `500.5 ns` vs `< 2 µs` SLO; 1,000-vhost compile P99 `208.12 ms` vs `< 250 ms` SLO in `benches/README.md`); end-to-end B1/B2/B4/B5 `wrk2`/`h2load` comparison harness wired in `benches/scripts/`.
 
 ---
 
@@ -114,9 +114,9 @@ flowchart LR
   - `nginora api` and `nginora acme` CLI subcommands.
 
 ### Exit Criteria
-- [x] Full WAF attack, smuggling, ReDoS, GCRA, CIDR, and JS/PoW challenge suites (`nginora-waf` 10/10, `tests/waf_security_integration.rs` 7/7) and microbenchmark WAF overhead (`4.04 µs` P99 vs `< 200 µs` SLO) pass.
-- [x] ACME HTTP-01, TLS-ALPN-01, `0600` persistence, `SecretString` redaction, RFC 9525 SNI, and live cert rotation suites (`nginora-acme` 7/7, `tests/acme_tls_integration.rs` 6/6) pass `100%`.
-- [x] Admin API 25-endpoint, RBAC, concurrency, rollback, and hash-chained audit suites (`nginora-admin` 6/6, `tests/admin_api_integration.rs` 8/8) pass `100%`.
+- [x] Full WAF attack, smuggling, ReDoS, GCRA, CIDR, and JS/PoW challenge suites (`nginora-waf`, `tests/waf_security_integration.rs` 12/12) and post-remediation microbenchmark WAF overhead (`11.42 µs` P99 vs `< 200 µs` SLO; 64 KiB ReDoS `778.98 µs` P99 vs `< 5 ms` SLO) pass.
+- [x] ACME HTTP-01, TLS-ALPN-01, `0600` persistence, `SecretString` redaction, RFC 9525 SNI, and live cert rotation suites (`nginora-acme`, `tests/acme_tls_integration.rs` 9/9) pass `100%`.
+- [x] Admin API 25-endpoint, RBAC, concurrency, rollback, and hash-chained audit suites (`nginora-admin` 13/13, `tests/admin_api_integration.rs` 12/12) pass `100%`.
 
 ---
 
@@ -131,19 +131,20 @@ flowchart LR
 - Full workspace hardening & release automation
 
 ### Deliverables
-- [x] HTTP response caching (`proxy_cache` / `cache_zone`) over `pingora-cache` (`MemCache` + `CacheLock`) with `POST /v1/cache/purge`.
-- [x] `auth_request` / `auth_request_set` async subrequests, non-blocking `mirror` traffic shadowing, and `nginora-fastcgi` (`fastcgi_pass` over TCP/UDS with cross-thread `FCGI_KEEP_CONN` pooling; verified by `nginora-fastcgi` 10/10 & `tests/fastcgi_e2e.rs` 5/5).
-- [x] `grpc_pass` HTTP/2 streaming; hardened static file server (`root`, `alias`, `ETag`, `Range`, `autoindex`, `expires`, `charset`); streaming Gzip/Brotli/Zstd compression.
+- [x] HTTP response caching (`proxy_cache` / `cache_zone`) over `pingora-cache` (`MemCache` + `CacheLock`, RFC 9111 `private`/`Set-Cookie`/`Vary` isolation, `proxy_cache_bypass`/`proxy_no_cache`) with `POST /v1/cache/purge`.
+- [x] `auth_request` / `auth_request_set` async subrequests (with `NGN-SEC-007` redirect-SSRF protection), non-blocking `mirror` traffic shadowing, and `nginora-fastcgi` (`fastcgi_pass` over TCP/UDS with cross-thread `FCGI_KEEP_CONN` pooling; verified by `nginora-fastcgi`, `tests/fastcgi_e2e.rs` 6/6, and `fastcgi_codec` fuzzer).
+- [x] `grpc_pass` HTTP/2 streaming; hardened static file server (`root`, `alias`, `disable_symlinks` + `NGN-SEC-035` canonical root containment, `ETag`, `Range`, `autoindex`, `expires`, `charset`); streaming Gzip/Brotli/Zstd compression.
 - [x] OpenTelemetry W3C `traceparent`/`tracestate` tracing (`tracing {}` block) + OTLP/HTTP JSON batch exporter.
-- [ ] L4 TCP/TLS `stream {}` proxying with SNI passthrough and `PROXY protocol` v1/v2 support (deferred post-`0.1.0`; currently emits `NGN-E0199`).
-- [ ] Full `auth_basic` / `auth_basic_user_file` htpasswd verification (currently Tier-3 compat no-op in `0.1.0`).
-- [x] Opt-in `--features tls-rustls` / `--no-default-features` compilation verified (`cargo clippy -p nginora-proxy --no-default-features`).
+- [x] **White-Box Security Hardening (`75/75` findings `NGN-SEC-001`..`075` remediated)** across all 11 crates, 5 fuzz targets, CI/systemd/packaging hardening (`RuntimeDirectoryMode=0750`, `--locked` `fuzz/` audit, `deny.toml` strict advisories), and `auditor-security` 11/11 PASS (`0` violations).
+- [ ] L4 TCP/TLS `stream {}` proxying with SNI passthrough and `PROXY protocol` v1/v2 support (deferred post-`0.1.0`; currently emits fail-closed `NGN-E0199`).
+- [ ] Native `auth_basic` / `auth_basic_user_file` htpasswd verification (currently rejected fail-closed `NGN-E0199` in `0.1.0`) and optional post-baseline MaxMind `.mmdb` / Redis wire client integrations (`NGN-SEC-065`).
+- [x] Opt-in `--features tls-rustls` / `--no-default-features` compilation verified (`nginora-proxy` & `nginora-cli` clean with `0` warnings).
 - [ ] Optional HTTP/3 / QUIC preview flag (tracked alongside upstream Pingora HTTP/3 maturity).
-- [x] Packaging, monitoring & CI pipelines: `packaging/{systemd,logrotate,debian,rpm,k8s}`, `deploy/monitoring/` (Grafana 17/17 metrics, Prometheus alert rules, Alertmanager, OTel Collector), and `.github/workflows/{ci,security,release}.yml`.
+- [x] Packaging, monitoring & CI pipelines: `packaging/{systemd,logrotate,debian,rpm,k8s}` (`RuntimeDirectoryMode=0750`), `deploy/monitoring/` (Grafana 17/17 metrics, Prometheus alert rules, Alertmanager, OTel Collector), and `.github/workflows/{ci,security,release}.yml` (`--locked` `fuzz/` audit, `deny.toml` strict advisories).
 
 ### Exit Criteria (`v1.0.0` GA Release Gate)
-- [x] **100% pass** across all 13 conformance YAML suites (`88/88` runtime cases) and live `nginx` Differential Oracle (`64/64` cases), plus all 5 top-level integration test suites and `auditor-security` 11/11 sweep (`0` violations).
+- [x] **100% pass** across all 18 conformance YAML suites (`112/112` runtime cases, `2/2` compile-error cases), live `nginx 1.31.8` Differential Oracle (`73/73` cases), `live_security_conformance` (`6/6`), all 5 top-level integration suites (`42/42`), and `auditor-security` 11/11 sweep (`0` violations).
 - [ ] **24-hour continuous soak test (B6)**: `0` panics, `0` FD leaks, `< 1%` RSS drift (scheduled for GA release qualification).
-- [x] **10,000 virtual host scale microbenchmark**: `100,000` routes P99 `197.6 ns` (`10.1x` faster than `< 2 µs` SLO); full B3/B7 RSS & allocation CI profiling scheduled for GA release qualification.
-- [ ] **4-hour nightly fuzz campaign** across all 4 fuzz targets (all 4 fuzz targets compile cleanly and replay seed corpora with `0` panics; nightly CI job wired in `.github/workflows/security.yml`).
+- [x] **Post-remediation microbenchmark SLOs (4/4 PASS in `benches/README.md`)**: `100,000` routes P99 `500.5 ns` (`4.0x` faster than `< 2 µs` SLO), combined WAF P99 `11.42 µs` (`17.5x` faster than `< 200 µs` SLO), 64 KiB ReDoS P99 `778.98 µs` (`6.4x` faster than `< 5 ms` SLO), 1,000-vhost compile P99 `208.12 ms` (`< 250 ms` SLO); full B3/B7 RSS & allocation CI profiling scheduled for GA release qualification.
+- [ ] **4-hour nightly fuzz campaign** across all 5 fuzz targets (all 5 fuzz targets compile cleanly and replay seed corpora with `0` panics; nightly CI job wired in `.github/workflows/security.yml`).
 - [ ] Clean `cargo audit` & `cargo deny check` with signed `v1.0.0` release artifacts (CI jobs wired in `.github/workflows/{security,release}.yml`).

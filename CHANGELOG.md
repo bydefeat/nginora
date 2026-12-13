@@ -12,7 +12,8 @@ as defined in [docs/BUILD_AND_RELEASE.md](docs/BUILD_AND_RELEASE.md#9-versioning
 
 ### Planned
 - Phase 4 L4 TCP/TLS `stream {}` proxying with SNI passthrough and `PROXY protocol` v1/v2.
-- Native `auth_basic` / `auth_basic_user_file` htpasswd verification (currently accepted as Tier-3 compat no-op `NGN-I0301`).
+- Native `auth_basic` / `auth_basic_user_file` htpasswd verification (currently rejected fail-closed `NGN-E0199` in `0.1.0`).
+- Optional external MaxMind `.mmdb` GeoIP/ASN reader and distributed Redis wire client (`NGN-SEC-065`).
 - 24-hour continuous soak (B6) and 4-hour nightly LibFuzzer release qualification toward `v1.0.0` GA.
 
 ---
@@ -32,12 +33,16 @@ as defined in [docs/BUILD_AND_RELEASE.md](docs/BUILD_AND_RELEASE.md#9-versioning
   - `nginora-admin` (Layer 4): Isolated 2-thread Axum `0.8` Control Plane exposing all 25/25 OpenAPI 3.1 `/v1/*` endpoints (+ 5 extensions & `/api/v1/*` alias), UDS `0660` `SO_PEERCRED` + mTLS + constant-time `subtle` Bearer auth, 3-tier RBAC, `If-Match` concurrency, compact IR rollback ring buffer, and tamper-evident SHA-256 hash-chained `admin-audit.jsonl` (`6/6` tests).
   - `nginora-cli` (Layer 5): Drop-in Nginx CLI (`-c`, `-p`, `-t`, `-T`, `-q`, `-s reload|stop|quit|reopen|upgrade`, `-g`, `-v`, `-V`, `-u`, `-d`) + `fmt`/`lint`/`audit`/`diff`/`dump`/`reload`/`upgrade`/`acme`/`explain-route`/`api` subcommands, custom `NginoraSignalWatch` (`ShutdownSignalWatch`), pre-Tokio `ServerConf::daemon`, and `sd_notify` (`15/15` tests).
   - `nginora-conformance`: Declarative YAML conformance runner + wire-exact HTTP/1.1/WS/SSE/FastCGI mock upstreams + live `nginx` differential oracle (`NGINORA_DIFF_NGINX=1`) (`4/4` tests).
+- **White-Box Security Hardening (`75 / 75` Findings `NGN-SEC-001`..`075` Remediated)**:
+  - **Fail-Closed Directives & Validation**: `auth_basic` / `auth_basic_user_file` and unsupported `geo` sub-directives (`proxy`, `ranges`, `include`, `proxy_recursive`, `delete`) fail closed with `NGN-E0199`; `rate_limit_backend` enforces `NGN-E0150` (`fail_closed`) / `NGN-W0220` (`fail_open`, `--strict` error).
+  - **Runtime Security Enforcement**: Promoted & enforced `disable_symlinks` (with unconditional `NGN-SEC-035` canonical root containment), `limit_except`, `proxy_cache_bypass`/`proxy_no_cache` + RFC 9111 `private`/`Set-Cookie`/`Vary` shared-cache isolation (`NGN-SEC-003`), `large_client_header_buffers` (`414`/`431`, `NGN-SEC-019`), `http2_max_concurrent_streams`, `underscores_in_headers`, default `upstream_deny_cidrs` SSRF protection (`NGN-SEC-005`), live TLS SNI-vs-`Host` `421 Misdirected Request` (`NGN-SEC-036`), `auth_request` redirect-SSRF blocking (`NGN-SEC-007`), chunked pre-upstream WAF inspection on `proxy_pass` & `fastcgi_pass` (`NGN-SEC-009`/`010`), mTLS `ssl_verify_client`/`ssl_client_certificate`/`ssl_verify_depth`, and fail-closed pre-serve POSIX privilege drop (`NGN-SEC-012`/`014`) + unified `ControlPlaneCoordinator` (`NGN-SEC-015`).
+  - **CI, Systemd & Packaging Hardening**: `RuntimeDirectoryMode=0750`, `--locked` `fuzz/` audit in `.github/workflows/security.yml`, `deny.toml` strict advisories, CSPRNG `getrandom` + `O_NOFOLLOW` + `0600` atomic file writes, `Zeroizing` key buffers, and `NGN-SEC-074` stale-binary detection in `nginora-conformance`.
 - **End-to-End Verification, Conformance, Benchmarks & Fuzzing**:
-  - **13/13** conformance YAML suites (`88/88` runtime cases) and **64/64** live differential parity cases against official `nginx 1.31.8` passing with `0` undocumented divergences.
-  - **5 top-level integration suites**: `tests/reload_zero_drop.rs` (`3/3`, 10/10 stress runs with `0` dropped HTTP/WS/SSE connections on Tier-1 `SIGHUP` & Tier-2 `SIGUSR2`), `tests/waf_security_integration.rs` (`7/7`), `tests/acme_tls_integration.rs` (`6/6`), `tests/admin_api_integration.rs` (`8/8`), and `tests/fastcgi_e2e.rs` (`5/5`).
-  - **Security & Invariant Audit**: `11/11` crates verified `#![forbid(unsafe_code)]`, `#![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]`, `0` `#[allow]` bypasses, `0` hot-path `Mutex`/`RwLock`/`DashMap`/`fancy-regex`.
-  - **26 Microbenchmarks (`benches/micro_benchmarks.rs`)** + matched Nginora-vs-Nginx benchmark scripts (`benches/scripts/`): all `4/4` SLO gates passing (`100k`-route lookup P99 `197.6 ns`, combined WAF overhead P99 `4.04 µs`, 64 KiB ReDoS P99 `540 µs`, 1,000-vhost compile P99 `228.68 ms`).
-  - **4 Fuzz Targets (`fuzz/Cargo.toml`)**: `conf_parser`, `uri_proxy_pass`, `waf_engine`, `var_expansion` (`8/8` offline seed-corpus replay tests, `0` panics).
+  - **18/18** conformance YAML suites (`112/112` runtime cases, `2/2` compile-error cases), **73/73** live differential parity cases against official `nginx 1.31.8` (`0` unregistered divergences), and `6/6` `live_security_conformance` tests.
+  - **5 top-level integration suites (`42/42` PASS)**: `tests/fastcgi_e2e.rs` (`6/6`), `tests/waf_security_integration.rs` (`12/12`), `tests/acme_tls_integration.rs` (`9/9`), `tests/admin_api_integration.rs` (`12/12`), and `tests/reload_zero_drop.rs` (`3/3`).
+  - **Security & Invariant Audit**: `11/11` crates verified `#![forbid(unsafe_code)]`, `#![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]`, `0` `#[allow]` bypasses, `0` hot-path `Mutex`/`RwLock`/`DashMap`/`fancy-regex` (`auditor-security` `11/11` PASS).
+  - **26 Post-Remediation Microbenchmarks (`benches/micro_benchmarks.rs`)** + matched Nginora-vs-Nginx benchmark scripts (`benches/scripts/`): all `4/4` SLO gates passing (`100k`-route lookup P99 `500.5 ns`, combined WAF overhead P99 `11.42 µs`, 64 KiB ReDoS P99 `778.98 µs`, 1,000-vhost compile P99 `208.12 ms`).
+  - **5 Fuzz Targets (`fuzz/Cargo.toml`)**: `conf_parser`, `uri_proxy_pass`, `waf_engine`, `var_expansion`, and `fastcgi_codec` (offline seed-corpus replay tests PASS, `0` panics).
 - **Operations, Packaging, Examples & CI/CD**:
   - 5 turnkey production `.conf` templates under `examples/production/` (all passing `nginora -t --strict` & `nginora audit`).
   - Complete Linux/Kubernetes deployment manifests under `packaging/{systemd,logrotate,debian,rpm,k8s}/`.
