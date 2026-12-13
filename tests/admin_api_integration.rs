@@ -14,32 +14,49 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use axum::Router;
 use axum::body::{Body, to_bytes};
-use axum::http::header::{AUTHORIZATION, CONTENT_TYPE, ETAG, IF_MATCH};
+use axum::http::header::{
+    AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, ETAG, HOST, IF_MATCH, ORIGIN,
+    X_CONTENT_TYPE_OPTIONS,
+};
 use axum::http::{HeaderMap, Method, Request, StatusCode};
 use nginora_admin::{
-    AcmeRenewResponse, AdminApiConfig, AdminBindTarget, AdminError, AdminServer, AuditListResponse,
+    ADMIN_HEADER_AND_TLS_TIMEOUT, ADMIN_HTTP2_MAX_CONCURRENT_STREAMS, AcmeRenewResponse,
+    ActorIdentity, AdminApiConfig, AdminBindTarget, AdminError, AdminServer, AuditListResponse,
     AuditLog, AuditRecordInput, AuthConfig, BearerTokenSpec, CachePurgeRequest, CachePurgeResponse,
     CertListResponse, CertSummary, CertUploadRequest, ClientCertIdentity, ConfigDiffResponse,
-    ConnectionPeer, ControlPlaneCoordinator, ErrorEnvelope, GENESIS_HASH, HealthResponse,
-    MutationAck, OverlayResponse, PeerRuntimeInfo, ReloadResponse, Role, RouteExplainRequest,
-    RouteExplainResponse, RuntimeHooks, RuntimeOverlay, RuntimeSnapshot, StatusResponse,
-    UnixPeerCredInfo, UpstreamDetail, UpstreamListResponse, ValidationResponse,
-    WafBansListResponse, WafRateLimitsResponse, WafStatusResponse, spawn_isolated_admin_runtime,
+    ConnectionPeer, ControlPlaneCoordinator, DefaultRuntimeHooks, ErrorEnvelope, GENESIS_HASH,
+    HealthResponse, MAX_CONCURRENT_ADMIN_CONNECTIONS, MutationAck, OverlayResponse,
+    PeerRuntimeInfo, ReloadResponse, Role, RouteExplainRequest, RouteExplainResponse, RuntimeHooks,
+    RuntimeOverlay, RuntimeSnapshot, StatusResponse, UnixPeerCredInfo, UpstreamDetail,
+    UpstreamListResponse, ValidationResponse, WafBansListResponse, WafRateLimitsResponse,
+    WafStatusResponse, build_admin_ssl_acceptor, format_conf_token, render_config_as_conf,
+    spawn_isolated_admin_runtime,
 };
 use nginora_config::{
-    AcmeChallenge, AcmeConfig, CacheZoneConfig, DurationSpec, HealthCheckConfig, HealthCheckType,
-    JsChallengeConfig, LbAlgorithm, LimitReqZoneConfig, ListenConfig, LocationConfig,
-    LocationModifier, NginoraConfig, RateLimitBackendConfig, RateSpec, ReloadTier, SecretString,
-    ServerConfig, SizeBytes, UpstreamConfig, UpstreamServerConfig, WafConfig, WafMode, WafRuleset,
-    WorkerProcesses,
+    AcmeChallenge, AcmeConfig, CacheZoneConfig, CompileOptions, DurationSpec, HealthCheckConfig,
+    HealthCheckType, JsChallengeConfig, LbAlgorithm, LimitReqZoneConfig, ListenConfig,
+    LocationConfig, LocationModifier, MetricsConfig, NginoraConfig, RateLimitBackendConfig,
+    RateSpec, ReloadTier, SecretString, ServerConfig, SizeBytes, UpstreamConfig,
+    UpstreamServerConfig, WafConfig, WafMode, WafRuleset, WorkerProcesses,
 };
 use nginora_router::{HostMatchTier, HttpRouter, LocationMatchTier};
+use openssl::asn1::Asn1Time;
+use openssl::bn::BigNum;
+use openssl::ec::{EcGroup, EcKey};
+use openssl::hash::MessageDigest;
+use openssl::nid::Nid;
+use openssl::pkey::{PKey, Private};
+use openssl::ssl::{SslConnector, SslMethod, SslVerifyMode};
+use openssl::x509::extension::{BasicConstraints, SubjectAlternativeName};
+use openssl::x509::{X509, X509NameBuilder};
+use pingora_core::protocols::tls::SslStream as AsyncSslStream;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UnixStream};
 use tower::ServiceExt;
@@ -48,12 +65,49 @@ type TestResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
 
 static PATH_SEQ: AtomicU64 = AtomicU64::new(1);
 
-/// Generates a short `/tmp` path (`< 64` bytes) safe for macOS 104-byte `sun_path` UDS limit.
+/// Generates a short non-symlink path under `std::env::temp_dir()` safe for UDS `sun_path` and `O_NOFOLLOW`.
 fn short_tmp_path(suffix: &str) -> PathBuf {
     let seq = PATH_SEQ.fetch_add(1, Ordering::Relaxed);
-    PathBuf::from(format!(
-        "/tmp/ngn-adm-{}-{seq}-{suffix}",
-        std::process::id()
+    let base = std::fs::canonicalize(std::env::temp_dir()).unwrap_or_else(|_| std::env::temp_dir());
+    let dir = base.join(format!("ngna-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+    }
+    dir.join(format!("{seq}-{suffix}"))
+}
+
+fn generate_leaf_cert_and_key_pem(
+    dns_san: &str,
+) -> Result<(String, String), Box<dyn std::error::Error + Send + Sync>> {
+    let group = EcGroup::from_curve_name(Nid::X9_62_PRIME256V1)?;
+    let pkey = PKey::from_ec_key(EcKey::generate(&group)?)?;
+    let mut nb = X509NameBuilder::new()?;
+    nb.append_entry_by_nid(Nid::COMMONNAME, dns_san)?;
+    let name = nb.build();
+    let mut b = X509::builder()?;
+    b.set_version(2)?;
+    let serial = BigNum::from_u32(101)?.to_asn1_integer()?;
+    let not_before = Asn1Time::days_from_now(0)?;
+    let not_after = Asn1Time::days_from_now(30)?;
+    b.set_serial_number(&serial)?;
+    b.set_subject_name(&name)?;
+    b.set_issuer_name(&name)?;
+    b.set_pubkey(&pkey)?;
+    b.set_not_before(&not_before)?;
+    b.set_not_after(&not_after)?;
+    let san = {
+        let ctx = b.x509v3_context(None, None);
+        SubjectAlternativeName::new().dns(dns_san).build(&ctx)?
+    };
+    b.append_extension(san)?;
+    b.sign(&pkey, MessageDigest::sha256())?;
+    let cert = b.build();
+    Ok((
+        String::from_utf8(cert.to_pem()?)?,
+        String::from_utf8(pkey.private_key_to_pem_pkcs8()?)?,
     ))
 }
 
@@ -77,12 +131,9 @@ fn rich_sample_config() -> NginoraConfig {
         }),
         ..NginoraConfig::default()
     };
-    cfg.http.rate_limit_backend = Some(RateLimitBackendConfig {
-        url: SecretString::new("redis://:REDIS_SUPER_SECRET_PASS@127.0.0.1:6379/0"),
-        prefix: "nginora:rl:".to_owned(),
-        timeout: DurationSpec::from_millis(50),
-        fail_open: true,
-    });
+    // Clear default SSRF CIDR deny list for internal cluster scaling tests 1-5;
+    // SSRF & Control Plane isolation (`NGN-SEC-040`) is tested explicitly with defaults intact below.
+    cfg.http.upstream_deny_cidrs.clear();
     cfg.http.waf = Some(WafConfig {
         mode: WafMode::Block,
         ruleset: WafRuleset::CrsCore,
@@ -159,17 +210,13 @@ fn rich_sample_config() -> NginoraConfig {
         acme_enabled: true,
         ..ServerConfig::default()
     };
-    api_srv.ssl.certificate = Some("/etc/nginora/tls/api.crt".to_owned());
-    api_srv.ssl.certificate_key = Some(SecretString::new("TLS_PRIVKEY_PATH_OR_SECRET_MATERIAL"));
 
-    let mut proxy_loc = LocationConfig {
+    let proxy_loc = LocationConfig {
         modifier: LocationModifier::Prefix,
         pattern: "/v1/".to_owned(),
         proxy_pass: Some("http://api_backend/upstream_v1/".to_owned()),
         ..LocationConfig::default()
     };
-    proxy_loc.proxy_ssl.certificate_key =
-        Some(SecretString::new("UPSTREAM_MTLS_PRIVKEY_SUPER_SECRET"));
     api_srv.locations.push(proxy_loc);
 
     api_srv.locations.push(LocationConfig {
@@ -199,7 +246,6 @@ fn rbac_admin_config(audit_path: Option<&Path>, overlay_path: Option<&Path>) -> 
     AdminApiConfig {
         listen: "unix:/tmp/ngn-adm-placeholder.sock".to_owned(),
         mode: Some(0o660),
-        group: Some("nginora-admin".to_owned()),
         ssl_certificate: Some("/etc/nginora/admin.crt".to_owned()),
         ssl_certificate_key: Some(SecretString::new("ADMIN_TLS_KEY_SUPER_SECRET")),
         bearer_tokens: vec![
@@ -2231,17 +2277,41 @@ async fn secret_string_redaction_across_all_surfaces() -> TestResult {
     let audit_path = short_tmp_path("redact-audit.jsonl");
 
     let mut cfg = rich_sample_config();
+    cfg.http.rate_limit_backend = Some(RateLimitBackendConfig {
+        url: SecretString::new("redis://:REDIS_SUPER_SECRET_PASS@127.0.0.1:6379/0"),
+        prefix: "nginora:rl:".to_owned(),
+        timeout: DurationSpec::from_millis(50),
+        fail_open: true,
+    });
+    if let Some(srv) = cfg.http.servers.first_mut() {
+        srv.ssl.certificate = Some("/etc/nginora/tls/api.crt".to_owned());
+        srv.ssl.certificate_key = Some(SecretString::new("TLS_PRIVKEY_PATH_OR_SECRET_MATERIAL"));
+        if let Some(loc) = srv.locations.first_mut() {
+            loc.proxy_ssl.certificate_key =
+                Some(SecretString::new("UPSTREAM_MTLS_PRIVKEY_SUPER_SECRET"));
+        }
+    }
     cfg.admin_api = Some(rbac_admin_config(Some(&audit_path), None));
     let admin_cfg = rbac_admin_config(Some(&audit_path), None);
 
+    let hooks = Arc::new(LiveDataPlaneHooks::new(1, &cfg)?);
     let snap = RuntimeSnapshot::bootstrap(1, cfg).into_shared();
-    let coord = Arc::new(ControlPlaneCoordinator::new(snap, admin_cfg, None));
+    let coord = Arc::new(ControlPlaneCoordinator::with_hooks(
+        snap, admin_cfg, None, hooks,
+    ));
     let router = AdminServer::new(coord).router();
 
-    let raw_private_key = "-----BEGIN PRIVATE KEY-----\nULTRA_SENSITIVE_ECDSA_PRIVKEY_987654321\n-----END PRIVATE KEY-----";
+    let (real_cert_pem, real_key_pem) = generate_leaf_cert_and_key_pem("api.example.com")?;
+    let key_secret_snippet = real_key_pem
+        .lines()
+        .nth(1)
+        .map(str::trim)
+        .filter(|l| l.len() >= 16)
+        .ok_or("generated PEM private key missing base64 body line")?
+        .to_owned();
     let upload_body = serde_json::json!({
-        "fullchain_pem": "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----",
-        "privkey_pem": raw_private_key,
+        "fullchain_pem": real_cert_pem,
+        "privkey_pem": real_key_pem,
         "domains": ["api.example.com"]
     });
 
@@ -2267,15 +2337,15 @@ async fn secret_string_redaction_across_all_surfaces() -> TestResult {
         "TLS_PRIVKEY_PATH_OR_SECRET_MATERIAL",
         "UPSTREAM_MTLS_PRIVKEY_SUPER_SECRET",
         "ADMIN_TLS_KEY_SUPER_SECRET",
-        "ULTRA_SENSITIVE_ECDSA_PRIVKEY_987654321",
+        key_secret_snippet.as_str(),
     ];
 
     // Check Debug / Display / Serialize directly on SecretString & CertUploadRequest
     let parsed_upload: CertUploadRequest = serde_json::from_value(upload_body)?;
     let debug_upload = format!("{parsed_upload:?}");
     let json_upload = serde_json::to_string(&parsed_upload)?;
-    assert!(!debug_upload.contains("ULTRA_SENSITIVE_ECDSA_PRIVKEY_987654321"));
-    assert!(!json_upload.contains("ULTRA_SENSITIVE_ECDSA_PRIVKEY_987654321"));
+    assert!(!debug_upload.contains(&key_secret_snippet));
+    assert!(!json_upload.contains(&key_secret_snippet));
     assert!(json_upload.contains("[REDACTED]"));
 
     // Check HTTP surfaces: /v1/config (json & conf, effective & base), /v1/audit, upload response, and disk JSONL
@@ -2393,6 +2463,8 @@ async fn uds_peercred_uid_rbac_tcp_mtls_isolated_runtime_and_ngn_e0140() -> Test
         uds_uid_roles: vec![(current_uid, Role::Viewer)],
         allow_unauthenticated_loopback: false,
         require_mtls: false,
+        mtls_default_role: Role::Viewer,
+        mtls_subject_roles: Vec::new(),
     };
 
     let snap = RuntimeSnapshot::bootstrap(1, rich_sample_config()).into_shared();
@@ -2480,50 +2552,41 @@ async fn uds_peercred_uid_rbac_tcp_mtls_isolated_runtime_and_ngn_e0140() -> Test
     );
     cleanup_file(&sock_path);
 
-    // 3. Loopback TCP with mTLS Operator ClientCertIdentity
+    // 3. Loopback TCP transport (`spawn_tcp(addr, false)` with Bearer + verified mTLS duplex)
     let tcp_cfg = AdminApiConfig {
-        ssl_verify_client: true,
+        bearer_tokens: vec![SecretString::new(format!("operator:{OPERATOR_TOKEN}"))],
         ..AdminApiConfig::default()
     };
-    let tcp_auth = AuthConfig {
-        tokens: Vec::new(),
-        uds_default_role: Role::Admin,
-        uds_uid_roles: Vec::new(),
-        allow_unauthenticated_loopback: false,
-        require_mtls: true,
-    };
-    let tcp_coord = Arc::new(
-        ControlPlaneCoordinator::new(
-            RuntimeSnapshot::bootstrap(1, rich_sample_config()).into_shared(),
-            tcp_cfg,
-            None,
-        )
-        .with_auth(tcp_auth),
+    let tcp_coord = Arc::new(ControlPlaneCoordinator::new(
+        RuntimeSnapshot::bootstrap(1, rich_sample_config()).into_shared(),
+        tcp_cfg,
+        None,
+    ));
+    let op_ban_req = format!(
+        "POST /v1/waf/bans HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {OPERATOR_TOKEN}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{ban_json}",
+        ban_json.len()
     );
-    let mtls_operator = ClientCertIdentity {
-        subject: "CN=sre-oncall,OU=operators".to_owned(),
-        role: Role::Operator,
-    };
-    let reload_req =
-        b"POST /v1/config/reload HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    let op_reload_req = format!(
+        "POST /v1/config/reload HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {OPERATOR_TOKEN}\r\nX-Nginora-Admin: 1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    );
 
     let bind_loopback: std::net::SocketAddr = "127.0.0.1:0".parse()?;
     let mut tcp_fallback = false;
     match AdminServer::new(Arc::clone(&tcp_coord))
-        .spawn_tcp(bind_loopback, false, Some(mtls_operator.clone()))
+        .spawn_tcp(bind_loopback, false)
         .await
     {
         Ok(tcp_handle) => {
             let bound_addr = tcp_handle.tcp_addr().ok_or("missing bound TCP addr")?;
             match TcpStream::connect(bound_addr).await {
                 Ok(mut t1) => {
-                    t1.write_all(req2.as_bytes()).await?;
+                    t1.write_all(op_ban_req.as_bytes()).await?;
                     let mut tr1 = Vec::new();
                     t1.read_to_end(&mut tr1).await?;
                     assert!(String::from_utf8(tr1)?.starts_with("HTTP/1.1 201 Created"));
 
                     let mut t2 = TcpStream::connect(bound_addr).await?;
-                    t2.write_all(reload_req).await?;
+                    t2.write_all(op_reload_req.as_bytes()).await?;
                     let mut tr2 = Vec::new();
                     t2.read_to_end(&mut tr2).await?;
                     assert!(String::from_utf8(tr2)?.starts_with("HTTP/1.1 403 Forbidden"));
@@ -2543,14 +2606,29 @@ async fn uds_peercred_uid_rbac_tcp_mtls_isolated_runtime_and_ngn_e0140() -> Test
     }
 
     if tcp_fallback {
+        let mtls_operator = ClientCertIdentity {
+            subject: "CN=sre-oncall,OU=operators".to_owned(),
+            role: Role::Operator,
+        };
+        let mtls_cfg = AdminApiConfig {
+            ssl_verify_client: true,
+            ..AdminApiConfig::default()
+        };
+        let mtls_coord = Arc::new(ControlPlaneCoordinator::new(
+            RuntimeSnapshot::bootstrap(1, rich_sample_config()).into_shared(),
+            mtls_cfg,
+            None,
+        ));
         let peer = ConnectionPeer::Tcp {
             remote_addr: "127.0.0.1:54321".to_owned(),
             mtls_client: Some(mtls_operator),
         };
-        let tr1 = send_over_duplex(&tcp_coord, peer.clone(), req2.as_bytes()).await?;
+        let tr1 = send_over_duplex(&mtls_coord, peer.clone(), req2.as_bytes()).await?;
         assert!(tr1.starts_with("HTTP/1.1 201 Created"));
 
-        let tr2 = send_over_duplex(&tcp_coord, peer, reload_req).await?;
+        let mtls_reload =
+            b"POST /v1/config/reload HTTP/1.1\r\nHost: localhost\r\nX-Nginora-Admin: 1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        let tr2 = send_over_duplex(&mtls_coord, peer, mtls_reload).await?;
         assert!(tr2.starts_with("HTTP/1.1 403 Forbidden"));
     }
 
@@ -2635,5 +2713,1056 @@ async fn uds_peercred_uid_rbac_tcp_mtls_isolated_runtime_and_ngn_e0140() -> Test
 
     iso_rt.shutdown_and_join();
     cleanup_file(&iso_sock);
+    Ok(())
+}
+
+// ============================================================================
+// Wave 4 Security Remediation Integration Suites (`NGN-SEC-001` .. `NGN-SEC-075`)
+// ============================================================================
+
+struct MtlsTestPki {
+    ca_cert: X509,
+    ca_key: PKey<Private>,
+    server_cert_pem: Vec<u8>,
+    server_key_pem: Vec<u8>,
+    viewer_cert: X509,
+    viewer_key: PKey<Private>,
+    operator_cert: X509,
+    operator_key: PKey<Private>,
+    admin_cert: X509,
+    admin_key: PKey<Private>,
+    rogue_cert: X509,
+    rogue_key: PKey<Private>,
+}
+
+fn build_mtls_test_pki() -> Result<MtlsTestPki, Box<dyn std::error::Error + Send + Sync>> {
+    let group = EcGroup::from_curve_name(Nid::X9_62_PRIME256V1)?;
+    let not_before = Asn1Time::days_from_now(0)?;
+    let not_after = Asn1Time::days_from_now(30)?;
+
+    let ca_key = PKey::from_ec_key(EcKey::generate(&group)?)?;
+    let mut ca_nb = X509NameBuilder::new()?;
+    ca_nb.append_entry_by_nid(Nid::COMMONNAME, "Nginora Integration Root CA")?;
+    let ca_name = ca_nb.build();
+
+    let mut ca_b = X509::builder()?;
+    ca_b.set_version(2)?;
+    let s1 = BigNum::from_u32(1)?.to_asn1_integer()?;
+    ca_b.set_serial_number(&s1)?;
+    ca_b.set_subject_name(&ca_name)?;
+    ca_b.set_issuer_name(&ca_name)?;
+    ca_b.set_pubkey(&ca_key)?;
+    ca_b.set_not_before(&not_before)?;
+    ca_b.set_not_after(&not_after)?;
+    ca_b.append_extension(BasicConstraints::new().critical().ca().build()?)?;
+    ca_b.sign(&ca_key, MessageDigest::sha256())?;
+    let ca_cert = ca_b.build();
+
+    let srv_key = PKey::from_ec_key(EcKey::generate(&group)?)?;
+    let mut srv_nb = X509NameBuilder::new()?;
+    srv_nb.append_entry_by_nid(Nid::COMMONNAME, "localhost")?;
+    let srv_name = srv_nb.build();
+    let mut srv_b = X509::builder()?;
+    srv_b.set_version(2)?;
+    let s2 = BigNum::from_u32(2)?.to_asn1_integer()?;
+    srv_b.set_serial_number(&s2)?;
+    srv_b.set_subject_name(&srv_name)?;
+    srv_b.set_issuer_name(&ca_name)?;
+    srv_b.set_pubkey(&srv_key)?;
+    srv_b.set_not_before(&not_before)?;
+    srv_b.set_not_after(&not_after)?;
+    let san = {
+        let ctx = srv_b.x509v3_context(Some(&ca_cert), None);
+        SubjectAlternativeName::new()
+            .dns("localhost")
+            .ip("127.0.0.1")
+            .build(&ctx)?
+    };
+    srv_b.append_extension(san)?;
+    srv_b.sign(&ca_key, MessageDigest::sha256())?;
+    let srv_cert = srv_b.build();
+
+    let issue_client =
+        |serial_no: u32,
+         cn: &str,
+         ou: &str,
+         signer_name: &openssl::x509::X509NameRef,
+         signer_key: &PKey<Private>|
+         -> Result<(X509, PKey<Private>), Box<dyn std::error::Error + Send + Sync>> {
+            let key = PKey::from_ec_key(EcKey::generate(&group)?)?;
+            let mut nb = X509NameBuilder::new()?;
+            nb.append_entry_by_nid(Nid::COMMONNAME, cn)?;
+            nb.append_entry_by_nid(Nid::ORGANIZATIONALUNITNAME, ou)?;
+            let subject = nb.build();
+            let mut b = X509::builder()?;
+            b.set_version(2)?;
+            let sn = BigNum::from_u32(serial_no)?.to_asn1_integer()?;
+            b.set_serial_number(&sn)?;
+            b.set_subject_name(&subject)?;
+            b.set_issuer_name(signer_name)?;
+            b.set_pubkey(&key)?;
+            b.set_not_before(&not_before)?;
+            b.set_not_after(&not_after)?;
+            b.sign(signer_key, MessageDigest::sha256())?;
+            Ok((b.build(), key))
+        };
+
+    let (viewer_cert, viewer_key) = issue_client(3, "grafana-ro", "viewers", &ca_name, &ca_key)?;
+    let (operator_cert, operator_key) =
+        issue_client(4, "oncall-sre", "operators", &ca_name, &ca_key)?;
+    let (admin_cert, admin_key) = issue_client(5, "root-deploy", "admins", &ca_name, &ca_key)?;
+
+    let rogue_ca_key = PKey::from_ec_key(EcKey::generate(&group)?)?;
+    let mut rogue_nb = X509NameBuilder::new()?;
+    rogue_nb.append_entry_by_nid(Nid::COMMONNAME, "Rogue Untrusted CA")?;
+    let rogue_name = rogue_nb.build();
+    let (rogue_cert, rogue_key) =
+        issue_client(6, "evil-admin", "admins", &rogue_name, &rogue_ca_key)?;
+
+    Ok(MtlsTestPki {
+        ca_cert,
+        ca_key,
+        server_cert_pem: srv_cert.to_pem()?,
+        server_key_pem: srv_key.private_key_to_pem_pkcs8()?,
+        viewer_cert,
+        viewer_key,
+        operator_cert,
+        operator_key,
+        admin_cert,
+        admin_key,
+        rogue_cert,
+        rogue_key,
+    })
+}
+
+fn security_default_config() -> NginoraConfig {
+    let mut cfg = NginoraConfig {
+        acme: Some(AcmeConfig {
+            email: "sec@example.com".to_owned(),
+            challenge: AcmeChallenge::TlsAlpn01,
+            ..AcmeConfig::default()
+        }),
+        metrics: Some(MetricsConfig {
+            listen: "127.0.0.1:9100".to_owned(),
+            path: "/metrics".to_owned(),
+        }),
+        ..NginoraConfig::default()
+    };
+    // Keep `default_upstream_deny_cidrs()` active to verify `NGN-SEC-040` SSRF protections!
+    cfg.http.waf = Some(WafConfig {
+        mode: WafMode::Block,
+        ruleset: WafRuleset::CrsCore,
+        ..WafConfig::default()
+    });
+    cfg.http.upstreams.insert(
+        "api_backend".to_owned(),
+        UpstreamConfig {
+            name: "api_backend".to_owned(),
+            servers: vec![UpstreamServerConfig {
+                addr: "198.51.100.10:8080".to_owned(),
+                weight: 1,
+                ..UpstreamServerConfig::default()
+            }],
+            ..UpstreamConfig::default()
+        },
+    );
+    let srv = ServerConfig {
+        listens: vec![ListenConfig {
+            addr: "0.0.0.0:443".to_owned(),
+            ssl: true,
+            http2: true,
+            default_server: true,
+            ..ListenConfig::default()
+        }],
+        server_names: vec!["api.example.com".to_owned()],
+        acme_enabled: true,
+        locations: vec![LocationConfig {
+            modifier: LocationModifier::Prefix,
+            pattern: "/".to_owned(),
+            proxy_pass: Some("http://api_backend".to_owned()),
+            ..LocationConfig::default()
+        }],
+        ..ServerConfig::default()
+    };
+    cfg.http.servers.push(srv);
+    cfg
+}
+
+#[tokio::test]
+async fn sec_001_real_openssl_tls_and_mtls_handshake_rbac_and_key_hygiene() -> TestResult {
+    let pki = build_mtls_test_pki()?;
+    let ca_path = short_tmp_path("mtls-ca.pem");
+    let cert_path = short_tmp_path("mtls-srv.crt");
+    let key_path = short_tmp_path("mtls-srv.key");
+    let symlink_key_path = short_tmp_path("mtls-srv-link.key");
+    let wrong_key_path = short_tmp_path("mtls-wrong.key");
+
+    std::fs::write(&ca_path, pki.ca_cert.to_pem()?)?;
+    std::fs::write(&cert_path, &pki.server_cert_pem)?;
+    std::fs::write(&key_path, &pki.server_key_pem)?;
+    std::fs::write(&wrong_key_path, pki.ca_key.private_key_to_pem_pkcs8()?)?;
+
+    // 1. Missing certificate when `ssl: true` -> startup error (never binds plaintext!)
+    let missing_cert = AdminApiConfig {
+        listen: "127.0.0.1:0".to_owned(),
+        ssl: true,
+        ..AdminApiConfig::default()
+    };
+    assert!(build_admin_ssl_acceptor(&missing_cert).is_err());
+    let missing_coord = Arc::new(ControlPlaneCoordinator::new(
+        RuntimeSnapshot::bootstrap(1, security_default_config()).into_shared(),
+        missing_cert,
+        None,
+    ));
+    let bind_any_loopback: std::net::SocketAddr = "127.0.0.1:0".parse()?;
+    assert!(
+        AdminServer::new(missing_coord)
+            .spawn_tcp(bind_any_loopback, true)
+            .await
+            .is_err()
+    );
+
+    // 2. Group/world-readable (`0644`) and symlinked private keys rejected (`0o077` guard)
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o644))?;
+        let world_readable_cfg = AdminApiConfig {
+            ssl: true,
+            ssl_certificate: Some(cert_path.display().to_string()),
+            ssl_certificate_key: Some(SecretString::new(key_path.display().to_string())),
+            ..AdminApiConfig::default()
+        };
+        assert!(build_admin_ssl_acceptor(&world_readable_cfg).is_err());
+
+        std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600))?;
+        std::fs::set_permissions(&wrong_key_path, std::fs::Permissions::from_mode(0o600))?;
+        std::os::unix::fs::symlink(&key_path, &symlink_key_path)?;
+        let symlink_cfg = AdminApiConfig {
+            ssl: true,
+            ssl_certificate: Some(cert_path.display().to_string()),
+            ssl_certificate_key: Some(SecretString::new(symlink_key_path.display().to_string())),
+            ..AdminApiConfig::default()
+        };
+        assert!(build_admin_ssl_acceptor(&symlink_cfg).is_err());
+    }
+
+    // 3. Mismatched X.509 leaf cert + private key rejected (`public_eq`)
+    let mismatch_cfg = AdminApiConfig {
+        ssl: true,
+        ssl_certificate: Some(cert_path.display().to_string()),
+        ssl_certificate_key: Some(SecretString::new(wrong_key_path.display().to_string())),
+        ..AdminApiConfig::default()
+    };
+    assert!(build_admin_ssl_acceptor(&mismatch_cfg).is_err());
+
+    // 4. Real OpenSSL TLS 1.2+ & mTLS (`ssl_verify_client: true`) server + client handshakes
+    let mtls_cfg = AdminApiConfig {
+        listen: "0.0.0.0:9443".to_owned(),
+        ssl: true,
+        ssl_certificate: Some(cert_path.display().to_string()),
+        ssl_certificate_key: Some(SecretString::new(key_path.display().to_string())),
+        ssl_client_certificate: Some(ca_path.display().to_string()),
+        ssl_verify_client: true,
+        ..AdminApiConfig::default()
+    };
+    let acceptor = Arc::new(build_admin_ssl_acceptor(&mtls_cfg)?);
+    let snap = RuntimeSnapshot::bootstrap(1, security_default_config()).into_shared();
+    let coord = Arc::new(ControlPlaneCoordinator::new(
+        Arc::clone(&snap),
+        mtls_cfg,
+        None,
+    ));
+
+    // 4a. Plaintext HTTP sent to TLS endpoint fails handshake
+    {
+        let (mut client_io, server_io) = tokio::io::duplex(16 * 1024);
+        let srv = AdminServer::new(Arc::clone(&coord));
+        let acc = Arc::clone(&acceptor);
+        let srv_task = tokio::spawn(async move {
+            srv.serve_tls_io(server_io, "198.51.100.77:51001".to_owned(), &acc)
+                .await;
+        });
+        let _ = client_io
+            .write_all(b"GET /v1/health HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await;
+        let mut resp = Vec::new();
+        let _ = client_io.read_to_end(&mut resp).await;
+        srv_task.await?;
+        assert!(!String::from_utf8_lossy(&resp).contains("HTTP/1.1 200"));
+    }
+
+    // 4b. TLS client without client cert & TLS client with rogue-CA `OU=admins` cert BOTH rejected!
+    for maybe_rogue in [None, Some((&pki.rogue_cert, &pki.rogue_key))] {
+        let mut cb = SslConnector::builder(SslMethod::tls_client())?;
+        cb.cert_store_mut().add_cert(pki.ca_cert.clone())?;
+        cb.set_verify(SslVerifyMode::PEER);
+        if let Some((c, k)) = maybe_rogue {
+            cb.set_certificate(c)?;
+            cb.set_private_key(k)?;
+        }
+        let connector = cb.build();
+
+        let (client_io, server_io) = tokio::io::duplex(16 * 1024);
+        let srv = AdminServer::new(Arc::clone(&coord));
+        let acc = Arc::clone(&acceptor);
+        let srv_task = tokio::spawn(async move {
+            srv.serve_tls_io(server_io, "198.51.100.77:51002".to_owned(), &acc)
+                .await;
+        });
+        let ssl = connector.configure()?.into_ssl("localhost")?;
+        let mut tls_stream = AsyncSslStream::new(ssl, client_io)?;
+        if Pin::new(&mut tls_stream).connect().await.is_ok() {
+            let _ = tls_stream
+                .write_all(b"GET /v1/health HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                .await;
+            let mut buf = Vec::new();
+            let res = tls_stream.read_to_end(&mut buf).await;
+            assert!(res.is_err() || buf.is_empty());
+        }
+        drop(tls_stream);
+        srv_task.await?;
+    }
+
+    // Helper running an authenticated mTLS request over encrypted duplex stream
+    let run_mtls_req = |cert: X509, key: PKey<Private>, raw_req: Vec<u8>| {
+        let ca = pki.ca_cert.clone();
+        let coord_c = Arc::clone(&coord);
+        let acc_c = Arc::clone(&acceptor);
+        async move {
+            let mut cb = SslConnector::builder(SslMethod::tls_client())?;
+            cb.cert_store_mut().add_cert(ca)?;
+            cb.set_verify(SslVerifyMode::PEER);
+            cb.set_certificate(&cert)?;
+            cb.set_private_key(&key)?;
+            let connector = cb.build();
+
+            let (client_io, server_io) = tokio::io::duplex(16 * 1024);
+            let srv = AdminServer::new(coord_c);
+            let srv_task = tokio::spawn(async move {
+                srv.serve_tls_io(server_io, "198.51.100.77:51010".to_owned(), &acc_c)
+                    .await;
+            });
+            let ssl = connector.configure()?.into_ssl("localhost")?;
+            let mut tls_stream = AsyncSslStream::new(ssl, client_io)?;
+            Pin::new(&mut tls_stream).connect().await?;
+            tls_stream.write_all(&raw_req).await?;
+            let mut resp = Vec::new();
+            tls_stream.read_to_end(&mut resp).await?;
+            srv_task.await?;
+            Ok::<String, Box<dyn std::error::Error + Send + Sync>>(String::from_utf8(resp)?)
+        }
+    };
+
+    let get_health =
+        b"GET /v1/health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n".to_vec();
+    let ban_body = r#"{"cidr":"203.0.113.70/32","ttl_seconds":120}"#;
+    let post_ban = format!(
+        "POST /v1/waf/bans HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{ban_body}",
+        ban_body.len()
+    )
+    .into_bytes();
+    let post_reload =
+        b"POST /v1/config/reload HTTP/1.1\r\nHost: localhost\r\nX-Nginora-Admin: 1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            .to_vec();
+
+    // 4c. Viewer mTLS cert (`OU=viewers`): GET /v1/health -> 200, POST /v1/waf/bans -> 403
+    let v_ok = run_mtls_req(pki.viewer_cert.clone(), pki.viewer_key.clone(), get_health).await?;
+    assert!(v_ok.starts_with("HTTP/1.1 200 OK"));
+    let v_forbid = run_mtls_req(
+        pki.viewer_cert.clone(),
+        pki.viewer_key.clone(),
+        post_ban.clone(),
+    )
+    .await?;
+    assert!(v_forbid.starts_with("HTTP/1.1 403 Forbidden"));
+
+    // 4d. Operator mTLS cert (`OU=operators`): POST /v1/waf/bans -> 201, POST /v1/config/reload -> 403
+    let o_ok = run_mtls_req(
+        pki.operator_cert.clone(),
+        pki.operator_key.clone(),
+        post_ban,
+    )
+    .await?;
+    assert!(o_ok.starts_with("HTTP/1.1 201 Created"));
+    let o_forbid = run_mtls_req(
+        pki.operator_cert.clone(),
+        pki.operator_key.clone(),
+        post_reload.clone(),
+    )
+    .await?;
+    assert!(o_forbid.starts_with("HTTP/1.1 403 Forbidden"));
+
+    // 4e. Admin mTLS cert (`OU=admins`): POST /v1/config/reload -> 200 OK!
+    let a_ok = run_mtls_req(pki.admin_cert, pki.admin_key, post_reload).await?;
+    assert!(a_ok.starts_with("HTTP/1.1 200 OK"));
+    assert_eq!(snap.load().epoch, 3);
+
+    cleanup_file(&ca_path);
+    cleanup_file(&cert_path);
+    cleanup_file(&key_path);
+    cleanup_file(&symlink_key_path);
+    cleanup_file(&wrong_key_path);
+    Ok(())
+}
+
+#[tokio::test]
+async fn sec_016_017_037_040_048_injection_ir_validation_ssrf_and_cert_reload_preservation()
+-> TestResult {
+    let hooks = Arc::new(DefaultRuntimeHooks::new());
+    let snap = RuntimeSnapshot::bootstrap(1, security_default_config()).into_shared();
+    let mut admin_cfg = rbac_admin_config(None, None);
+    admin_cfg.listen = "127.0.0.1:9443".to_owned();
+    let coord = Arc::new(ControlPlaneCoordinator::with_hooks(
+        Arc::clone(&snap),
+        admin_cfg,
+        None,
+        Arc::clone(&hooks) as Arc<dyn RuntimeHooks>,
+    ));
+    let router = AdminServer::new(coord).router();
+
+    // 1. NGN-SEC-016: `.conf` injection strings in `add_upstream_server` rejected with 422
+    for injected in [
+        "198.51.100.20:8080;\n}\nadmin_api {\nlisten 0.0.0.0:9999;",
+        "198.51.100.20:8080 weight=10",
+        "\"198.51.100.20:8080\"",
+        "198.51.100.20:8080\r\n#comment",
+    ] {
+        let (st, _, _) = request_raw(
+            &router,
+            Method::POST,
+            "/v1/upstreams/api_backend/servers",
+            Some(OPERATOR_TOKEN),
+            None,
+            Some("application/json"),
+            serde_json::json!({ "addr": injected, "weight": 1 }).to_string(),
+        )
+        .await?;
+        assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
+    }
+
+    // `format_conf_token` + `render_config_as_conf` neutralize directive injection round-trip
+    let escaped = format_conf_token("evil; }\nadmin_api { listen 0.0.0.0:9999; } #");
+    assert!(escaped.starts_with('"') && escaped.ends_with('"') && !escaped.contains('\n'));
+    let mut poisoned_ir = security_default_config();
+    poisoned_ir.main.pid = "/run/nginora/p; }\nadmin_api { listen 0.0.0.0:9999; }.pid".to_owned();
+    let rendered = render_config_as_conf(&poisoned_ir);
+    let reparsed =
+        nginora_config::compile_from_str_with_options(&rendered, &CompileOptions::default())
+            .map_err(|f| format!("reparse failed: {:?}", f.diagnostics))?;
+    assert!(reparsed.output.config.admin_api.is_none());
+    assert_eq!(reparsed.output.config.main.pid, poisoned_ir.main.pid);
+
+    // 2. NGN-SEC-017 & NGN-SEC-048: JSON IR `validate_ir` + `.conf` push `allow_includes: false`
+    let mut insecure_ir = security_default_config();
+    insecure_ir.admin_api = Some(AdminApiConfig {
+        listen: "0.0.0.0:9443".to_owned(),
+        ssl: false,
+        ..AdminApiConfig::default()
+    });
+    let insecure_json = serde_json::to_string(&insecure_ir)?;
+    let (st, _, val_bytes) = request_raw(
+        &router,
+        Method::POST,
+        "/v1/config/validate",
+        Some(VIEWER_TOKEN),
+        None,
+        Some("application/json"),
+        insecure_json.clone(),
+    )
+    .await?;
+    assert_eq!(st, StatusCode::OK);
+    let val_resp: ValidationResponse = serde_json::from_slice(&val_bytes)?;
+    assert!(!val_resp.valid);
+    assert!(val_resp.errors.iter().any(|e| e.code == "NGN-E0140"));
+
+    let (st, _, _) = request_raw(
+        &router,
+        Method::POST,
+        "/v1/config/reload",
+        Some(ADMIN_TOKEN),
+        None,
+        Some("application/json"),
+        insecure_json,
+    )
+    .await?;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
+
+    let (st, _, inc_bytes) = request_raw(
+        &router,
+        Method::POST,
+        "/v1/config/validate",
+        Some(VIEWER_TOKEN),
+        None,
+        Some("text/plain"),
+        "include \"/etc/passwd\";\nevents { worker_connections 1024; }\nhttp {}\n",
+    )
+    .await?;
+    assert_eq!(st, StatusCode::OK);
+    let inc_val: ValidationResponse = serde_json::from_slice(&inc_bytes)?;
+    assert!(!inc_val.valid);
+    assert!(inc_val.errors.iter().any(|e| e.code == "NGN-E0101"));
+
+    // 3. NGN-SEC-040: SSRF & Control Plane socket/port isolation on `POST /v1/upstreams/{name}/servers`
+    for blocked_target in [
+        "169.254.169.254:80",
+        "[::ffff:169.254.169.254]:80",
+        "[fe80::1]:8080",
+        "0.0.0.0:80",
+        "metadata.google.internal:80",
+        "127.0.0.1:9443", // admin_api port
+        "127.0.0.1:9100", // metrics port
+        "127.0.0.1:8080", // default_upstream_deny_cidrs loopback
+        "10.0.0.15:8080", // default_upstream_deny_cidrs RFC1918
+        "localhost:8080",
+        "unix:/run/nginora/admin.sock",
+        "unix:/run/nginora/upgrade.sock",
+        "unix:/var/run/docker.sock",
+        "unix:/tmp/../etc/nginora.sock",
+    ] {
+        let (st, _, _) = request_raw(
+            &router,
+            Method::POST,
+            "/v1/upstreams/api_backend/servers",
+            Some(OPERATOR_TOKEN),
+            None,
+            Some("application/json"),
+            serde_json::json!({ "addr": blocked_target, "weight": 1 }).to_string(),
+        )
+        .await?;
+        assert_eq!(
+            st,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "SSRF target '{blocked_target}' must be blocked with 422"
+        );
+    }
+
+    let (st, _, _) = request_raw(
+        &router,
+        Method::POST,
+        "/v1/upstreams/api_backend/servers",
+        Some(OPERATOR_TOKEN),
+        None,
+        Some("application/json"),
+        r#"{"addr":"198.51.100.44:8080","weight":2}"#,
+    )
+    .await?;
+    assert_eq!(st, StatusCode::CREATED);
+
+    // 4. NGN-SEC-037: Keypair match + SAN match on `/v1/certs/upload` & preservation across reload
+    let (cert_api, key_api) = generate_leaf_cert_and_key_pem("api.example.com")?;
+    let (_cert_other, key_other) = generate_leaf_cert_and_key_pem("other.example.com")?;
+
+    // Key mismatch -> 422
+    let (st, _, _) = request_raw(
+        &router,
+        Method::POST,
+        "/v1/certs/upload",
+        Some(ADMIN_TOKEN),
+        None,
+        Some("application/json"),
+        serde_json::json!({
+            "fullchain_pem": cert_api,
+            "privkey_pem": key_other,
+            "domains": ["api.example.com"]
+        })
+        .to_string(),
+    )
+    .await?;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
+
+    // SAN mismatch -> 422
+    let (st, _, _) = request_raw(
+        &router,
+        Method::POST,
+        "/v1/certs/upload",
+        Some(ADMIN_TOKEN),
+        None,
+        Some("application/json"),
+        serde_json::json!({
+            "fullchain_pem": cert_api,
+            "privkey_pem": key_api,
+            "domains": ["wrong.example.com"]
+        })
+        .to_string(),
+    )
+    .await?;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
+
+    // Valid upload -> 201 Created + survives `POST /v1/config/reload`
+    let (st, _, _) = request_raw(
+        &router,
+        Method::POST,
+        "/v1/certs/upload",
+        Some(ADMIN_TOKEN),
+        None,
+        Some("application/json"),
+        serde_json::json!({
+            "fullchain_pem": cert_api,
+            "privkey_pem": key_api,
+            "domains": ["api.example.com"]
+        })
+        .to_string(),
+    )
+    .await?;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let (st, _, _) = request_raw(
+        &router,
+        Method::POST,
+        "/v1/config/reload",
+        Some(ADMIN_TOKEN),
+        None,
+        None,
+        Body::empty(),
+    )
+    .await?;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, _, certs_body) = request_raw(
+        &router,
+        Method::GET,
+        "/v1/certs",
+        Some(VIEWER_TOKEN),
+        None,
+        None,
+        Body::empty(),
+    )
+    .await?;
+    assert_eq!(st, StatusCode::OK);
+    let certs: CertListResponse = serde_json::from_slice(&certs_body)?;
+    assert_eq!(certs.certs.len(), 1);
+    assert_eq!(certs.certs.first().map(|c| c.source.as_str()), Some("api"));
+    assert!(
+        hooks
+            .compiler()
+            .cert_store
+            .load()
+            .resolve_sni(Some("api.example.com"))
+            .is_some()
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn sec_038_039_075_csrf_origin_host_guards_body_limits_and_localhost_bind() -> TestResult {
+    // 1. NGN-SEC-039 & NGN-SEC-075 constants and `localhost:<port>` normalization
+    assert_eq!(ADMIN_HEADER_AND_TLS_TIMEOUT, Duration::from_secs(10));
+    assert_eq!(ADMIN_HTTP2_MAX_CONCURRENT_STREAMS, 64);
+    assert_eq!(MAX_CONCURRENT_ADMIN_CONNECTIONS, 128);
+    assert_eq!(
+        AdminBindTarget::from_config("localhost:9443", None, false)?,
+        AdminBindTarget::Tcp {
+            addr: "127.0.0.1:9443".parse()?,
+            ssl: false,
+        }
+    );
+
+    let snap = RuntimeSnapshot::bootstrap(1, security_default_config()).into_shared();
+    let mut cfg = rbac_admin_config(None, None);
+    cfg.listen = "127.0.0.1:9443".to_owned();
+    let router = AdminServer::new(Arc::new(ControlPlaneCoordinator::new(snap, cfg, None))).router();
+
+    // 2. Response hardening headers (`Cache-Control: no-store`, `X-Content-Type-Options: nosniff`)
+    let (st, hdrs, _) = request_raw(
+        &router,
+        Method::GET,
+        "/v1/health",
+        Some(VIEWER_TOKEN),
+        None,
+        None,
+        Body::empty(),
+    )
+    .await?;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        hdrs.get(CACHE_CONTROL).and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+    assert_eq!(
+        hdrs.get(X_CONTENT_TYPE_OPTIONS)
+            .and_then(|v| v.to_str().ok()),
+        Some("nosniff")
+    );
+
+    // 3. Cross-origin `Origin`, `Sec-Fetch-Site: cross-site`, and form `Content-Type` -> 403
+    let origin_req = Request::builder()
+        .method(Method::POST)
+        .uri("/v1/config/reload")
+        .header(AUTHORIZATION, format!("Bearer {ADMIN_TOKEN}"))
+        .header(ORIGIN, "https://attacker.example")
+        .body(Body::empty())?;
+    assert_eq!(
+        router.clone().oneshot(origin_req).await?.status(),
+        StatusCode::FORBIDDEN
+    );
+
+    let sfs_req = Request::builder()
+        .method(Method::GET)
+        .uri("/v1/status")
+        .header(AUTHORIZATION, format!("Bearer {VIEWER_TOKEN}"))
+        .header("Sec-Fetch-Site", "cross-site")
+        .body(Body::empty())?;
+    assert_eq!(
+        router.clone().oneshot(sfs_req).await?.status(),
+        StatusCode::FORBIDDEN
+    );
+
+    let (st, _, _) = request_raw(
+        &router,
+        Method::POST,
+        "/v1/waf/bans",
+        Some(OPERATOR_TOKEN),
+        None,
+        Some("application/x-www-form-urlencoded"),
+        "cidr=203.0.113.1/32",
+    )
+    .await?;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // 4. DNS-rebinding non-loopback `Host` on loopback TCP peer -> 403; ambient TCP mutation requires header
+    let mut ambient_cfg = AdminApiConfig {
+        listen: "127.0.0.1:9443".to_owned(),
+        ..AdminApiConfig::default()
+    };
+    ambient_cfg.bearer_tokens.clear();
+    let ambient_auth = AuthConfig {
+        tokens: Vec::new(),
+        uds_default_role: Role::Admin,
+        uds_uid_roles: Vec::new(),
+        allow_unauthenticated_loopback: true,
+        require_mtls: false,
+        mtls_default_role: Role::Viewer,
+        mtls_subject_roles: Vec::new(),
+    };
+    let ambient_router = AdminServer::new(Arc::new(
+        ControlPlaneCoordinator::new(
+            RuntimeSnapshot::bootstrap(1, security_default_config()).into_shared(),
+            ambient_cfg,
+            None,
+        )
+        .with_auth(ambient_auth),
+    ))
+    .router();
+
+    let mut rebind_req = Request::builder()
+        .method(Method::GET)
+        .uri("/v1/health")
+        .header(HOST, "dns-rebind.attacker.example:9443")
+        .body(Body::empty())?;
+    rebind_req.extensions_mut().insert(ConnectionPeer::Tcp {
+        remote_addr: "127.0.0.1:52000".to_owned(),
+        mtls_client: None,
+    });
+    assert_eq!(
+        ambient_router.clone().oneshot(rebind_req).await?.status(),
+        StatusCode::FORBIDDEN
+    );
+
+    let mut bare_post = Request::builder()
+        .method(Method::POST)
+        .uri("/v1/config/reload")
+        .header(HOST, "127.0.0.1:9443")
+        .body(Body::empty())?;
+    bare_post.extensions_mut().insert(ConnectionPeer::Tcp {
+        remote_addr: "127.0.0.1:52001".to_owned(),
+        mtls_client: None,
+    });
+    assert_eq!(
+        ambient_router.clone().oneshot(bare_post).await?.status(),
+        StatusCode::FORBIDDEN
+    );
+
+    let mut guarded_post = Request::builder()
+        .method(Method::POST)
+        .uri("/v1/config/reload")
+        .header(HOST, "127.0.0.1:9443")
+        .header("X-Nginora-Admin", "1")
+        .body(Body::empty())?;
+    guarded_post.extensions_mut().insert(ConnectionPeer::Tcp {
+        remote_addr: "127.0.0.1:52002".to_owned(),
+        mtls_client: None,
+    });
+    assert_eq!(
+        ambient_router.oneshot(guarded_post).await?.status(),
+        StatusCode::OK
+    );
+
+    // 5. NGN-SEC-039: Per-route payload caps (64 KiB control JSON vs 1 MiB config/cert) -> 413
+    let huge_ban = format!(
+        r#"{{"cidr":"203.0.113.9/32","reason":"{}"}}"#,
+        "X".repeat(70 * 1024)
+    );
+    let (st, _, _) = request_raw(
+        &router,
+        Method::POST,
+        "/v1/waf/bans",
+        Some(OPERATOR_TOKEN),
+        None,
+        Some("application/json"),
+        huge_ban,
+    )
+    .await?;
+    assert_eq!(st, StatusCode::PAYLOAD_TOO_LARGE);
+
+    let huge_conf = format!(
+        "# {}\nevents {{}}\nhttp {{}}\n",
+        "Y".repeat(1024 * 1024 + 4096)
+    );
+    let (st, _, _) = request_raw(
+        &router,
+        Method::POST,
+        "/v1/config/validate",
+        Some(VIEWER_TOKEN),
+        None,
+        Some("text/plain"),
+        huge_conf,
+    )
+    .await?;
+    assert_eq!(st, StatusCode::PAYLOAD_TOO_LARGE);
+
+    // 6. NGN-SEC-031 & NGN-SEC-033: Symlink protection on `overlay_state_file` and UDS target path
+    let victim = short_tmp_path("victim.txt");
+    let overlay_symlink = short_tmp_path("ov-link.json");
+    let uds_symlink = short_tmp_path("uds-link.sock");
+    std::fs::write(&victim, "DO_NOT_OVERWRITE")?;
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&victim, &overlay_symlink)?;
+        std::os::unix::fs::symlink(&victim, &uds_symlink)?;
+    }
+
+    let mut sym_cfg = rbac_admin_config(None, Some(&overlay_symlink));
+    sym_cfg.listen = "127.0.0.1:9443".to_owned();
+    let sym_coord = Arc::new(ControlPlaneCoordinator::new(
+        RuntimeSnapshot::bootstrap(1, security_default_config()).into_shared(),
+        sym_cfg,
+        None,
+    ));
+    let sym_router = AdminServer::new(Arc::clone(&sym_coord)).router();
+    let (st, _, _) = request_raw(
+        &sym_router,
+        Method::POST,
+        "/v1/waf/bans",
+        Some(OPERATOR_TOKEN),
+        None,
+        Some("application/json"),
+        r#"{"cidr":"203.0.113.1/32","ttl_seconds":60}"#,
+    )
+    .await?;
+    assert_eq!(st, StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(
+        AdminServer::new(sym_coord)
+            .spawn_unix(uds_symlink.clone(), 0o660)
+            .await
+            .is_err()
+    );
+    assert_eq!(std::fs::read_to_string(&victim)?, "DO_NOT_OVERWRITE");
+
+    cleanup_file(&overlay_symlink);
+    cleanup_file(&uds_symlink);
+    cleanup_file(&victim);
+    Ok(())
+}
+
+#[tokio::test]
+async fn sec_015_042_052_063_fail_closed_none_peer_audit_restart_resumption_and_unified_signals()
+-> TestResult {
+    // 1. NGN-SEC-052: Empty `bearer_tokens` + `ConnectionPeer == None` MUST fail closed (`401`)!
+    let mut no_tok_cfg = AdminApiConfig::default();
+    no_tok_cfg.bearer_tokens.clear();
+    let no_tok_router = AdminServer::new(Arc::new(ControlPlaneCoordinator::new(
+        RuntimeSnapshot::bootstrap(1, security_default_config()).into_shared(),
+        no_tok_cfg,
+        None,
+    )))
+    .router();
+    let (st, _, _) = request_raw(
+        &no_tok_router,
+        Method::GET,
+        "/v1/health",
+        None,
+        None,
+        None,
+        Body::empty(),
+    )
+    .await?;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+    // Blank/whitespace token config entries must never authenticate an empty `Bearer ` header
+    let blank_tok_cfg = AdminApiConfig {
+        bearer_tokens: vec![SecretString::new(""), SecretString::new("admin:   ")],
+        ..AdminApiConfig::default()
+    };
+    let blank_router = AdminServer::new(Arc::new(ControlPlaneCoordinator::new(
+        RuntimeSnapshot::bootstrap(1, security_default_config()).into_shared(),
+        blank_tok_cfg,
+        None,
+    )))
+    .router();
+    let (st, _, _) = request_raw(
+        &blank_router,
+        Method::GET,
+        "/v1/health",
+        Some(""),
+        None,
+        None,
+        Body::empty(),
+    )
+    .await?;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+    // 2. NGN-SEC-063: Length-prefixed `v2` hash chain (`pid` bound), restart tail resumption, & `422` auditing
+    let resumed_audit_path = short_tmp_path("restart-chain.jsonl");
+    let actor = ActorIdentity {
+        transport: "uds".to_owned(),
+        uid: Some(501),
+        gid: Some(20),
+        pid: Some(7777),
+        subject: Some("sub|with|pipes".to_owned()),
+        role: Role::Admin,
+    };
+    {
+        let log_first = AuditLog::new(Some(resumed_audit_path.clone()));
+        let e1 = log_first
+            .record(AuditRecordInput {
+                actor: actor.clone(),
+                method: "POST".to_owned(),
+                path: "/v1/waf/bans".to_owned(),
+                status: 201,
+                prev_epoch: 1,
+                new_epoch: 2,
+                summary: "first|entry".to_owned(),
+            })
+            .await?;
+        assert_eq!(e1.seq, 1);
+    }
+    let log_restarted = AuditLog::new(Some(resumed_audit_path.clone()));
+    let e2 = log_restarted
+        .record(AuditRecordInput {
+            actor,
+            method: "POST".to_owned(),
+            path: "/v1/config/reload".to_owned(),
+            status: 200,
+            prev_epoch: 2,
+            new_epoch: 3,
+            summary: "resumed-after-restart".to_owned(),
+        })
+        .await?;
+    assert_eq!(e2.seq, 2);
+
+    let jsonl = std::fs::read_to_string(&resumed_audit_path)?;
+    let verified = AuditLog::verify_jsonl_str(&jsonl)?;
+    assert!(verified.valid);
+    assert_eq!(verified.checked_entries, 2);
+
+    let pid_tampered = jsonl.replacen("\"pid\":7777", "\"pid\":8888", 1);
+    let pid_check = AuditLog::verify_jsonl_str(&pid_tampered)?;
+    assert!(!pid_check.valid);
+    assert_eq!(pid_check.first_invalid_seq, Some(1));
+
+    // Verify `422` validation failures on `create_waf_ban` and `patch_waf_mode` emit audit records
+    let audit_422_path = short_tmp_path("fail422.jsonl");
+    let coord_422 = Arc::new(ControlPlaneCoordinator::new(
+        RuntimeSnapshot::bootstrap(1, security_default_config()).into_shared(),
+        rbac_admin_config(Some(&audit_422_path), None),
+        None,
+    ));
+    let router_422 = AdminServer::new(Arc::clone(&coord_422)).router();
+    let (st1, _, _) = request_raw(
+        &router_422,
+        Method::POST,
+        "/v1/waf/bans",
+        Some(OPERATOR_TOKEN),
+        None,
+        Some("application/json"),
+        r#"{"cidr":"invalid-cidr"}"#,
+    )
+    .await?;
+    assert_eq!(st1, StatusCode::UNPROCESSABLE_ENTITY);
+    let (st2, _, _) = request_raw(
+        &router_422,
+        Method::PATCH,
+        "/v1/waf/mode",
+        Some(OPERATOR_TOKEN),
+        None,
+        Some("application/json"),
+        r#"{"scope":"   ","mode":"block"}"#,
+    )
+    .await?;
+    assert_eq!(st2, StatusCode::UNPROCESSABLE_ENTITY);
+    let (entries_422, ver_422) = coord_422.audit().recent(10).await;
+    assert!(ver_422.valid);
+    assert_eq!(entries_422.len(), 2);
+    assert!(entries_422.iter().all(|e| e.status == 422));
+
+    // 3. NGN-SEC-015 & NGN-SEC-042: Unified signal coordinator preserves `RuntimeOverlay` & honors `-g`/`--strict`
+    let conf_path = short_tmp_path("unified-sig.conf");
+    let base_conf = "events { worker_connections 1024; }\nhttp {\n    upstream api_backend { server 198.51.100.10:8080; }\n    server {\n        listen 127.0.0.1:18080 default_server;\n        server_name api.example.com;\n        location / { proxy_pass http://api_backend; }\n    }\n}\n";
+    std::fs::write(&conf_path, base_conf)?;
+
+    let compile_opts = CompileOptions {
+        prefix_dir: conf_path.parent().map(Path::to_path_buf),
+        global_directives: Some("pid /run/nginora/cli-flag.pid;".to_owned()),
+        strict: true,
+        allow_includes: true,
+        ..CompileOptions::default()
+    };
+    let boot = nginora_config::validate_file_with_options(&conf_path, &compile_opts)
+        .map_err(|f| format!("boot compile failed: {:?}", f.diagnostics))?;
+    let sig_snap = RuntimeSnapshot::bootstrap(1, boot.output.config).into_shared();
+    let sig_hooks = Arc::new(DefaultRuntimeHooks::new().with_compile_options(compile_opts));
+    let sig_coord = Arc::new(ControlPlaneCoordinator::with_hooks_and_overlay(
+        Arc::clone(&sig_snap),
+        rbac_admin_config(None, None),
+        Some(conf_path.clone()),
+        RuntimeOverlay::default(),
+        sig_hooks,
+    ));
+    let sig_router = AdminServer::new(Arc::clone(&sig_coord)).router();
+
+    let (st, _, _) = request_raw(
+        &sig_router,
+        Method::POST,
+        "/v1/waf/bans",
+        Some(OPERATOR_TOKEN),
+        None,
+        Some("application/json"),
+        r#"{"cidr":"203.0.113.199/32","ttl_seconds":1800}"#,
+    )
+    .await?;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let tier1_conf = base_conf.replacen("http {", "http {\n    server_tokens on;", 1);
+    std::fs::write(&conf_path, &tier1_conf)?;
+    let (rel_ack, rel_diff) = sig_coord.reload_from_disk_signal().await?;
+    assert_eq!(rel_ack.epoch, 3);
+    assert_eq!(rel_diff.tier, ReloadTier::Tier1Soft);
+    assert!(sig_snap.load().config.http.server_tokens);
+    assert_eq!(sig_snap.load().config.main.pid, "/run/nginora/cli-flag.pid");
+    assert!(
+        sig_coord
+            .current_overlay()
+            .await
+            .ip_bans
+            .contains_key("203.0.113.199/32")
+    );
+
+    let tier2_conf = tier1_conf.replacen("127.0.0.1:18080", "127.0.0.1:19090", 1);
+    std::fs::write(&conf_path, &tier2_conf)?;
+    assert!(sig_coord.reload_from_disk_signal().await.is_err());
+    let (upg_cfg, upg_ov, upg_diff) = sig_coord.prepare_tier2_upgrade().await?;
+    assert_eq!(upg_diff.tier, ReloadTier::Tier2Upgrade);
+    assert_eq!(upg_cfg.main.pid, "/run/nginora/cli-flag.pid");
+    assert!(upg_ov.ip_bans.contains_key("203.0.113.199/32"));
+
+    let rb_ack = sig_coord.rollback_signal(None).await?;
+    assert_eq!(rb_ack.epoch, 4);
+    assert!(!sig_snap.load().config.http.server_tokens);
+
+    cleanup_file(&resumed_audit_path);
+    cleanup_file(&audit_422_path);
+    cleanup_file(&conf_path);
     Ok(())
 }
