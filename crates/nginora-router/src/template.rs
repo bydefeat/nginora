@@ -51,6 +51,10 @@ pub enum VarId {
     TimeLocal,
     /// `$time_iso8601`
     TimeIso8601,
+    /// `$msec` (epoch seconds with millisecond `.xxx`)
+    Msec,
+    /// `$https` (`"on"` when TLS, `""` otherwise)
+    Https,
     /// `$remote_user`
     RemoteUser,
     /// `$request_id`
@@ -77,8 +81,12 @@ pub enum VarId {
     ProxyProtocolPort,
     /// `$geoip_country_code`
     GeoipCountryCode,
+    /// `$geoip_country_name`
+    GeoipCountryName,
     /// `$geoip_asn`
     GeoipAsn,
+    /// `$geoip_org`
+    GeoipOrg,
     /// `$ssl_protocol`
     SslProtocol,
     /// `$ssl_cipher`
@@ -93,6 +101,8 @@ pub enum VarId {
     SslJa4R,
     /// `$ssl_server_name`
     SslServerName,
+    /// `$ssl_preread_server_name`
+    SslPrereadServerName,
     /// `$ssl_session_reused`
     SslSessionReused,
     /// `$ssl_client_verify`
@@ -157,6 +167,8 @@ impl VarId {
             "request_time" => Some(Self::RequestTime),
             "time_local" => Some(Self::TimeLocal),
             "time_iso8601" => Some(Self::TimeIso8601),
+            "msec" => Some(Self::Msec),
+            "https" => Some(Self::Https),
             "remote_user" => Some(Self::RemoteUser),
             "request_id" => Some(Self::RequestId),
             "remote_addr" => Some(Self::RemoteAddr),
@@ -170,7 +182,9 @@ impl VarId {
             "proxy_protocol_addr" => Some(Self::ProxyProtocolAddr),
             "proxy_protocol_port" => Some(Self::ProxyProtocolPort),
             "geoip_country_code" => Some(Self::GeoipCountryCode),
+            "geoip_country_name" => Some(Self::GeoipCountryName),
             "geoip_asn" => Some(Self::GeoipAsn),
+            "geoip_org" => Some(Self::GeoipOrg),
             "ssl_protocol" => Some(Self::SslProtocol),
             "ssl_cipher" => Some(Self::SslCipher),
             "ssl_ja3" => Some(Self::SslJa3),
@@ -178,6 +192,7 @@ impl VarId {
             "ssl_ja4" => Some(Self::SslJa4),
             "ssl_ja4_r" => Some(Self::SslJa4R),
             "ssl_server_name" => Some(Self::SslServerName),
+            "ssl_preread_server_name" => Some(Self::SslPrereadServerName),
             "ssl_session_reused" => Some(Self::SslSessionReused),
             "ssl_client_verify" => Some(Self::SslClientVerify),
             "ssl_client_s_dn" => Some(Self::SslClientSDn),
@@ -222,6 +237,8 @@ pub enum VarRef {
     Capture(u8),
     /// Parameterized `matchit` route capture (`$route_param_tenant_id` -> `"tenant_id"`).
     RouteParam(Box<str>),
+    /// Verified JWT claim lookup (`$jwt_claim_sub` -> `"sub"`).
+    JwtClaim(Box<str>),
     /// Custom variable (`set`, `map`, `geo`, `split_clients`, named regex capture).
     Custom(Box<str>),
 }
@@ -239,10 +256,18 @@ impl VarRef {
         )
     }
 
-    /// Parses a variable name (with or without leading `$`) into a pre-classified [`VarRef`].
+    /// Parses a variable name (`$name`, `${name}`, or `name`) into a pre-classified [`VarRef`].
     #[must_use]
     pub fn parse(raw_name: &str) -> Self {
-        let name = raw_name.strip_prefix('$').unwrap_or(raw_name);
+        let name = if let Some(braced) = raw_name
+            .strip_prefix("${")
+            .and_then(|s| s.strip_suffix('}'))
+            .filter(|s| !s.is_empty())
+        {
+            braced
+        } else {
+            raw_name.strip_prefix('$').unwrap_or(raw_name)
+        };
         if name.len() == 1 {
             if let Some(&b) = name.as_bytes().first() {
                 if b.is_ascii_digit() && b != b'0' {
@@ -270,6 +295,9 @@ impl VarRef {
         }
         if let Some(param) = name.strip_prefix("route_param_") {
             return Self::RouteParam(param.into());
+        }
+        if let Some(claim) = name.strip_prefix("jwt_claim_") {
+            return Self::JwtClaim(claim.into());
         }
         Self::Custom(name.into())
     }

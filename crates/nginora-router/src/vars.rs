@@ -692,8 +692,12 @@ pub struct RequestVarContext<'a> {
     pub proxy_protocol_port: &'a str,
     /// `$geoip_country_code`.
     pub geoip_country_code: &'a str,
+    /// `$geoip_country_name`.
+    pub geoip_country_name: &'a str,
     /// `$geoip_asn`.
     pub geoip_asn: &'a str,
+    /// `$geoip_org`.
+    pub geoip_org: &'a str,
     /// `$ssl_protocol`.
     pub ssl_protocol: &'a str,
     /// `$ssl_cipher`.
@@ -708,6 +712,8 @@ pub struct RequestVarContext<'a> {
     pub ssl_ja4_r: &'a str,
     /// `$ssl_server_name`.
     pub ssl_server_name: &'a str,
+    /// `$ssl_preread_server_name`.
+    pub ssl_preread_server_name: &'a str,
     /// `$ssl_session_reused`.
     pub ssl_session_reused: &'a str,
     /// `$ssl_client_verify`.
@@ -744,6 +750,10 @@ pub struct RequestVarContext<'a> {
     pub time_local: &'a str,
     /// `$time_iso8601`.
     pub time_iso8601: &'a str,
+    /// `$msec` (epoch seconds with millisecond `.xxx`; computed from wall clock when empty).
+    pub msec: &'a str,
+    /// `$https` (`"on"` when TLS, `""` otherwise; inferred from `scheme == "https"` when empty).
+    pub https: &'a str,
     /// `$document_root`.
     pub document_root: &'a str,
     /// `$realpath_root`.
@@ -762,6 +772,8 @@ pub struct RequestVarContext<'a> {
     pub sent_headers: &'a [(String, String)],
     /// Upstream response headers (lowercase name -> value) for `$upstream_http_*`.
     pub upstream_headers: &'a [(String, String)],
+    /// Verified JWT claims (exact claim name -> value) for `$jwt_claim_<name>`.
+    pub jwt_claims: &'a [(String, String)],
 }
 
 impl<'a> RequestVarContext<'a> {
@@ -810,6 +822,62 @@ impl<'a> RequestVarContext<'a> {
             }
         }
         None
+    }
+
+    /// Looks up a verified JWT claim by exact name (`$jwt_claim_<name>`).
+    #[must_use]
+    pub fn get_jwt_claim(&self, name: &str) -> Option<&'a str> {
+        if name.is_empty() {
+            return None;
+        }
+        self.jwt_claims
+            .iter()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.as_str())
+    }
+
+    /// Returns `$https`: `"on"` when `self.https` is `"on"` or `self.scheme` is `"https"`,
+    /// and `""` otherwise.
+    #[must_use]
+    pub fn get_https(&self) -> &'a str {
+        if !self.https.is_empty() {
+            self.https
+        } else if self.scheme.eq_ignore_ascii_case("https") {
+            "on"
+        } else {
+            ""
+        }
+    }
+
+    /// Returns `$msec` (epoch seconds with millisecond `.xxx`), using `self.msec` if set
+    /// or computing the current wall-clock timestamp otherwise.
+    #[must_use]
+    pub fn get_msec(&self) -> Cow<'a, str> {
+        if !self.msec.is_empty() {
+            return Cow::Borrowed(self.msec);
+        }
+        let dur = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default();
+        Cow::Owned(format!("{}.{:03}", dur.as_secs(), dur.subsec_millis()))
+    }
+
+    /// Returns `$geoip_country_name`.
+    #[must_use]
+    pub const fn get_geoip_country_name(&self) -> &'a str {
+        self.geoip_country_name
+    }
+
+    /// Returns `$geoip_org`.
+    #[must_use]
+    pub const fn get_geoip_org(&self) -> &'a str {
+        self.geoip_org
+    }
+
+    /// Returns `$ssl_preread_server_name`.
+    #[must_use]
+    pub const fn get_ssl_preread_server_name(&self) -> &'a str {
+        self.ssl_preread_server_name
     }
 
     fn write_headers_bounded(
@@ -872,6 +940,8 @@ pub struct LazyVarBag {
     named_captures: AHashMap<Box<str>, Box<str>>,
     /// `matchit` route parameters (`$route_param_<name>`).
     route_params: SmallVec<[(Box<str>, Box<str>); 4]>,
+    /// Per-request verified JWT claims (`$jwt_claim_<name>`).
+    jwt_claims: SmallVec<[(Box<str>, Box<str>); 4]>,
     /// Optional overridden `$uri` after `rewrite` execution.
     uri_override: Option<String>,
     /// Optional overridden `$args` after `rewrite` execution.
@@ -913,6 +983,20 @@ impl LazyVarBag {
     /// Stores `matchit` route parameters (`$route_param_<name>`).
     pub fn set_route_params(&mut self, params: SmallVec<[(Box<str>, Box<str>); 4]>) {
         self.route_params = params;
+    }
+
+    /// Replaces per-request JWT claims (`$jwt_claim_<name>`).
+    pub fn set_jwt_claims(&mut self, claims: SmallVec<[(Box<str>, Box<str>); 4]>) {
+        self.jwt_claims = claims;
+    }
+
+    /// Sets or updates a single JWT claim (`$jwt_claim_<name>`).
+    pub fn set_jwt_claim(&mut self, name: &str, value: impl Into<Box<str>>) {
+        if let Some((_, existing)) = self.jwt_claims.iter_mut().find(|(k, _)| k.as_ref() == name) {
+            *existing = value.into();
+        } else {
+            self.jwt_claims.push((name.into(), value.into()));
+        }
     }
 
     /// Sets the rewritten `$uri` for the remainder of the request.
@@ -1122,6 +1206,20 @@ impl<'a> VarEngine<'a> {
                     state.push_bytes(out, val.as_bytes());
                 }
             }
+            VarRef::JwtClaim(name) => {
+                if !name.is_empty() {
+                    if let Some((_, val)) = self
+                        .bag
+                        .jwt_claims
+                        .iter()
+                        .find(|(k, _)| k.as_ref() == name.as_ref())
+                    {
+                        state.push_bytes(out, val.as_bytes());
+                    } else if let Some(val) = self.ctx.get_jwt_claim(name) {
+                        state.push_bytes(out, val.as_bytes());
+                    }
+                }
+            }
             VarRef::Custom(name) => {
                 self.resolve_custom(name, out, depth, state);
             }
@@ -1158,6 +1256,19 @@ impl<'a> VarEngine<'a> {
             VarId::RequestTime => state.push_bytes(out, self.ctx.request_time.as_bytes()),
             VarId::TimeLocal => state.push_bytes(out, self.ctx.time_local.as_bytes()),
             VarId::TimeIso8601 => state.push_bytes(out, self.ctx.time_iso8601.as_bytes()),
+            VarId::Msec => {
+                if !self.ctx.msec.is_empty() {
+                    state.push_bytes(out, self.ctx.msec.as_bytes());
+                } else {
+                    let dur = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default();
+                    let mut buf = [0u8; 32];
+                    let formatted = format_msec_stack(dur.as_secs(), dur.subsec_millis(), &mut buf);
+                    state.push_bytes(out, formatted);
+                }
+            }
+            VarId::Https => state.push_bytes(out, self.ctx.get_https().as_bytes()),
             VarId::RemoteUser => state.push_bytes(out, self.ctx.remote_user.as_bytes()),
             VarId::RequestId => state.push_bytes(out, self.ctx.request_id.as_bytes()),
             VarId::RemoteAddr => state.push_bytes(out, self.ctx.remote_addr.as_bytes()),
@@ -1203,7 +1314,11 @@ impl<'a> VarEngine<'a> {
             VarId::GeoipCountryCode => {
                 state.push_bytes(out, self.ctx.geoip_country_code.as_bytes());
             }
+            VarId::GeoipCountryName => {
+                state.push_bytes(out, self.ctx.geoip_country_name.as_bytes());
+            }
             VarId::GeoipAsn => state.push_bytes(out, self.ctx.geoip_asn.as_bytes()),
+            VarId::GeoipOrg => state.push_bytes(out, self.ctx.geoip_org.as_bytes()),
             VarId::SslProtocol => state.push_bytes(out, self.ctx.ssl_protocol.as_bytes()),
             VarId::SslCipher => state.push_bytes(out, self.ctx.ssl_cipher.as_bytes()),
             VarId::SslJa3 => state.push_bytes(out, self.ctx.ssl_ja3.as_bytes()),
@@ -1211,6 +1326,9 @@ impl<'a> VarEngine<'a> {
             VarId::SslJa4 => state.push_bytes(out, self.ctx.ssl_ja4.as_bytes()),
             VarId::SslJa4R => state.push_bytes(out, self.ctx.ssl_ja4_r.as_bytes()),
             VarId::SslServerName => state.push_bytes(out, self.ctx.ssl_server_name.as_bytes()),
+            VarId::SslPrereadServerName => {
+                state.push_bytes(out, self.ctx.ssl_preread_server_name.as_bytes());
+            }
             VarId::SslSessionReused => {
                 state.push_bytes(out, self.ctx.ssl_session_reused.as_bytes());
             }
@@ -1356,4 +1474,30 @@ fn find_query_arg<'a>(args: &'a str, name: &str) -> Option<&'a str> {
         }
     }
     None
+}
+
+fn format_msec_stack(secs: u64, millis: u32, buf: &mut [u8; 32]) -> &[u8] {
+    let mut pos = buf.len();
+    let m = millis % 1000;
+    let d2 = b'0' + (m % 10) as u8;
+    let d1 = b'0' + ((m / 10) % 10) as u8;
+    let d0 = b'0' + ((m / 100) % 10) as u8;
+    for b in [d2, d1, d0, b'.'] {
+        pos = pos.saturating_sub(1);
+        if let Some(slot) = buf.get_mut(pos) {
+            *slot = b;
+        }
+    }
+    let mut n = secs;
+    loop {
+        pos = pos.saturating_sub(1);
+        if let Some(slot) = buf.get_mut(pos) {
+            *slot = b'0' + (n % 10) as u8;
+        }
+        n /= 10;
+        if n == 0 || pos == 0 {
+            break;
+        }
+    }
+    buf.get(pos..).unwrap_or(b"0.000")
 }
