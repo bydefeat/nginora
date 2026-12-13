@@ -16,10 +16,10 @@ path = "src/main.rs"
 
 [features]
 default = ["tls-openssl", "cache"]
-tls-openssl = ["nginora-proxy/tls-openssl"]
-tls-rustls = ["nginora-proxy/tls-rustls"]
-openssl-vendored = ["nginora-proxy/openssl-vendored"]
-cache = ["nginora-proxy/cache"]
+tls-openssl = ["nginora-proxy/tls-openssl", "nginora-admin/tls-openssl"]
+tls-rustls = ["nginora-proxy/tls-rustls", "nginora-admin/tls-rustls"]
+openssl-vendored = ["nginora-proxy/openssl-vendored", "nginora-admin/openssl-vendored"]
+cache = ["nginora-proxy/cache", "nginora-admin/cache"]
 
 [dependencies]
 arc-swap.workspace = true
@@ -28,10 +28,10 @@ clap.workspace = true
 getrandom.workspace = true
 miette.workspace = true
 nginora-acme.workspace = true
-nginora-admin.workspace = true
+nginora-admin = { workspace = true, default-features = false }
 nginora-ast.workspace = true
 nginora-config.workspace = true
-nginora-proxy.workspace = true
+nginora-proxy = { workspace = true, default-features = false }
 nginora-router.workspace = true
 nginora-telemetry.workspace = true
 nginora-waf.workspace = true

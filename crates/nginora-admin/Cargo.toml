@@ -10,6 +10,13 @@ description = "Isolated Control Plane REST/JSON Admin API over UDS / mTLS with R
 [lints]
 workspace = true
 
+[features]
+default = ["tls-openssl", "cache"]
+tls-openssl = ["nginora-proxy/tls-openssl"]
+tls-rustls = ["nginora-proxy/tls-rustls"]
+openssl-vendored = ["nginora-proxy/openssl-vendored"]
+cache = ["nginora-proxy/cache"]
+
 [dependencies]
 arc-swap.workspace = true
 axum.workspace = true
@@ -20,7 +27,7 @@ hyper-util.workspace = true
 ipnet.workspace = true
 nginora-acme.workspace = true
 nginora-config.workspace = true
-nginora-proxy.workspace = true
+nginora-proxy = { workspace = true, default-features = false }
 nginora-router.workspace = true
 nginora-waf.workspace = true
 nix.workspace = true
