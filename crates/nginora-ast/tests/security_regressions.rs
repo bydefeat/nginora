@@ -168,6 +168,10 @@ http {
         location / {
             proxy_pass https://example.com/user@domain;
             proxy_ssl_certificate_key /etc/nginora/upstream.key;
+            grpc_ssl_certificate_key /etc/nginora/grpc-client.key;
+            auth_jwt_secret "jwt_hmac_super_secret";
+            auth_hmac_secret "webhook_hmac_secret";
+            auth_apikey_client "api_key_tok_999";
             health_check uri=/healthz token="hc_secret_tok" password='hc_password';
         }
     }
@@ -189,6 +193,10 @@ http {
         "/etc/nginora/waf-hmac.key",
         "/etc/nginora/server.key",
         "/etc/nginora/upstream.key",
+        "/etc/nginora/grpc-client.key",
+        "jwt_hmac_super_secret",
+        "webhook_hmac_secret",
+        "api_key_tok_999",
         "hc_secret_tok",
         "hc_password",
     ] {
