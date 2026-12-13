@@ -56,6 +56,112 @@ pub enum ProxyProtocolScan {
     },
 }
 
+/// Encodes an outbound HAProxy PROXY protocol v1 ASCII header line (`PROXY TCP4 ...`,
+/// `PROXY TCP6 ...`, or `PROXY UNKNOWN\r\n`).
+///
+/// Mixed IPv4/IPv6 pairs are normalized to IPv4-mapped IPv6 (`TCP6`) so source identity is
+/// preserved across dual-stack hops; `None` endpoints (e.g., Unix sockets or unknown peers) emit
+/// `PROXY UNKNOWN\r\n`.
+#[must_use]
+pub fn encode_proxy_protocol_v1(src: Option<SocketAddr>, dst: Option<SocketAddr>) -> Vec<u8> {
+    match (src, dst) {
+        (Some(SocketAddr::V4(s)), Some(SocketAddr::V4(d))) => format!(
+            "PROXY TCP4 {} {} {} {}\r\n",
+            s.ip(),
+            d.ip(),
+            s.port(),
+            d.port()
+        )
+        .into_bytes(),
+        (Some(s), Some(d)) => {
+            let s6 = match s.ip() {
+                IpAddr::V6(v6) => v6,
+                IpAddr::V4(v4) => v4.to_ipv6_mapped(),
+            };
+            let d6 = match d.ip() {
+                IpAddr::V6(v6) => v6,
+                IpAddr::V4(v4) => v4.to_ipv6_mapped(),
+            };
+            format!("PROXY TCP6 {s6} {d6} {} {}\r\n", s.port(), d.port()).into_bytes()
+        }
+        _ => b"PROXY UNKNOWN\r\n".to_vec(),
+    }
+}
+
+/// Encodes an outbound HAProxy PROXY protocol v2 binary header (`AF_INET`, `AF_INET6`, or
+/// `AF_UNSPEC` when either endpoint is absent).
+///
+/// Mixed IPv4/IPv6 pairs are normalized to IPv4-mapped IPv6 (`AF_INET6`) so source identity is
+/// preserved across dual-stack hops.
+#[must_use]
+pub fn encode_proxy_protocol_v2(src: Option<SocketAddr>, dst: Option<SocketAddr>) -> Vec<u8> {
+    match (src, dst) {
+        (Some(SocketAddr::V4(s)), Some(SocketAddr::V4(d))) => {
+            let mut out = Vec::with_capacity(PP_V2_HEADER_LEN + 12);
+            out.extend_from_slice(PP_V2_SIG);
+            out.push(0x21); // v2 + PROXY command
+            out.push(0x11); // AF_INET + STREAM
+            out.extend_from_slice(&12_u16.to_be_bytes());
+            out.extend_from_slice(&s.ip().octets());
+            out.extend_from_slice(&d.ip().octets());
+            out.extend_from_slice(&s.port().to_be_bytes());
+            out.extend_from_slice(&d.port().to_be_bytes());
+            out
+        }
+        (Some(s), Some(d)) => {
+            let s6 = match s.ip() {
+                IpAddr::V6(v6) => v6,
+                IpAddr::V4(v4) => v4.to_ipv6_mapped(),
+            };
+            let d6 = match d.ip() {
+                IpAddr::V6(v6) => v6,
+                IpAddr::V4(v4) => v4.to_ipv6_mapped(),
+            };
+            let mut out = Vec::with_capacity(PP_V2_HEADER_LEN + 36);
+            out.extend_from_slice(PP_V2_SIG);
+            out.push(0x21); // v2 + PROXY command
+            out.push(0x21); // AF_INET6 + STREAM
+            out.extend_from_slice(&36_u16.to_be_bytes());
+            out.extend_from_slice(&s6.octets());
+            out.extend_from_slice(&d6.octets());
+            out.extend_from_slice(&s.port().to_be_bytes());
+            out.extend_from_slice(&d.port().to_be_bytes());
+            out
+        }
+        _ => {
+            let mut out = Vec::with_capacity(PP_V2_HEADER_LEN);
+            out.extend_from_slice(PP_V2_SIG);
+            out.push(0x21); // v2 + PROXY command
+            out.push(0x00); // AF_UNSPEC + UNSPEC
+            out.extend_from_slice(&0_u16.to_be_bytes());
+            out
+        }
+    }
+}
+
+/// Encodes an outbound HAProxy PROXY protocol v2 `AF_UNIX` (`0x31`) binary header with 108-byte
+/// NUL-padded source and destination socket path slots.
+#[must_use]
+pub fn encode_proxy_protocol_v2_unix(src_path: Option<&[u8]>, dst_path: Option<&[u8]>) -> Vec<u8> {
+    let mut out = Vec::with_capacity(PP_V2_HEADER_LEN + 216);
+    out.extend_from_slice(PP_V2_SIG);
+    out.push(0x21); // v2 + PROXY command
+    out.push(0x31); // AF_UNIX + STREAM
+    out.extend_from_slice(&216_u16.to_be_bytes());
+
+    for slot_bytes in [src_path.unwrap_or(&[]), dst_path.unwrap_or(&[])] {
+        let mut slot = [0_u8; 108];
+        let copy_len = slot_bytes.len().min(107);
+        if let (Some(dst_slice), Some(src_slice)) =
+            (slot.get_mut(..copy_len), slot_bytes.get(..copy_len))
+        {
+            dst_slice.copy_from_slice(src_slice);
+        }
+        out.extend_from_slice(&slot);
+    }
+    out
+}
+
 /// Parses an incomplete or complete PROXY protocol v1 or v2 header from the beginning of `buf`.
 #[must_use]
 pub fn scan_proxy_protocol(buf: &[u8]) -> ProxyProtocolScan {
@@ -671,6 +777,126 @@ mod tests {
         assert_eq!(
             scan_proxy_protocol(&oversized),
             ProxyProtocolScan::Invalid("PROXY protocol v2 payload exceeds 2048 bytes")
+        );
+    }
+
+    #[test]
+    fn round_trips_outbound_v1_and_v2_ipv4_ipv6_unknown_and_unix() {
+        let src4: SocketAddr = "203.0.113.9:51234"
+            .parse()
+            .unwrap_or_else(|_| SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1));
+        let dst4: SocketAddr = "198.51.100.2:443"
+            .parse()
+            .unwrap_or_else(|_| SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 443));
+
+        let mut v1_v4 = encode_proxy_protocol_v1(Some(src4), Some(dst4));
+        assert!(v1_v4.len() <= PP_V1_MAX_LEN);
+        v1_v4.extend_from_slice(b"GET / HTTP/1.1\r\n");
+        assert_eq!(
+            scan_proxy_protocol(&v1_v4),
+            ProxyProtocolScan::Complete {
+                header_len: v1_v4.len() - 16,
+                meta: Some(ProxyProtocolClientMeta { client_addr: src4 }),
+            }
+        );
+
+        let v2_v4 = encode_proxy_protocol_v2(Some(src4), Some(dst4));
+        assert_eq!(v2_v4.len(), PP_V2_HEADER_LEN + 12);
+        assert_eq!(
+            scan_proxy_protocol(&v2_v4),
+            ProxyProtocolScan::Complete {
+                header_len: v2_v4.len(),
+                meta: Some(ProxyProtocolClientMeta { client_addr: src4 }),
+            }
+        );
+
+        let src6: SocketAddr = "[2001:db8::99]:60001"
+            .parse()
+            .unwrap_or_else(|_| SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 1));
+        let dst6: SocketAddr = "[2001:db8::1]:8443"
+            .parse()
+            .unwrap_or_else(|_| SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 8443));
+
+        let v1_v6 = encode_proxy_protocol_v1(Some(src6), Some(dst6));
+        assert!(v1_v6.len() <= PP_V1_MAX_LEN);
+        assert_eq!(
+            scan_proxy_protocol(&v1_v6),
+            ProxyProtocolScan::Complete {
+                header_len: v1_v6.len(),
+                meta: Some(ProxyProtocolClientMeta { client_addr: src6 }),
+            }
+        );
+
+        let v2_v6 = encode_proxy_protocol_v2(Some(src6), Some(dst6));
+        assert_eq!(v2_v6.len(), PP_V2_HEADER_LEN + 36);
+        assert_eq!(
+            scan_proxy_protocol(&v2_v6),
+            ProxyProtocolScan::Complete {
+                header_len: v2_v6.len(),
+                meta: Some(ProxyProtocolClientMeta { client_addr: src6 }),
+            }
+        );
+
+        // Mixed IPv4 + IPv6 maps v4 to IPv4-mapped IPv6 cleanly
+        let v1_mixed = encode_proxy_protocol_v1(Some(src4), Some(dst6));
+        let expected_mapped = SocketAddr::new(
+            IpAddr::V6(match src4.ip() {
+                IpAddr::V4(v4) => v4.to_ipv6_mapped(),
+                IpAddr::V6(v6) => v6,
+            }),
+            src4.port(),
+        );
+        assert_eq!(
+            scan_proxy_protocol(&v1_mixed),
+            ProxyProtocolScan::Complete {
+                header_len: v1_mixed.len(),
+                meta: Some(ProxyProtocolClientMeta {
+                    client_addr: expected_mapped
+                }),
+            }
+        );
+        let v2_mixed = encode_proxy_protocol_v2(Some(src4), Some(dst6));
+        assert_eq!(
+            scan_proxy_protocol(&v2_mixed),
+            ProxyProtocolScan::Complete {
+                header_len: v2_mixed.len(),
+                meta: Some(ProxyProtocolClientMeta {
+                    client_addr: expected_mapped
+                }),
+            }
+        );
+
+        // UNKNOWN / absent endpoints
+        let v1_unk = encode_proxy_protocol_v1(None, Some(dst4));
+        assert_eq!(v1_unk, b"PROXY UNKNOWN\r\n");
+        assert_eq!(
+            scan_proxy_protocol(&v1_unk),
+            ProxyProtocolScan::Complete {
+                header_len: v1_unk.len(),
+                meta: None,
+            }
+        );
+
+        let v2_unk = encode_proxy_protocol_v2(None, None);
+        assert_eq!(v2_unk.len(), PP_V2_HEADER_LEN);
+        assert_eq!(
+            scan_proxy_protocol(&v2_unk),
+            ProxyProtocolScan::Complete {
+                header_len: PP_V2_HEADER_LEN,
+                meta: None,
+            }
+        );
+
+        // AF_UNIX v2
+        let v2_unix =
+            encode_proxy_protocol_v2_unix(Some(b"/run/client.sock"), Some(b"/run/nginora.sock"));
+        assert_eq!(v2_unix.len(), PP_V2_HEADER_LEN + 216);
+        assert_eq!(
+            scan_proxy_protocol(&v2_unix),
+            ProxyProtocolScan::Complete {
+                header_len: v2_unix.len(),
+                meta: None,
+            }
         );
     }
 }
