@@ -421,7 +421,7 @@ pub async fn execute_reload<WOut: Write, WErr: Write>(
             } else {
                 "/v1/config/reload"
             };
-            match client.post_json(path, Some("{}")).await {
+            match client.post_json(path, None).await {
                 Ok(resp) if resp.is_success() => {
                     writeln!(stdout, "{}", resp.body.trim())
                         .map_err(|e| CliError::Io(e.to_string()))?;
@@ -658,7 +658,7 @@ pub async fn execute_api<W: Write>(
             } else {
                 "/v1/config/reload"
             };
-            client.post_json(path, Some("{}")).await?
+            client.post_json(path, None).await?
         }
         ApiAction::Rollback { target_epoch } => {
             let payload = match target_epoch {

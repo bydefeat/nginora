@@ -15,20 +15,20 @@ use std::time::Duration;
 use nginora_acme::{AcmeKeyType, Http01ChallengeMap, sign_mock_certificate_chain};
 use nginora_admin::{
     ActorIdentity, AdminApiConfig, CertUploadRequest, ControlPlaneCoordinator, CreateWafBanRequest,
-    PatchWafModeRequest, RuntimeHooks,
+    PatchWafModeRequest, RuntimeHooks, spawn_isolated_admin_runtime,
 };
 use nginora_ast::{FileId, SourceSpan};
-use nginora_cli::commands::execute_acme;
+use nginora_cli::commands::{execute_acme, execute_api, execute_reload};
 use nginora_cli::diagnostics::{
     redact_conf_line, render_diagnostics_graphical, verify_configured_cert_files,
 };
 use nginora_cli::{
-    AcmeAction, AcmeArgs, AdminClient, AdminClientError, AdminEndpoint, Cli,
+    AcmeAction, AcmeArgs, AdminClient, AdminClientError, AdminEndpoint, ApiAction, ApiArgs, Cli,
     DefaultLogReopenHandler, OrchestratorOptions, OutputFormat, OverlayHandoff,
-    PostDropPrivilegeSnapshot, ProxyAdminHooksInit, ProxyAdminRuntimeHooks, SdNotify, SignalAction,
-    SignalEvent, SignalOrchestrator, apply_global_directives, build_pingora_server_conf,
-    check_privilege_id_invariants, load_and_validate_blocking, read_pid_file,
-    resolve_privilege_target, send_posix_signal, validate_runtime_security_paths,
+    PostDropPrivilegeSnapshot, ProxyAdminHooksInit, ProxyAdminRuntimeHooks, ReloadArgs, SdNotify,
+    SignalAction, SignalEvent, SignalOrchestrator, apply_global_directives,
+    build_pingora_server_conf, check_privilege_id_invariants, load_and_validate_blocking,
+    read_pid_file, resolve_privilege_target, send_posix_signal, validate_runtime_security_paths,
     write_pid_file_atomic,
 };
 use nginora_config::{
@@ -829,5 +829,122 @@ async fn sec_037_061_cert_upload_survives_reload_and_telemetry_waf_hooks_wired()
     assert!(waf_reload.epoch > reload_resp.epoch);
 
     telemetry.shutdown_logs().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn execute_reload_and_api_reload_succeed_with_allow_api_config_push_off() -> TestResult {
+    let dir = TempDir::new()?;
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o750))?;
+    let sock_path = dir.path().join("admin.sock");
+    let conf_path = dir.path().join("nginora.conf");
+    fs::write(
+        &conf_path,
+        format!(
+            "worker_processes 1;\n\
+             admin_api {{\n\
+                 listen unix:{};\n\
+                 allow_api_config_push off;\n\
+             }}\n\
+             http {{\n\
+                 server {{\n\
+                     listen 127.0.0.1:18080;\n\
+                     server_name reload.example.test;\n\
+                     location / {{ return 200 \"ok\"; }}\n\
+                 }}\n\
+             }}\n",
+            sock_path.display()
+        ),
+    )?;
+
+    let validated = load_and_validate_blocking(&conf_path, dir.path(), None, true)?;
+    let telemetry = Arc::new(TelemetryHandle::minimal()?);
+    let engine = ProxyRuntimeEngine::bootstrap(
+        1,
+        &validated.config,
+        &RuntimeOverlay::default(),
+        Arc::clone(&telemetry),
+        Http01ChallengeMap::new(),
+    )?;
+
+    let (acme_tx, _acme_rx) = mpsc::channel(8);
+    let hooks = Arc::new(ProxyAdminRuntimeHooks::from_init(ProxyAdminHooksInit {
+        compiler: engine.compiler.clone(),
+        snapshot: Arc::clone(&engine.snapshot),
+        telemetry,
+        active_requests: Arc::new(AtomicU64::new(0)),
+        prefix: dir.path().to_path_buf(),
+        global_directives: None,
+        strict: true,
+        acme_manager: Arc::new(OnceLock::new()),
+        acme_renew_tx: acme_tx,
+        acme_wake: Arc::new(OnceLock::new()),
+    }));
+
+    let admin_cfg = AdminApiConfig {
+        listen: format!("unix:{}", sock_path.display()),
+        allow_api_config_push: false,
+        ..AdminApiConfig::default()
+    };
+
+    let coordinator = Arc::new(ControlPlaneCoordinator::with_hooks_and_overlay(
+        Arc::clone(&engine.snapshot),
+        admin_cfg,
+        Some(conf_path.clone()),
+        RuntimeOverlay::default(),
+        hooks as Arc<dyn RuntimeHooks>,
+    ));
+    let isolated_admin = spawn_isolated_admin_runtime(Arc::clone(&coordinator))?;
+    for _ in 0..40 {
+        if fs::symlink_metadata(&sock_path).is_ok() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let cli = Cli::try_parse_iter([
+        "nginora",
+        "-p",
+        &dir.path().to_string_lossy(),
+        "-c",
+        &conf_path.to_string_lossy(),
+    ])?;
+
+    let mut out1 = Vec::new();
+    let mut err1 = Vec::new();
+    execute_reload(
+        &cli,
+        &ReloadArgs {
+            reset_overlay: false,
+            format: OutputFormat::Json,
+        },
+        &mut out1,
+        &mut err1,
+    )
+    .await?;
+    let body1 = String::from_utf8(out1)?;
+    assert!(
+        body1.contains("\"epoch\":2"),
+        "expected disk reload epoch 2 with allow_api_config_push off, got: {body1}"
+    );
+
+    let mut out2 = Vec::new();
+    execute_api(
+        &cli,
+        &ApiArgs {
+            action: ApiAction::Reload {
+                reset_overlay: false,
+            },
+        },
+        &mut out2,
+    )
+    .await?;
+    let body2 = String::from_utf8(out2)?;
+    assert!(
+        body2.contains("\"epoch\":3"),
+        "expected api reload epoch 3 with allow_api_config_push off, got: {body2}"
+    );
+
+    tokio::task::spawn_blocking(move || isolated_admin.shutdown_and_join()).await?;
     Ok(())
 }

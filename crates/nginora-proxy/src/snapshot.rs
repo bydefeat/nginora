@@ -645,6 +645,14 @@ impl SnapshotCompiler {
                 return Err(SnapshotCompileError::Tls(TlsCertError::InvalidSslPolicy(
                     "ssl_certificate and ssl_certificate_key must both be specified".to_owned(),
                 )));
+            } else if srv.ssl.reject_handshake {
+                if srv.listens.is_empty() {
+                    next_store.mark_listener_reject_unknown_sni("0.0.0.0:443");
+                } else {
+                    for l in srv.listens.iter().filter(|l| l.ssl) {
+                        next_store.mark_listener_reject_unknown_sni(&l.addr);
+                    }
+                }
             }
         }
 

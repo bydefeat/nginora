@@ -2199,3 +2199,145 @@ async fn sec_011_019_020_021_023_024_030_034_056_061_067_routing_headers_and_lif
     let _ = tokio::fs::remove_dir_all(&base).await;
     Ok(())
 }
+
+#[tokio::test]
+async fn ssl_reject_handshake_without_static_cert_rejects_unknown_sni_on_acme_listener()
+-> TestResult {
+    let compiled = compile_from_str(
+        r#"
+        worker_processes 1;
+        events { worker_connections 1024; }
+        acme {
+            email ops@example.test;
+            directory https://acme-staging-v02.api.letsencrypt.org/directory;
+            storage /tmp/ng-acme-sni-test;
+            challenge dns-01 cloudflare;
+        }
+        http {
+            server {
+                listen [::]:8444 ssl http2 default_server;
+                server_name _;
+                ssl_reject_handshake on;
+            }
+            server {
+                listen [::]:8444 ssl http2;
+                server_name nginora.example.test;
+                acme on;
+                location / { return 200 "ok"; }
+            }
+        }
+        "#,
+    )
+    .map_err(|diags| format!("compile_from_str failed: {diags:?}"))?;
+
+    let engine = ProxyRuntimeEngine::bootstrap(
+        1,
+        &compiled.config,
+        &RuntimeOverlay::default(),
+        Arc::new(TelemetryHandle::minimal()?),
+        Http01ChallengeMap::new(),
+    )?;
+    engine
+        .compiler
+        .reload_certificates_with_prefix_sync(&compiled.config, None)?;
+
+    let (_ca_pem, leaf_pem, key_pem) = generate_ca_and_leaf_pem(
+        "Reject Test CA",
+        "nginora.example.test",
+        &["nginora.example.test"],
+        false,
+    )?;
+    let acme_cert = Arc::new(CompiledCert::from_pem_bytes(
+        &leaf_pem,
+        &key_pem,
+        CertSource::Acme,
+        &["nginora.example.test".to_owned()],
+        None,
+    )?);
+    let next_store = engine
+        .compiler
+        .cert_store
+        .load()
+        .with_upserted_cert(acme_cert, false);
+    engine.compiler.cert_store.store(Arc::new(next_store));
+
+    {
+        let store = engine.compiler.cert_store.load();
+        assert!(
+            store
+                .resolve_sni_for_listener(Some("[::]:8444"), Some("nginora.example.test"))
+                .is_some(),
+            "known ACME SNI must resolve"
+        );
+        assert!(
+            store
+                .resolve_sni_for_listener(Some("[::]:8444"), Some("unknown.invalid"))
+                .is_none(),
+            "unknown SNI must be rejected on [::]:8444 due to cert-less default_server ssl_reject_handshake on"
+        );
+    }
+
+    // Also prove over Pingora's live OpenSSL handshake_with_callback + NginoraTlsAccept path
+    let mut acceptor_b = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls())?;
+    configure_tls_acceptor_builder(
+        &mut acceptor_b,
+        Arc::clone(&engine.compiler.cert_store),
+        Some("[::]:8444".to_owned()),
+        true,
+    )?;
+    let acceptor = Arc::new(acceptor_b.build());
+    let callbacks = Arc::new(NginoraTlsAccept::for_listener(
+        Arc::clone(&engine.compiler.cert_store),
+        "[::]:8444",
+    ));
+
+    let run_sni_handshake = |sni_host: &'static str| {
+        let acc = Arc::clone(&acceptor);
+        let cb = Arc::clone(&callbacks);
+        async move {
+            let (c_std, s_std) = StdUnixStream::pair()?;
+            s_std.set_nonblocking(true)?;
+            c_std.set_nonblocking(false)?;
+            let s_async = TokioUnixStream::from_std(s_std)?;
+            let srv_handle =
+                tokio::spawn(
+                    async move { handshake_with_callback(&acc, s_async, cb.as_ref()).await },
+                );
+
+            let cli_res = tokio::task::spawn_blocking(move || -> TestResult<()> {
+                let mut conn_b = SslConnector::builder(SslMethod::tls())?;
+                conn_b.set_verify(SslVerifyMode::NONE);
+                let connector = conn_b.build();
+                let stream = connector.connect(sni_host, c_std)?;
+                let _ = stream.ssl().version_str();
+                Ok(())
+            })
+            .await?;
+            let srv_res = srv_handle.await?;
+            Ok::<_, Box<dyn StdError + Send + Sync>>((cli_res.is_ok(), srv_res.is_ok()))
+        }
+    };
+
+    let (ok_cli, ok_srv) = run_sni_handshake("nginora.example.test").await?;
+    assert!(ok_cli && ok_srv, "known SNI handshake must succeed");
+
+    let (bad_cli, bad_srv) = run_sni_handshake("unknown.invalid").await?;
+    assert!(
+        !bad_cli && !bad_srv,
+        "unknown SNI must fail TLS handshake when cert-less default_server sets ssl_reject_handshake on"
+    );
+
+    // Survive subsequent reload_certificates_with_prefix_sync (`SIGHUP`)
+    engine
+        .compiler
+        .reload_certificates_with_prefix_sync(&compiled.config, None)?;
+    assert!(
+        engine
+            .compiler
+            .cert_store
+            .load()
+            .resolve_sni_for_listener(Some("[::]:8444"), Some("unknown.invalid"))
+            .is_none()
+    );
+    Ok(())
+}

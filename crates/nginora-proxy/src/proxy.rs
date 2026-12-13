@@ -3838,6 +3838,7 @@ impl ProxyRuntimeEngine {
         }
 
         let keepalive_idle = http_cfg.keepalive_timeout.as_duration();
+        let ipv4_ports = collect_ipv4_listener_ports(&unique_listeners);
 
         for (addr, spec) in unique_listeners {
             let app = self.proxy_for_listener(addr.clone(), spec.is_ssl, spec.proxy_proto);
@@ -3872,13 +3873,7 @@ impl ProxyRuntimeEngine {
                 continue;
             }
 
-            let sock_opts = if spec.reuseport {
-                let mut opts = pingora_core::listeners::TcpSocketOptions::default();
-                opts.so_reuseport = Some(true);
-                Some(opts)
-            } else {
-                None
-            };
+            let sock_opts = build_tcp_socket_options(&addr, spec.reuseport, &ipv4_ports);
 
             if spec.is_ssl {
                 // NGN-SEC-002: Wire TLS listener under BOTH `tls-openssl` AND `tls-rustls`;
@@ -4363,5 +4358,70 @@ fn spawn_mirror_drain_worker(mut rx: mpsc::Receiver<MirrorTask>) {
                 });
             }
         });
+    }
+}
+
+/// Collects TCP ports bound by explicit IPv4 listeners so co-located IPv6 wildcard listeners
+/// (`[::]:port`) enable `IPV6_V6ONLY` and avoid `EADDRINUSE` on dual-stack Linux hosts.
+fn collect_ipv4_listener_ports(
+    listeners: &std::collections::BTreeMap<String, ListenerSpec>,
+) -> std::collections::BTreeSet<u16> {
+    listeners
+        .keys()
+        .filter_map(|addr| {
+            addr.parse::<std::net::SocketAddr>()
+                .ok()
+                .filter(std::net::SocketAddr::is_ipv4)
+                .map(|sa| sa.port())
+        })
+        .collect()
+}
+
+/// Builds Pingora [`TcpSocketOptions`] setting `so_reuseport` and `ipv6_only` when an IPv6
+/// wildcard listener (`[::]:port`) shares a port with an IPv4 listener on the same host.
+fn build_tcp_socket_options(
+    addr: &str,
+    reuseport: bool,
+    ipv4_ports: &std::collections::BTreeSet<u16>,
+) -> Option<pingora_core::listeners::TcpSocketOptions> {
+    let need_v6_only = addr.parse::<std::net::SocketAddr>().ok().is_some_and(|sa| {
+        sa.is_ipv6() && sa.ip().is_unspecified() && ipv4_ports.contains(&sa.port())
+    });
+    if !reuseport && !need_v6_only {
+        return None;
+    }
+    let mut opts = pingora_core::listeners::TcpSocketOptions::default();
+    if reuseport {
+        opts.so_reuseport = Some(true);
+    }
+    if need_v6_only {
+        opts.ipv6_only = Some(true);
+    }
+    Some(opts)
+}
+
+#[cfg(test)]
+mod dual_stack_tests {
+    use super::*;
+
+    #[test]
+    fn dual_stack_wildcard_sets_ipv6_only_only_when_ipv4_shares_port() {
+        let ipv4_ports = std::collections::BTreeSet::from([8089_u16, 8444_u16]);
+
+        let opts_v6_shared = build_tcp_socket_options("[::]:8444", false, &ipv4_ports);
+        assert_eq!(opts_v6_shared.and_then(|o| o.ipv6_only), Some(true));
+
+        let opts_v4 = build_tcp_socket_options("0.0.0.0:8444", false, &ipv4_ports);
+        assert!(opts_v4.is_none());
+
+        let opts_v6_only_listener = build_tcp_socket_options("[::]:9443", false, &ipv4_ports);
+        assert!(opts_v6_only_listener.is_none());
+
+        let opts_reuse_and_v6 = build_tcp_socket_options("[::]:8089", true, &ipv4_ports);
+        assert_eq!(
+            opts_reuse_and_v6.as_ref().and_then(|o| o.so_reuseport),
+            Some(true)
+        );
+        assert_eq!(opts_reuse_and_v6.and_then(|o| o.ipv6_only), Some(true));
     }
 }

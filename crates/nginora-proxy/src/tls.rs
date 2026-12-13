@@ -962,6 +962,16 @@ impl CertStore {
         self.certs.push(cert);
     }
 
+    /// Marks `listener_addr` as rejecting unknown SNI handshakes (`ssl_reject_handshake on;`),
+    /// even when the default server block configures no static `ssl_certificate`.
+    pub fn mark_listener_reject_unknown_sni(&mut self, listener_addr: &str) {
+        let scope = self
+            .per_listener
+            .entry(listener_addr.to_owned())
+            .or_default();
+        scope.reject_unknown_sni = true;
+    }
+
     /// Preserves all non-file (`CertSource::Api` and `CertSource::Acme`) certificates and active
     /// `acme-tls/1` challenges from `prev` across a `SIGHUP` file certificate reload (`NGN-SEC-037`).
     pub fn merge_dynamic_from(&mut self, prev: &Self) {
