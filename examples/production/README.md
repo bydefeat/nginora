@@ -17,17 +17,18 @@ Turnkey, validated `.conf` templates for common production deployments on **Ngin
 Test any template for syntax, semantic validity, and Nginx compatibility lints before deploying:
 
 ```bash
-# Validate syntax & semantic rules
-nginora -t -c examples/production/api-gateway.conf
+# Validate syntax & semantic rules (pass -p . for repo-relative paths, or an absolute path)
+nginora -p . -t -c examples/production/api-gateway.conf
+nginora -p . -t --strict -c examples/production/api-gateway.conf
 
 # Run compatibility & security audit lints (e.g., NGN-W0201 header-wipe checks)
-nginora audit -c examples/production/api-gateway.conf
+nginora -p . audit -c examples/production/api-gateway.conf
 
 # Inspect compiled typed IR (secrets are automatically redacted)
-nginora dump --format json -c examples/production/api-gateway.conf
+nginora -p . dump --format json -c examples/production/api-gateway.conf
 
 # Dry-run route resolution against a template
-nginora explain-route -c examples/production/api-gateway.conf \
+nginora -p . explain-route -c examples/production/api-gateway.conf \
     --host api.example.com --path /v1/tenants/acme/orders/42 --port 443
 ```
 
