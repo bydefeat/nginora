@@ -2,17 +2,18 @@
 
 use bytes::BytesMut;
 use nginora_config::{
-    GeoConfig, HeaderDirective, HttpConfig, IfBlockConfig, IfCondition, ListenConfig,
-    LocationConfig, LocationModifier, MapConfig, ReturnDirective, RewriteFlag, RewriteRule,
-    ServerConfig, SplitClientsConfig, WafMode,
+    FastCgiConfig, GeoConfig, HeaderDirective, HttpConfig, IfBlockConfig, IfCondition,
+    ListenConfig, LocationConfig, LocationModifier, MapConfig, ReturnDirective, RewriteFlag,
+    RewriteRule, ServerConfig, SplitClientsConfig, WafMode,
 };
 use nginora_router::{
-    CompiledReturn, CompiledRewriteRule, HeaderTemplate, HostMatchTier, HttpRouter, LazyVarBag,
-    LocationId, LocationMatchTier, LocationRouter, MAX_VAR_RENDER_BYTES, ProxyPassRewriter,
-    ProxyScheme, RequestVarContext, ResolvedHeaderValue, RewriteOutcome, RouterError, ServerId,
-    TemplateString, UriNormalizeError, VarEngine, VarTables, VirtualHostEntry, VirtualHostRouter,
-    compile_header_templates, is_valid_host, normalize_host, normalize_path, normalize_request_uri,
-    resolve_inherited_headers, sanitize_redirect_location, validate_and_normalize_host,
+    CompiledIfCondition, CompiledReturn, CompiledRewriteRule, HeaderTemplate, HostMatchTier,
+    HttpRouter, LazyVarBag, LocationId, LocationMatchTier, LocationRouter, MAX_VAR_RENDER_BYTES,
+    ProxyPassRewriter, ProxyScheme, RequestVarContext, ResolvedHeaderValue, RewriteOutcome,
+    RouterError, ServerId, TemplateString, UriNormalizeError, VarEngine, VarId, VarRef, VarTables,
+    VirtualHostEntry, VirtualHostRouter, compile_header_templates, is_valid_host, normalize_host,
+    normalize_path, normalize_request_uri, resolve_inherited_headers, sanitize_redirect_location,
+    validate_and_normalize_host,
 };
 use proptest::prelude::*;
 
@@ -1589,4 +1590,418 @@ fn ssl_ja3_ja4_variables_render_and_drive_map() -> TestResult {
     assert_eq!(engine2.get("$ssl_ja4"), "");
     assert_eq!(engine2.get("$ja4_class"), "unknown");
     Ok(())
+}
+
+// ============================================================================
+// 9. Wave 1 Router/Vars Enhancements
+// ============================================================================
+
+#[test]
+fn new_var_ids_and_dynamic_prefix_lookups() -> TestResult {
+    assert_eq!(VarId::from_name("msec"), Some(VarId::Msec));
+    assert_eq!(VarId::from_name("https"), Some(VarId::Https));
+    assert_eq!(
+        VarId::from_name("geoip_country_name"),
+        Some(VarId::GeoipCountryName)
+    );
+    assert_eq!(VarId::from_name("geoip_org"), Some(VarId::GeoipOrg));
+    assert_eq!(
+        VarId::from_name("ssl_preread_server_name"),
+        Some(VarId::SslPrereadServerName)
+    );
+    assert_eq!(
+        VarRef::parse("$jwt_claim_tenant_id"),
+        VarRef::JwtClaim("tenant_id".into())
+    );
+    assert_eq!(
+        VarRef::parse("$sent_http_content_type"),
+        VarRef::SentHttpHeader("content-type".into())
+    );
+    assert_eq!(
+        VarRef::parse("$upstream_http_x_cache"),
+        VarRef::UpstreamHttpHeader("x-cache".into())
+    );
+
+    let tables = VarTables::default();
+    let sent_headers = vec![
+        ("Content-Type".to_owned(), "application/json".to_owned()),
+        ("x-tag".to_owned(), "a".to_owned()),
+        ("X-Tag".to_owned(), "b".to_owned()),
+    ];
+    let upstream_headers = vec![
+        ("ETag".to_owned(), "\"v1\"".to_owned()),
+        ("x-upstream-hop".to_owned(), "edge".to_owned()),
+    ];
+    let jwt_claims = vec![
+        ("sub".to_owned(), "user-42".to_owned()),
+        ("tenant_id".to_owned(), "acme".to_owned()),
+    ];
+
+    // 1. Live $msec formatting + TLS $https inference from scheme
+    let tls_ctx = RequestVarContext {
+        scheme: "https",
+        geoip_country_name: "United States",
+        geoip_org: "AS15169 Google LLC",
+        ssl_preread_server_name: "preread.example.com",
+        sent_headers: &sent_headers,
+        upstream_headers: &upstream_headers,
+        jwt_claims: &jwt_claims,
+        ..RequestVarContext::default()
+    };
+    assert_eq!(tls_ctx.get_https(), "on");
+    assert_eq!(tls_ctx.get_geoip_country_name(), "United States");
+    assert_eq!(tls_ctx.get_geoip_org(), "AS15169 Google LLC");
+    assert_eq!(tls_ctx.get_ssl_preread_server_name(), "preread.example.com");
+    assert_eq!(tls_ctx.get_jwt_claim("sub"), Some("user-42"));
+    assert_eq!(tls_ctx.get_jwt_claim("missing"), None);
+    assert_eq!(
+        tls_ctx.get_sent_header("content-type").as_deref(),
+        Some("application/json")
+    );
+    assert_eq!(
+        tls_ctx.get_upstream_header("etag").as_deref(),
+        Some("\"v1\"")
+    );
+
+    let mut bag = LazyVarBag::new();
+    bag.set_jwt_claim("role", "admin");
+    let mut eng = VarEngine::new(&tables, &tls_ctx, &mut bag);
+
+    let msec_live = eng.get("$msec");
+    let (secs_part, millis_part) = msec_live
+        .split_once('.')
+        .ok_or("expected '.' in $msec output")?;
+    let secs_num: u64 = secs_part.parse()?;
+    assert!(secs_num > 1_700_000_000);
+    assert_eq!(millis_part.len(), 3);
+    assert!(millis_part.bytes().all(|b| b.is_ascii_digit()));
+
+    assert_eq!(eng.get("$https"), "on");
+    assert_eq!(eng.get("$geoip_country_name"), "United States");
+    assert_eq!(eng.get("$geoip_org"), "AS15169 Google LLC");
+    assert_eq!(eng.get("$ssl_preread_server_name"), "preread.example.com");
+    assert_eq!(eng.get("$jwt_claim_sub"), "user-42");
+    assert_eq!(eng.get("${jwt_claim_tenant_id}"), "acme");
+    assert_eq!(
+        eng.render_string(&TemplateString::compile("${jwt_claim_tenant_id}")),
+        "acme"
+    );
+    assert_eq!(eng.get("$jwt_claim_role"), "admin");
+    assert_eq!(eng.get("$jwt_claim_unknown"), "");
+    assert_eq!(eng.get("$jwt_claim_"), "");
+    assert_eq!(eng.get("$sent_http_content_type"), "application/json");
+    assert_eq!(eng.get("$sent_http_x_tag"), "a, b");
+    assert_eq!(eng.get("$upstream_http_etag"), "\"v1\"");
+    assert_eq!(eng.get("$upstream_http_x_upstream_hop"), "edge");
+
+    // 2. Plain HTTP $https == "" and explicit $msec override
+    let plain_ctx = RequestVarContext {
+        scheme: "http",
+        msec: "1700000123.045",
+        ..RequestVarContext::default()
+    };
+    assert_eq!(plain_ctx.get_https(), "");
+    assert_eq!(plain_ctx.get_msec().as_ref(), "1700000123.045");
+    let mut bag_plain = LazyVarBag::new();
+    let mut eng_plain = VarEngine::new(&tables, &plain_ctx, &mut bag_plain);
+    assert_eq!(eng_plain.get("$https"), "");
+    assert_eq!(eng_plain.get("$msec"), "1700000123.045");
+
+    Ok(())
+}
+
+#[test]
+fn nested_regex_precedence_matches_nginx_core_find_location() -> TestResult {
+    // Structure:
+    // 0: /admin/ (prefix)
+    //    1: /admin/sub/ (nested prefix, NO nested regex)
+    //       2: ~ \.json$ (Wait: keep /admin/sub/ without nested regex, test 2-level separately!)
+    //    2: ~ ^/admin/users/(\d+)$ (nested regex inside /admin/)
+    //    3: ~ \.png$ (nested regex inside /admin/)
+    // 4: /admin/public/ (sibling longer prefix without nested regex)
+    // 5: ~ /users/ (server-level regex)
+    // 6: ~ \.php$ (server-level regex)
+    let mut admin = loc(LocationModifier::Prefix, "/admin/");
+    admin.nested_locations = vec![
+        loc(LocationModifier::Prefix, "/admin/sub/"), // 1
+        loc(
+            LocationModifier::RegexCaseSensitive,
+            r"^/admin/users/(\d+)$",
+        ), // 2
+        loc(LocationModifier::RegexCaseSensitive, r"\.png$"), // 3
+    ];
+
+    let mut v1 = loc(LocationModifier::Prefix, "/v1/"); // 7
+    let mut v1_items = loc(LocationModifier::Prefix, "/v1/items/"); // 8
+    v1_items.nested_locations = vec![
+        loc(LocationModifier::RegexCaseSensitive, r"\.json$"), // 9 (grandchild regex)
+    ];
+    v1.nested_locations = vec![
+        v1_items,
+        loc(LocationModifier::RegexCaseSensitive, r"\.json$"), // 10 (child regex)
+    ];
+
+    let locations = vec![
+        admin,                                                 // 0 (children 1, 2, 3)
+        loc(LocationModifier::Prefix, "/admin/public/"),       // 4
+        loc(LocationModifier::RegexCaseSensitive, r"/users/"), // 5
+        loc(LocationModifier::RegexCaseSensitive, r"\.php$"),  // 6
+        v1,                                                    // 7 (children 8->9, 10)
+        loc(LocationModifier::RegexCaseSensitive, r"\.json$"), // 11 (server regex)
+    ];
+
+    let router = LocationRouter::compile(&locations)?;
+
+    // 1. Nested regex inside `/admin/` MUST beat server-level regex `~ /users/`.
+    let m1 = router
+        .match_location("/admin/users/42")
+        .ok_or("expected nested regex")?;
+    assert_eq!(m1.location_id, LocationId(2));
+    assert_eq!(m1.tier, LocationMatchTier::Regex);
+    assert_eq!(m1.captures.first().map(Box::as_ref), Some("42"));
+    assert_eq!(
+        router
+            .match_location_fast("/admin/users/42")
+            .map(|m| m.location_id),
+        Some(LocationId(2))
+    );
+
+    // 2. `/admin/sub/index.php`: `/admin/`'s nested regexes don't match `.php`, so server-level
+    //    regex `~ \.php$` MUST win over nested plain prefix `/admin/sub/`!
+    let m2 = router
+        .match_location("/admin/sub/index.php")
+        .ok_or("expected server regex .php")?;
+    assert_eq!(m2.location_id, LocationId(6));
+    assert_eq!(m2.tier, LocationMatchTier::Regex);
+    assert_eq!(
+        router
+            .match_location_fast("/admin/sub/index.php")
+            .map(|m| m.location_id),
+        Some(LocationId(6))
+    );
+
+    // 3. `/admin/sub/page.html`: no regex matches anywhere -> deepest prefix `/admin/sub/`.
+    let m3 = router
+        .match_location("/admin/sub/page.html")
+        .ok_or("expected /admin/sub/ fallback")?;
+    assert_eq!(m3.location_id, LocationId(1));
+    assert_eq!(m3.tier, LocationMatchTier::Prefix);
+
+    // 4. Sibling longer prefix `/admin/public/icon.png` has no nested regex, so `/admin/`'s
+    //    nested regex `\.png$` is NOT evaluated; falls back to `/admin/public/`.
+    let m4 = router
+        .match_location("/admin/public/icon.png")
+        .ok_or("expected /admin/public/ fallback")?;
+    assert_eq!(m4.location_id, LocationId(4));
+    assert_eq!(m4.tier, LocationMatchTier::Prefix);
+
+    // 5. 2-level nested regex: `/v1/items/a.json` picks grandchild (9), while `/v1/other/a.json`
+    //    picks `/v1/` child (10), both beating server-level `\.json$` (11).
+    let m5 = router
+        .match_location("/v1/items/a.json")
+        .ok_or("expected grandchild regex")?;
+    assert_eq!(m5.location_id, LocationId(9));
+    let m6 = router
+        .match_location("/v1/other/a.json")
+        .ok_or("expected child regex")?;
+    assert_eq!(m6.location_id, LocationId(10));
+
+    Ok(())
+}
+
+#[test]
+fn if_condition_rhs_interpolates_variables() -> TestResult {
+    let tables = VarTables::default();
+    let ctx = RequestVarContext {
+        host: "api.example.com",
+        args: "a=hello&b=hello&env=prod&token=prefix_prod",
+        ..RequestVarContext::default()
+    };
+    let mut bag = LazyVarBag::new();
+    bag.set_var("expected_host", "api.example.com");
+    let mut eng = VarEngine::new(&tables, &ctx, &mut bag);
+
+    // 1. `if ($arg_a = $arg_b)` -> true when equal
+    let eq_vars = CompiledIfCondition::compile(&IfCondition::Equals {
+        var: "$arg_a".to_owned(),
+        value: "$arg_b".to_owned(),
+    })?;
+    assert!(eq_vars.evaluate(&mut eng));
+
+    // 2. `if ($arg_a = $arg_env)` -> false when unequal
+    let neq_vars = CompiledIfCondition::compile(&IfCondition::Equals {
+        var: "$arg_a".to_owned(),
+        value: "$arg_env".to_owned(),
+    })?;
+    assert!(!neq_vars.evaluate(&mut eng));
+
+    // 3. `if ($arg_token != "prefix_$arg_env")` -> false because both equal "prefix_prod"
+    let neq_prefix = CompiledIfCondition::compile(&IfCondition::NotEquals {
+        var: "$arg_token".to_owned(),
+        value: "prefix_$arg_env".to_owned(),
+    })?;
+    assert!(!neq_prefix.evaluate(&mut eng));
+
+    // 4. `if ($host = ${expected_host})` -> true
+    let eq_braced = CompiledIfCondition::compile(&IfCondition::Equals {
+        var: "$host".to_owned(),
+        value: "${expected_host}".to_owned(),
+    })?;
+    assert!(eq_braced.evaluate(&mut eng));
+
+    // 5. Escaped `\$b` stays literal `"$b"`
+    let ctx_lit = RequestVarContext {
+        args: "a=$b",
+        ..RequestVarContext::default()
+    };
+    let mut bag_lit = LazyVarBag::new();
+    let mut eng_lit = VarEngine::new(&tables, &ctx_lit, &mut bag_lit);
+    let eq_escaped = CompiledIfCondition::compile(&IfCondition::Equals {
+        var: "$arg_a".to_owned(),
+        value: r"\$b".to_owned(),
+    })?;
+    assert!(eq_escaped.evaluate(&mut eng_lit));
+
+    Ok(())
+}
+
+#[test]
+fn explain_route_reports_grpc_pass_and_fastcgi_pass() -> TestResult {
+    let mut http = HttpConfig::default();
+    http.servers.push(ServerConfig {
+        listens: vec![ListenConfig {
+            addr: "0.0.0.0:80".to_owned(),
+            default_server: true,
+            ..ListenConfig::default()
+        }],
+        server_names: vec!["svc.example.com".to_owned()],
+        locations: vec![
+            LocationConfig {
+                modifier: LocationModifier::Prefix,
+                pattern: "/grpc/".to_owned(),
+                grpc_pass: Some("grpcs://grpc_backend:50051".to_owned()),
+                ..LocationConfig::default()
+            },
+            LocationConfig {
+                modifier: LocationModifier::Prefix,
+                pattern: "/grpc-bare/".to_owned(),
+                grpc_pass: Some("grpc_pool".to_owned()),
+                ..LocationConfig::default()
+            },
+            LocationConfig {
+                modifier: LocationModifier::RegexCaseSensitive,
+                pattern: r"\.php$".to_owned(),
+                fastcgi: Some(FastCgiConfig {
+                    pass: "unix:/run/php/php-fpm.sock".to_owned(),
+                    ..FastCgiConfig::default()
+                }),
+                ..LocationConfig::default()
+            },
+        ],
+        ..ServerConfig::default()
+    });
+
+    let router = HttpRouter::compile(&http)?;
+
+    let ex_grpc = router.explain_route(
+        "0.0.0.0:80",
+        "svc.example.com",
+        "/grpc/pkg.Svc/Call",
+        "POST",
+    )?;
+    assert_eq!(
+        ex_grpc.upstream_authority.as_deref(),
+        Some("grpc_backend:50051")
+    );
+    assert_eq!(ex_grpc.upstream_uri.as_deref(), Some("/grpc/pkg.Svc/Call"));
+    assert!(
+        ex_grpc
+            .steps
+            .iter()
+            .any(|s| s.contains("grpc_pass -> grpcs://grpc_backend:50051/grpc/pkg.Svc/Call"))
+    );
+
+    let ex_grpc_bare =
+        router.explain_route("0.0.0.0:80", "svc.example.com", "/grpc-bare/Ping", "POST")?;
+    assert_eq!(
+        ex_grpc_bare.upstream_authority.as_deref(),
+        Some("grpc_pool")
+    );
+    assert_eq!(
+        ex_grpc_bare.upstream_uri.as_deref(),
+        Some("/grpc-bare/Ping")
+    );
+    assert!(
+        ex_grpc_bare
+            .steps
+            .iter()
+            .any(|s| s.contains("grpc_pass -> grpc://grpc_pool/grpc-bare/Ping"))
+    );
+
+    let ex_fcgi = router.explain_route("0.0.0.0:80", "svc.example.com", "/app/index.php", "GET")?;
+    assert_eq!(
+        ex_fcgi.upstream_authority.as_deref(),
+        Some("unix:/run/php/php-fpm.sock")
+    );
+    assert_eq!(ex_fcgi.upstream_uri.as_deref(), Some("/app/index.php"));
+    assert!(
+        ex_fcgi
+            .steps
+            .iter()
+            .any(|s| s.contains("fastcgi_pass -> unix:/run/php/php-fpm.sock"))
+    );
+
+    Ok(())
+}
+
+proptest! {
+    #[test]
+    fn prop_fast_and_full_location_match_agree_with_nested_regexes(
+        uri in "/(admin|api|static)/(users|items|sub)/[a-z0-9]{1,8}\\.(png|php|html)"
+    ) {
+        let mut admin = loc(LocationModifier::Prefix, "/admin/");
+        admin.nested_locations = vec![
+            loc(LocationModifier::Prefix, "/admin/sub/"),
+            loc(LocationModifier::RegexCaseSensitive, r"^/admin/users/"),
+            loc(LocationModifier::RegexCaseSensitive, r"\.png$"),
+        ];
+        let locations = vec![
+            admin,
+            loc(LocationModifier::PreferentialPrefix, "/static/"),
+            loc(LocationModifier::RegexCaseSensitive, r"\.php$"),
+            loc(LocationModifier::Prefix, "/"),
+        ];
+        if let Ok(router) = LocationRouter::compile(&locations) {
+            let fast = router.match_location_fast(&uri);
+            let full = router.match_location(&uri);
+            prop_assert_eq!(
+                fast.map(|m| (m.location_id, m.tier)),
+                full.map(|m| (m.location_id, m.tier))
+            );
+        }
+    }
+
+    #[test]
+    fn prop_dynamic_prefix_vars_lookup_never_panics(
+        key in "[a-z][a-z0-9_]{0,12}",
+        val in "[a-zA-Z0-9_-]{1,16}"
+    ) {
+        let header_name = key.replace('_', "-");
+        let sent = vec![(header_name.clone(), val.clone())];
+        let upstream = vec![(header_name, val.clone())];
+        let claims = vec![(key.clone(), val.clone())];
+        let ctx = RequestVarContext {
+            sent_headers: &sent,
+            upstream_headers: &upstream,
+            jwt_claims: &claims,
+            ..RequestVarContext::default()
+        };
+        let tables = VarTables::default();
+        let mut bag = LazyVarBag::new();
+        let mut eng = VarEngine::new(&tables, &ctx, &mut bag);
+
+        prop_assert_eq!(eng.get(&format!("$jwt_claim_{key}")), val.clone());
+        prop_assert_eq!(eng.get(&format!("$sent_http_{key}")), val.clone());
+        prop_assert_eq!(eng.get(&format!("$upstream_http_{key}")), val);
+    }
 }
