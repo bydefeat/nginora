@@ -7,7 +7,7 @@
 use std::fmt;
 use std::net::IpAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use ahash::RandomState;
@@ -36,13 +36,20 @@ const REPLAY_BUCKET_WAYS: usize = 4;
 const REPLAY_SHARDS: usize = 64;
 const REPLAY_BUCKETS_PER_SHARD: usize = 128;
 
-/// Sentinel stored in `ReplaySlot::nonce_hash` while a thread holds exclusive ownership of a
-/// reclaimed slot before writing `expires_unix` (`NGN-SEC-050`).
-const LOCKED_SENTINEL: u64 = u64::MAX;
+/// Maximum bounded spin attempts when acquiring a single `ReplayBucket` atomic guard (`NGN-SEC-050`).
+const REPLAY_BUCKET_SPIN_LIMIT: u16 = 4_096;
 
 // ============================================================================
-// Bounded Lock-Free Sharded Set-Associative Nonce Anti-Replay Cache
+// Bounded Sharded Set-Associative Nonce Anti-Replay Cache
 // ============================================================================
+
+struct BucketSpinGuard<'a>(&'a AtomicBool);
+
+impl Drop for BucketSpinGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
 
 #[derive(Debug, Default)]
 struct ReplaySlot {
@@ -50,11 +57,36 @@ struct ReplaySlot {
     expires_unix: AtomicU64,
 }
 
-/// 64-byte cache-line aligned 4-way set-associative replay bucket (`4 * 16B = 64B`).
+/// Cache-line aligned 4-way set-associative replay bucket with a fine-grained atomic busy bit
+/// (`8,192` independent buckets across `64` shards, zero `std::sync::Mutex`/`RwLock`).
 #[repr(align(64))]
 #[derive(Debug, Default)]
 struct ReplayBucket {
+    busy: AtomicBool,
     slots: [ReplaySlot; REPLAY_BUCKET_WAYS],
+}
+
+impl ReplayBucket {
+    #[inline]
+    fn acquire_guard(&self) -> Option<BucketSpinGuard<'_>> {
+        let mut spins: u16 = 0;
+        while spins < REPLAY_BUCKET_SPIN_LIMIT {
+            if self
+                .busy
+                .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+                .is_ok()
+            {
+                return Some(BucketSpinGuard(&self.busy));
+            }
+            spins = spins.saturating_add(1);
+            if spins < 64 || (spins & 31) != 0 {
+                std::hint::spin_loop();
+            } else {
+                std::thread::yield_now();
+            }
+        }
+        None
+    }
 }
 
 #[derive(Debug)]
@@ -79,12 +111,12 @@ impl ReplayShard {
     }
 }
 
-/// Lock-free fixed-capacity (`512 KiB`, `32,768` slots) OS-seeded 120-second anti-replay cache
-/// (`NGN-SEC-050`).
+/// Fixed-capacity (`32,768` slots across `8,192` cache-line-aligned 4-way buckets) OS-seeded
+/// 120-second anti-replay cache (`NGN-SEC-050`).
 ///
-/// Never evicts unexpired nonces (`expires_unix > now_unix`) and claims reclaimed slots via
-/// `CAS(victim_key -> LOCKED_SENTINEL)` before writing `expires_unix`, eliminating concurrent
-/// expired-slot redemption races.
+/// Never evicts unexpired nonces (`expires_unix > now_unix`) and serializes 4-way lookup + reclaim
+/// per bucket via an atomic `ReplayBucket` spin guard (zero `std::sync::Mutex`/`RwLock`),
+/// eliminating both expired-slot and multi-way fresh-nonce duplicate insertion races.
 #[derive(Debug)]
 pub struct NonceReplayCache {
     hasher: RandomState,
@@ -133,97 +165,66 @@ impl NonceReplayCache {
             return false;
         };
 
+        // Serialize 4-way lookup + reclaim within this single bucket (`1` of `8,192` buckets) via
+        // a bounded atomic spin guard so concurrent threads racing on the same fresh or expired
+        // nonce can NEVER insert duplicates across distinct ways (`NGN-SEC-050`).
+        let Some(_guard) = bucket.acquire_guard() else {
+            return false;
+        };
+
         let expires = now_unix.saturating_add(ttl_secs.max(1));
 
-        let mut attempt: u8 = 0;
-        while attempt < 8 {
-            attempt = attempt.saturating_add(1);
+        let mut expired_same_key_way: Option<usize> = None;
+        let mut empty_way: Option<usize> = None;
+        let mut oldest_expired_way: Option<usize> = None;
+        let mut oldest_expired_exp: u64 = u64::MAX;
 
-            let mut reclaim_way: Option<usize> = None;
-            let mut reclaim_key: u64 = 0;
-            let mut reclaim_exp: u64 = u64::MAX;
-            let mut saw_locked = false;
+        let mut way: usize = 0;
+        while way < REPLAY_BUCKET_WAYS {
+            let Some(slot) = bucket.slots.get(way) else {
+                break;
+            };
+            let slot_key = slot.nonce_hash.load(Ordering::Relaxed);
+            let slot_exp = slot.expires_unix.load(Ordering::Relaxed);
 
-            let mut way: usize = 0;
-            while way < REPLAY_BUCKET_WAYS {
-                let Some(slot) = bucket.slots.get(way) else {
-                    break;
-                };
-                let slot_key = slot.nonce_hash.load(Ordering::Acquire);
-                if slot_key == LOCKED_SENTINEL {
-                    saw_locked = true;
-                    way = way.saturating_add(1);
-                    continue;
-                }
-
-                let slot_exp = slot.expires_unix.load(Ordering::Acquire);
-                if slot_key == key_hash && slot_exp > now_unix {
+            if slot_key == key_hash {
+                if slot_exp > now_unix {
                     return false;
                 }
-
-                // ONLY reclaim empty (`slot_key == 0`) or expired (`slot_exp <= now_unix`) slots;
-                // NEVER evict active unexpired nonces (`NGN-SEC-050`)!
-                if slot_key == 0 {
-                    reclaim_way = Some(way);
-                    reclaim_key = 0;
-                    reclaim_exp = 0;
-                } else if slot_exp <= now_unix
-                    && (reclaim_way.is_none() || (reclaim_key != 0 && slot_exp < reclaim_exp))
-                {
-                    reclaim_way = Some(way);
-                    reclaim_key = slot_key;
-                    reclaim_exp = slot_exp;
+                expired_same_key_way = Some(way);
+            } else if slot_key == 0 {
+                if empty_way.is_none() {
+                    empty_way = Some(way);
                 }
-                way = way.saturating_add(1);
-            }
-
-            let Some(way_idx) = reclaim_way else {
-                if saw_locked {
-                    std::hint::spin_loop();
-                    continue;
-                }
-                // All 4 ways hold active unexpired nonces: fail closed (`false`)!
-                return false;
-            };
-
-            let Some(victim_slot) = bucket.slots.get(way_idx) else {
-                return false;
-            };
-
-            // Claim exclusive ownership via `CAS(reclaim_key -> LOCKED_SENTINEL)` BEFORE mutating
-            // `expires_unix` so two racing threads on an expired `reclaim_key == key_hash` slot
-            // can never both succeed!
-            if victim_slot
-                .nonce_hash
-                .compare_exchange(
-                    reclaim_key,
-                    LOCKED_SENTINEL,
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                )
-                .is_ok()
+            } else if slot_exp <= now_unix
+                && (oldest_expired_way.is_none() || slot_exp < oldest_expired_exp)
             {
-                // Double-check the slot was not refreshed between our initial read and CAS.
-                let prev_exp = victim_slot.expires_unix.load(Ordering::Acquire);
-                if reclaim_key != 0 && prev_exp > now_unix {
-                    // Restore original key without evicting active nonce and retry/fail closed.
-                    victim_slot.nonce_hash.store(reclaim_key, Ordering::Release);
-                    continue;
-                }
-                victim_slot.expires_unix.store(expires, Ordering::Release);
-                victim_slot.nonce_hash.store(key_hash, Ordering::Release);
-                return true;
+                oldest_expired_way = Some(way);
+                oldest_expired_exp = slot_exp;
             }
+
+            way = way.saturating_add(1);
         }
 
-        false
+        // ONLY reclaim an expired same-key slot, an empty slot, or the oldest expired slot;
+        // NEVER evict active unexpired nonces (`NGN-SEC-050`)!
+        let Some(way_idx) = expired_same_key_way.or(empty_way).or(oldest_expired_way) else {
+            return false;
+        };
+
+        let Some(victim_slot) = bucket.slots.get(way_idx) else {
+            return false;
+        };
+
+        victim_slot.expires_unix.store(expires, Ordering::Relaxed);
+        victim_slot.nonce_hash.store(key_hash, Ordering::Relaxed);
+        true
     }
 
     #[inline]
     fn valid_nonce_hash(&self, nonce: &str) -> u64 {
         match self.hasher.hash_one(nonce) {
             0 => 1,
-            LOCKED_SENTINEL => LOCKED_SENTINEL - 1,
             other => other,
         }
     }

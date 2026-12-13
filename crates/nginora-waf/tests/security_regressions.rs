@@ -571,41 +571,38 @@ fn sec_027_050_challenge_host_difficulty_binding_reload_and_concurrent_replay() 
             )
     );
 
-    // 4. `NGN-SEC-050`: 16 concurrent threads racing on `NonceReplayCache::try_redeem` (both fresh
-    //    and after TTL expiration) — strictly 1 winner per window!
+    // 4. `NGN-SEC-050`: Barrier-synchronized 16-thread contention across 24 rounds on
+    //    `NonceReplayCache::try_redeem` (both fresh multi-way empty buckets and after TTL
+    //    expiration) — strictly 1 winner per window, zero multi-way duplicate insertions!
     let cache = Arc::new(NonceReplayCache::new());
-    let wins_phase1 = Arc::new(AtomicUsize::new(0));
-    let mut handles = Vec::new();
-    for _ in 0..16 {
-        let c = Arc::clone(&cache);
-        let w = Arc::clone(&wins_phase1);
-        handles.push(thread::spawn(move || {
-            if c.try_redeem("race-nonce-alpha", 1_000, 120) {
-                w.fetch_add(1, Ordering::SeqCst);
+    for round in 0..24_u32 {
+        let nonce_name = format!("race-nonce-alpha-{round}");
+        for now_unix in [1_000_u64, 1_125_u64] {
+            let barrier = Arc::new(std::sync::Barrier::new(16));
+            let wins = Arc::new(AtomicUsize::new(0));
+            let mut handles = Vec::new();
+            for _ in 0..16 {
+                let c = Arc::clone(&cache);
+                let b = Arc::clone(&barrier);
+                let w = Arc::clone(&wins);
+                let n = nonce_name.clone();
+                handles.push(thread::spawn(move || {
+                    b.wait();
+                    if c.try_redeem(&n, now_unix, 120) {
+                        w.fetch_add(1, Ordering::SeqCst);
+                    }
+                }));
             }
-        }));
-    }
-    for h in handles {
-        let _ = h.join();
-    }
-    assert_eq!(wins_phase1.load(Ordering::SeqCst), 1);
-
-    // After TTL expiry (t = 1_125 > 1_120), 16 threads race on the expired slot: strictly 1 wins!
-    let wins_phase2 = Arc::new(AtomicUsize::new(0));
-    let mut handles2 = Vec::new();
-    for _ in 0..16 {
-        let c = Arc::clone(&cache);
-        let w = Arc::clone(&wins_phase2);
-        handles2.push(thread::spawn(move || {
-            if c.try_redeem("race-nonce-alpha", 1_125, 120) {
-                w.fetch_add(1, Ordering::SeqCst);
+            for h in handles {
+                let _ = h.join();
             }
-        }));
+            assert_eq!(
+                wins.load(Ordering::SeqCst),
+                1,
+                "round {round} at t={now_unix} must have strictly 1 winner"
+            );
+        }
     }
-    for h in handles2 {
-        let _ = h.join();
-    }
-    assert_eq!(wins_phase2.load(Ordering::SeqCst), 1);
 
     // Ensure `JsChallengeConfig` with missing/invalid `secret_file: Option<SecretString>` fails closed.
     let bad_file_cfg = JsChallengeConfig {
