@@ -5,6 +5,7 @@
 
 use std::borrow::Cow;
 use std::io::{self, Read};
+use std::path::Path;
 
 use ahash::AHashSet;
 use aho_corasick::{AhoCorasick, MatchKind};
@@ -14,6 +15,7 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 
 use crate::WafError;
+use crate::mime::{BodyMimeKind, extract_body_tokens};
 
 /// Maximum inspectable body limit allowed by spec (`1 MiB`).
 pub const MAX_INSPECT_BODY_LIMIT_BYTES: usize = 1024 * 1024;
@@ -73,6 +75,8 @@ pub enum RuleCategory {
     Xss,
     /// `942xxx`: SQL Injection (SQLi).
     Sqli,
+    /// `950xxx`: Outbound response data leakage (SQL errors, stack traces, private keys).
+    DataLeak,
     /// Operator-defined custom signature.
     Custom,
 }
@@ -94,6 +98,13 @@ impl RuleTargets {
     pub const COOKIES: Self = Self(1 << 4);
     /// Pre-upstream buffered text/JSON/form/XML/multipart request body.
     pub const BODY: Self = Self(1 << 5);
+    /// Outbound HTTP response body (`950xxx` data-leakage inspection).
+    pub const RESPONSE_BODY: Self = Self(1 << 6);
+    /// Outbound HTTP response headers (`950xxx` header-leakage inspection).
+    pub const RESPONSE_HEADERS: Self = Self(1 << 7);
+
+    /// All outbound response surfaces.
+    pub const RESPONSE: Self = Self(Self::RESPONSE_BODY.0 | Self::RESPONSE_HEADERS.0);
 
     /// URI + Query + Body + Cookies (primary user-controlled parameter surfaces).
     pub const PARAMS: Self = Self(Self::URI.0 | Self::QUERY.0 | Self::COOKIES.0 | Self::BODY.0);
@@ -186,6 +197,21 @@ pub struct RequestInspectionInput<'a> {
     pub body_truncated: bool,
 }
 
+/// Borrowed HTTP response fields passed to [`CrsRuleSet::evaluate_response`].
+#[derive(Debug, Clone, Default)]
+pub struct ResponseInspectionInput<'a> {
+    /// Upstream HTTP status code (e.g. `200`, `500`).
+    pub status: u16,
+    /// Optional `Content-Type` header value.
+    pub content_type: Option<&'a str>,
+    /// Outbound `(header_name, header_value)` pairs.
+    pub headers: &'a [(&'a str, &'a str)],
+    /// Buffered outbound response body prefix.
+    pub body: Option<&'a [u8]>,
+    /// Whether `body` was truncated at the inspection limit.
+    pub body_truncated: bool,
+}
+
 /// Joins multiple HTTP `Cookie` header values (common in HTTP/2 per RFC 9113 §8.2.3) with `"; "`
 /// so CRS inspection and clearance verification inspect every cookie (`NGN-SEC-044`).
 #[must_use]
@@ -256,6 +282,7 @@ pub struct CrsRuleSet {
     paranoia_level: u8,
     ac: AhoCorasick,
     anchor_to_rules: Vec<Vec<usize>>,
+    always_eval_rules: Vec<usize>,
     rules: Vec<CompiledRule>,
     rule_catalog: Vec<(u32, RuleCategory, CrsSeverity)>,
     protocol: ProtocolFlags,
@@ -263,18 +290,64 @@ pub struct CrsRuleSet {
 
 impl CrsRuleSet {
     /// Compiles a [`CrsRuleSet`] for `ruleset` and `exclude_rules` (defaulting `crs_core` to
-    /// Paranoia Level `2` and `crs_strict` to Paranoia Level `4`).
+    /// Paranoia Level `2` and `crs_strict` to Paranoia Level `4`; for [`WafRuleset::Custom`], loads
+    /// external YAML/JSON/ModSecurity `SecRule` files when a file path is provided).
     pub fn compile(
         ruleset: &WafRuleset,
         exclude_rules: &[u32],
         custom_rules: &[CustomRuleSpec],
     ) -> Result<Self, WafError> {
-        let default_pl = match ruleset {
-            WafRuleset::CrsCore => 2,
-            WafRuleset::CrsStrict => 4,
-            WafRuleset::Custom(_) => 2,
-        };
-        Self::compile_with_paranoia(default_pl, exclude_rules, custom_rules)
+        Self::compile_with_ruleset_paranoia(ruleset, None, exclude_rules, custom_rules)
+    }
+
+    /// Compiles a [`CrsRuleSet`] for `ruleset` with an optional explicit `paranoia_level` (`1..=4`).
+    pub fn compile_with_ruleset_paranoia(
+        ruleset: &WafRuleset,
+        paranoia_level: Option<u8>,
+        exclude_rules: &[u32],
+        custom_rules: &[CustomRuleSpec],
+    ) -> Result<Self, WafError> {
+        match ruleset {
+            WafRuleset::CrsCore => Self::compile_internal(
+                paranoia_level.unwrap_or(2),
+                exclude_rules,
+                custom_rules,
+                false,
+            ),
+            WafRuleset::CrsStrict => Self::compile_internal(
+                paranoia_level.unwrap_or(4),
+                exclude_rules,
+                custom_rules,
+                false,
+            ),
+            WafRuleset::Custom(path_str) => {
+                let mut combined = Vec::new();
+                let mut file_pl: Option<u8> = None;
+                let trimmed = path_str.trim();
+                let should_load =
+                    !trimmed.is_empty() && (trimmed != "custom" || Path::new(trimmed).exists());
+                if should_load {
+                    let loaded = load_custom_ruleset_file(Path::new(trimmed))?;
+                    file_pl = loaded.paranoia_level;
+                    combined.extend(loaded.rules);
+                }
+                combined.extend_from_slice(custom_rules);
+                let pl = paranoia_level.or(file_pl).unwrap_or(2);
+                Self::compile_internal(pl, exclude_rules, &combined, true)
+            }
+        }
+    }
+
+    /// Loads and compiles an external YAML, JSON, or ModSecurity `SecRule` file on top of the
+    /// built-in CRS catalog.
+    pub fn from_custom_file(
+        path: &Path,
+        paranoia_level: Option<u8>,
+        exclude_rules: &[u32],
+    ) -> Result<Self, WafError> {
+        let loaded = load_custom_ruleset_file(path)?;
+        let pl = paranoia_level.or(loaded.paranoia_level).unwrap_or(2);
+        Self::compile_internal(pl, exclude_rules, &loaded.rules, true)
     }
 
     /// Compiles a [`CrsRuleSet`] at an explicit OWASP CRS `paranoia_level` (`1..=4`).
@@ -282,6 +355,15 @@ impl CrsRuleSet {
         paranoia_level: u8,
         exclude_rules: &[u32],
         custom_rules: &[CustomRuleSpec],
+    ) -> Result<Self, WafError> {
+        Self::compile_internal(paranoia_level, exclude_rules, custom_rules, false)
+    }
+
+    fn compile_internal(
+        paranoia_level: u8,
+        exclude_rules: &[u32],
+        custom_rules: &[CustomRuleSpec],
+        allow_anchorless_custom: bool,
     ) -> Result<Self, WafError> {
         let pl = paranoia_level.clamp(1, 4);
         let excluded: AHashSet<u32> = exclude_rules.iter().copied().collect();
@@ -312,12 +394,13 @@ impl CrsRuleSet {
         let mut rules = Vec::new();
         let mut unique_anchors: Vec<String> = Vec::new();
         let mut anchor_to_rules: Vec<Vec<usize>> = Vec::new();
+        let mut always_eval_rules: Vec<usize> = Vec::new();
 
         for spec in all_specs {
             if spec.paranoia_level > pl || excluded.contains(&spec.id) {
                 continue;
             }
-            if spec.anchors.is_empty() {
+            if spec.anchors.is_empty() && !allow_anchorless_custom {
                 return Err(WafError::InvalidRule {
                     rule_id: spec.id,
                     reason: "CRS rule requires at least one Aho-Corasick anchor".to_owned(),
@@ -340,6 +423,11 @@ impl CrsRuleSet {
                 targets: spec.targets,
                 regex,
             });
+
+            if spec.anchors.is_empty() {
+                always_eval_rules.push(rule_vec_idx);
+                continue;
+            }
 
             for raw_anchor in &spec.anchors {
                 let lower = raw_anchor.to_ascii_lowercase();
@@ -366,6 +454,7 @@ impl CrsRuleSet {
             paranoia_level: pl,
             ac,
             anchor_to_rules,
+            always_eval_rules,
             rules,
             rule_catalog,
             protocol,
@@ -387,6 +476,23 @@ impl CrsRuleSet {
     /// Evaluates `req` against all precompiled protocol and pattern rules in linear time.
     #[must_use]
     pub fn evaluate(&self, req: &RequestInspectionInput<'_>, threshold: u32) -> CrsEvaluation {
+        let header_ct = req
+            .extra_headers
+            .iter()
+            .find(|&&(k, _)| k.eq_ignore_ascii_case("content-type"))
+            .map(|&(_, v)| v);
+        self.evaluate_with_content_type(req, header_ct, threshold)
+    }
+
+    /// Evaluates `req` against all precompiled protocol and pattern rules using an explicit
+    /// `content_type` for structured MIME body token extraction (`JSON`, form, `multipart`, `XML`).
+    #[must_use]
+    pub fn evaluate_with_content_type(
+        &self,
+        req: &RequestInspectionInput<'_>,
+        content_type: Option<&str>,
+        threshold: u32,
+    ) -> CrsEvaluation {
         let mut state = ScanState::default();
 
         // 1. Structural O(1) / single-scan HTTP Protocol Enforcement (`920xxx`)
@@ -445,33 +551,72 @@ impl CrsRuleSet {
         if let Some(body_bytes) = req.body
             && !body_bytes.is_empty()
         {
-            let body_cow = String::from_utf8_lossy(body_bytes);
-            if looks_like_json_body(body_bytes) {
-                // JSON body (`NGN-SEC-044`): decode `\uXXXX` and `\/` escapes, and do NOT turn `+`
-                // into space (`plus_as_space = false`).
-                let json_decoded = decode_json_escapes(&body_cow);
-                self.scan_surface(
-                    json_decoded.as_ref(),
-                    RuleTargets::BODY,
-                    "body",
-                    false,
-                    &mut state,
-                );
-            } else {
-                // Form-urlencoded / multipart / XML / text body: apply `plus_as_space = true`,
-                // and if JSON-style `\u` or `\/` escapes appear (e.g. JSON part inside multipart
-                // or missing Content-Type), scan decoded escapes as well.
-                self.scan_surface(&body_cow, RuleTargets::BODY, "body", true, &mut state);
-                if body_cow.contains("\\u") || body_cow.contains("\\U") || body_cow.contains("\\/")
-                {
-                    let json_decoded = decode_json_escapes(&body_cow);
-                    self.scan_surface(
-                        json_decoded.as_ref(),
-                        RuleTargets::BODY,
-                        "body",
-                        false,
-                        &mut state,
-                    );
+            let parsed = extract_body_tokens(body_bytes, content_type);
+            match parsed.mime_kind {
+                BodyMimeKind::Json
+                | BodyMimeKind::FormUrlEncoded
+                | BodyMimeKind::MultipartFormData
+                | BodyMimeKind::Xml => {
+                    let plus_as_space = matches!(parsed.mime_kind, BodyMimeKind::FormUrlEncoded);
+                    for tok in &parsed.tokens {
+                        self.scan_surface(
+                            &tok.text,
+                            RuleTargets::BODY,
+                            "body",
+                            plus_as_space,
+                            &mut state,
+                        );
+                        if parsed.mime_kind != BodyMimeKind::Json
+                            && (tok.text.contains("\\u")
+                                || tok.text.contains("\\U")
+                                || tok.text.contains("\\/"))
+                        {
+                            let json_decoded = decode_json_escapes(&tok.text);
+                            self.scan_surface(
+                                json_decoded.as_ref(),
+                                RuleTargets::BODY,
+                                "body",
+                                false,
+                                &mut state,
+                            );
+                        }
+                    }
+                    if let Some(ref tail) = parsed.fallback_raw_tail {
+                        self.scan_surface(
+                            tail,
+                            RuleTargets::BODY,
+                            "body",
+                            plus_as_space,
+                            &mut state,
+                        );
+                        if tail.contains("\\u") || tail.contains("\\U") || tail.contains("\\/") {
+                            let json_decoded = decode_json_escapes(tail);
+                            self.scan_surface(
+                                json_decoded.as_ref(),
+                                RuleTargets::BODY,
+                                "body",
+                                false,
+                                &mut state,
+                            );
+                        }
+                    }
+                }
+                BodyMimeKind::PlainText => {
+                    let body_cow = String::from_utf8_lossy(body_bytes);
+                    self.scan_surface(&body_cow, RuleTargets::BODY, "body", true, &mut state);
+                    if body_cow.contains("\\u")
+                        || body_cow.contains("\\U")
+                        || body_cow.contains("\\/")
+                    {
+                        let json_decoded = decode_json_escapes(&body_cow);
+                        self.scan_surface(
+                            json_decoded.as_ref(),
+                            RuleTargets::BODY,
+                            "body",
+                            false,
+                            &mut state,
+                        );
+                    }
                 }
             }
         }
@@ -482,6 +627,57 @@ impl CrsRuleSet {
             threshold_exceeded: state.total_score >= threshold,
             matches: state.matches,
             body_truncated: req.body_truncated,
+        }
+    }
+
+    /// Evaluates outbound HTTP response headers and body against `950xxx` data-leakage rules
+    /// (`950100` SQL error leak, `950200` stack trace / PHP fatal leak, `950300` PEM private key leak).
+    #[must_use]
+    pub fn evaluate_response(
+        &self,
+        resp: &ResponseInspectionInput<'_>,
+        threshold: u32,
+    ) -> CrsEvaluation {
+        let mut state = ScanState::default();
+
+        for &(name, val) in resp.headers {
+            if !name.is_empty() {
+                self.scan_normalized_view(
+                    &name.to_ascii_lowercase(),
+                    RuleTargets::RESPONSE_HEADERS,
+                    "response_header_name",
+                    &mut state,
+                );
+            }
+            if !val.is_empty() {
+                self.scan_normalized_view(
+                    &val.to_ascii_lowercase(),
+                    RuleTargets::RESPONSE_HEADERS,
+                    "response_header",
+                    &mut state,
+                );
+            }
+        }
+
+        if let Some(body_bytes) = resp.body
+            && !body_bytes.is_empty()
+        {
+            let body_cow = String::from_utf8_lossy(body_bytes);
+            let normalized = normalize_response_body(&body_cow);
+            self.scan_normalized_view(
+                normalized.as_ref(),
+                RuleTargets::RESPONSE_BODY,
+                "response_body",
+                &mut state,
+            );
+        }
+
+        CrsEvaluation {
+            total_score: state.total_score,
+            threshold,
+            threshold_exceeded: state.total_score >= threshold,
+            matches: state.matches,
+            body_truncated: resp.body_truncated,
         }
     }
 
@@ -657,37 +853,53 @@ impl CrsRuleSet {
                 continue;
             };
             for &rule_idx in candidate_indices {
-                if is_rule_already_matched(
-                    rule_idx,
-                    state.matched_mask_lo,
-                    state.matched_overflow.as_ref(),
-                ) {
-                    continue;
-                }
-                let Some(rule) = self.rules.get(rule_idx) else {
-                    continue;
-                };
-                if !rule.targets.intersects(surface_target) {
-                    continue;
-                }
-                if rule.regex.is_match(view) {
-                    mark_rule_matched(
-                        rule_idx,
-                        &mut state.matched_mask_lo,
-                        &mut state.matched_overflow,
-                    );
-                    let score = rule.severity.score();
-                    state.total_score = state.total_score.saturating_add(score);
-                    state.matches.push(RuleMatch {
-                        rule_id: rule.id,
-                        dense_index: rule.dense_index,
-                        category: rule.category,
-                        severity: rule.severity,
-                        score,
-                        matched_surface: surface_name,
-                    });
-                }
+                self.eval_candidate_rule(rule_idx, view, surface_target, surface_name, state);
             }
+        }
+
+        for &rule_idx in &self.always_eval_rules {
+            self.eval_candidate_rule(rule_idx, view, surface_target, surface_name, state);
+        }
+    }
+
+    #[inline]
+    fn eval_candidate_rule(
+        &self,
+        rule_idx: usize,
+        view: &str,
+        surface_target: RuleTargets,
+        surface_name: &'static str,
+        state: &mut ScanState,
+    ) {
+        if is_rule_already_matched(
+            rule_idx,
+            state.matched_mask_lo,
+            state.matched_overflow.as_ref(),
+        ) {
+            return;
+        }
+        let Some(rule) = self.rules.get(rule_idx) else {
+            return;
+        };
+        if !rule.targets.intersects(surface_target) {
+            return;
+        }
+        if rule.regex.is_match(view) {
+            mark_rule_matched(
+                rule_idx,
+                &mut state.matched_mask_lo,
+                &mut state.matched_overflow,
+            );
+            let score = rule.severity.score();
+            state.total_score = state.total_score.saturating_add(score);
+            state.matches.push(RuleMatch {
+                rule_id: rule.id,
+                dense_index: rule.dense_index,
+                category: rule.category,
+                severity: rule.severity,
+                score,
+                matched_surface: surface_name,
+            });
         }
     }
 }
@@ -1053,12 +1265,33 @@ fn parse_hex4(bytes: &[u8], start: usize) -> Option<u16> {
 }
 
 #[inline]
-fn looks_like_json_body(body: &[u8]) -> bool {
-    let first_non_ws = body
-        .iter()
-        .copied()
-        .find(|b| !matches!(b, b' ' | b'\t' | b'\r' | b'\n'));
-    matches!(first_non_ws, Some(b'{' | b'[' | b'"'))
+fn normalize_response_body(raw: &str) -> Cow<'_, str> {
+    if !raw
+        .bytes()
+        .any(|b| b.is_ascii_uppercase() || matches!(b, b'\t' | b'\r' | b'\n' | 0x0b | 0x0c))
+    {
+        return Cow::Borrowed(raw);
+    }
+    let mut out = String::with_capacity(raw.len());
+    let mut prev_space = false;
+    for ch in raw.chars() {
+        if matches!(ch, ' ' | '\t' | '\r' | '\n' | '\x0b' | '\x0c') {
+            if !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else {
+            prev_space = false;
+            if ch.is_ascii() {
+                out.push(ch.to_ascii_lowercase());
+            } else {
+                for l in ch.to_lowercase() {
+                    out.push(l);
+                }
+            }
+        }
+    }
+    Cow::Owned(out)
 }
 
 fn url_decode_once(input: &str, plus_as_space: bool) -> Cow<'_, str> {
@@ -2148,9 +2381,989 @@ fn builtin_crs_specs() -> Vec<CustomRuleSpec> {
             anchors: str_vec(&["select ", "having ", "group by "]),
             pattern: r"(?i)\b(?:select\s+\S+\s+from\b|having\s+\d+\s*=|group\s+by\s+\d+)".to_owned(),
         },
+        // --------------------------------------------------------------------
+        // 950xxx: Outbound Response Data Leakage Inspection
+        // --------------------------------------------------------------------
+        CustomRuleSpec {
+            id: 950_100,
+            category: RuleCategory::DataLeak,
+            severity: CrsSeverity::Critical,
+            paranoia_level: 1,
+            targets: RuleTargets::RESPONSE_BODY,
+            description: "Outbound SQL error message data leakage".to_owned(),
+            anchors: str_vec(&[
+                "you have an error in your sql syntax",
+                "sqlstate[",
+                "pg_query(",
+                "mysql_fetch_",
+                "sqlite3::",
+                "ora-",
+                "unclosed quotation mark after the character string",
+                "odbc sql server driver",
+                "microsoft ole db provider for",
+                "psycopg2.",
+                "syntax error at or near",
+            ]),
+            pattern: r"(?i)(?:you have an error in your sql syntax|sqlstate\[[0-9a-z]{5}\]|pg_query\(|mysql_fetch_(?:array|assoc|row)|sqlite3::|ora-\d{5}:|unclosed quotation mark after the character string|odbc sql server driver|microsoft ole db provider for (?:sql server|odbc)|psycopg2\.(?:errors|programmingerror|operationalerror)|syntax error at or near)".to_owned(),
+        },
+        CustomRuleSpec {
+            id: 950_200,
+            category: RuleCategory::DataLeak,
+            severity: CrsSeverity::Critical,
+            paranoia_level: 1,
+            targets: RuleTargets::RESPONSE_BODY,
+            description: "Outbound application stack trace or PHP fatal error leakage".to_owned(),
+            anchors: str_vec(&[
+                "fatal error:",
+                "parse error:",
+                "traceback (most recent call last)",
+                "stack trace:",
+                "caused by:",
+                "at java.",
+                "at org.springframework.",
+                "system.nullreferenceexception",
+                " on line ",
+            ]),
+            pattern: r"(?i)(?:\bfatal error:\s+uncaught\b|\bparse error:\s+syntax error\b|\b(?:warning|fatal error|notice):[^\r\n]{0,160}\.php on line \d+|\btraceback \(most recent call last\):|\b(?:stack trace:|caused by:)\s*[a-z0-9_.$]+|\bat (?:java\.|javax\.|org\.springframework\.|sun\.)[a-z0-9_.$]+\([^)]+\.java:\d+\)|\bsystem\.(?:nullreference|invalidoperation|argument)exception\b)".to_owned(),
+        },
+        CustomRuleSpec {
+            id: 950_300,
+            category: RuleCategory::DataLeak,
+            severity: CrsSeverity::Critical,
+            paranoia_level: 1,
+            targets: RuleTargets::RESPONSE_BODY,
+            description: "Outbound PEM private key material leakage".to_owned(),
+            anchors: str_vec(&[
+                "-----begin rsa private key-----",
+                "-----begin ec private key-----",
+                "-----begin dsa private key-----",
+                "-----begin openssh private key-----",
+                "-----begin private key-----",
+                "-----begin encrypted private key-----",
+                "-----begin pgp private key block-----",
+            ]),
+            pattern: r"(?i)-----begin\s+(?:rsa|ec|dsa|openssh|pgp|encrypted)?\s*private\s+key(?:\s+block)?-----".to_owned(),
+        },
     ]
 }
 
 fn str_vec(items: &[&str]) -> Vec<String> {
     items.iter().map(|&s| s.to_owned()).collect()
+}
+
+// ============================================================================
+// Custom Ruleset Loader (YAML, JSON, and ModSecurity `SecRule`)
+// ============================================================================
+
+/// Supported external custom ruleset file formats.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CustomRulesetFormat {
+    /// Detect format automatically from file extension or content.
+    Auto,
+    /// YAML ruleset (`rules: [...]` or top-level sequence).
+    Yaml,
+    /// JSON ruleset (`{"rules": [...]}` or top-level array).
+    Json,
+    /// ModSecurity `SecRule VARIABLES "@rx PATTERN" "id:N,phase:1|2,deny|log,status:403,score:N"`.
+    ModSecurity,
+}
+
+/// Parsed custom ruleset payload returned by [`parse_custom_ruleset`] and [`load_custom_ruleset_file`].
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct LoadedCustomRuleset {
+    /// Optional ruleset-level paranoia level (`1..=4`).
+    pub paranoia_level: Option<u8>,
+    /// Compiled custom rule specifications.
+    pub rules: Vec<CustomRuleSpec>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum RulesetDoc {
+    List(Vec<YamlOrJsonRule>),
+    Object {
+        #[serde(default)]
+        paranoia_level: Option<u8>,
+        rules: Vec<YamlOrJsonRule>,
+    },
+}
+
+#[derive(Debug, Deserialize)]
+struct YamlOrJsonRule {
+    id: u32,
+    #[serde(default)]
+    category: Option<RuleCategory>,
+    #[serde(default)]
+    severity: Option<CrsSeverity>,
+    #[serde(default)]
+    score: Option<u32>,
+    #[serde(default)]
+    paranoia_level: Option<u8>,
+    #[serde(default)]
+    targets: Option<YamlTargets>,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    anchors: Vec<String>,
+    pattern: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum YamlTargets {
+    Mask(u8),
+    Single(String),
+    List(Vec<String>),
+}
+
+/// Loads and parses an external YAML, JSON, or ModSecurity `SecRule` custom ruleset file.
+pub fn load_custom_ruleset_file(path: &Path) -> Result<LoadedCustomRuleset, WafError> {
+    let content = std::fs::read_to_string(path).map_err(|e| {
+        WafError::Compilation(format!(
+            "failed to read custom WAF ruleset '{}': {e}",
+            path.display()
+        ))
+    })?;
+
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(str::to_ascii_lowercase);
+    let format = match ext.as_deref() {
+        Some("json") => CustomRulesetFormat::Json,
+        Some("yaml" | "yml") => CustomRulesetFormat::Yaml,
+        Some("conf" | "rules" | "secrules" | "modsec") => CustomRulesetFormat::ModSecurity,
+        _ => CustomRulesetFormat::Auto,
+    };
+
+    parse_custom_ruleset(&content, format)
+}
+
+/// Parses an external custom ruleset string in YAML, JSON, or ModSecurity `SecRule` syntax.
+pub fn parse_custom_ruleset(
+    content: &str,
+    format: CustomRulesetFormat,
+) -> Result<LoadedCustomRuleset, WafError> {
+    let resolved = match format {
+        CustomRulesetFormat::Auto => detect_ruleset_format(content),
+        other => other,
+    };
+
+    match resolved {
+        CustomRulesetFormat::Json => {
+            let doc: RulesetDoc = serde_json::from_str(content)
+                .map_err(|e| WafError::Compilation(format!("invalid JSON WAF ruleset: {e}")))?;
+            convert_ruleset_doc(doc)
+        }
+        CustomRulesetFormat::Yaml | CustomRulesetFormat::Auto => {
+            let doc: RulesetDoc = serde_yaml::from_str(content)
+                .map_err(|e| WafError::Compilation(format!("invalid YAML WAF ruleset: {e}")))?;
+            convert_ruleset_doc(doc)
+        }
+        CustomRulesetFormat::ModSecurity => {
+            let rules = parse_modsec_secrules(content)?;
+            Ok(LoadedCustomRuleset {
+                paranoia_level: None,
+                rules,
+            })
+        }
+    }
+}
+
+fn detect_ruleset_format(content: &str) -> CustomRulesetFormat {
+    let trimmed = content.trim_start();
+    if trimmed.starts_with('{') || trimmed.starts_with('[') {
+        return CustomRulesetFormat::Json;
+    }
+    for line in trimmed.lines() {
+        let l = line.trim_start();
+        if l.is_empty() || l.starts_with('#') {
+            continue;
+        }
+        if l.len() >= 7
+            && l.get(..7)
+                .is_some_and(|head| head.eq_ignore_ascii_case("secrule"))
+        {
+            return CustomRulesetFormat::ModSecurity;
+        }
+        break;
+    }
+    if trimmed.contains("SecRule ") || trimmed.contains("secrule ") {
+        return CustomRulesetFormat::ModSecurity;
+    }
+    CustomRulesetFormat::Yaml
+}
+
+fn convert_ruleset_doc(doc: RulesetDoc) -> Result<LoadedCustomRuleset, WafError> {
+    let (pl_opt, raw_rules) = match doc {
+        RulesetDoc::List(rules) => (None, rules),
+        RulesetDoc::Object {
+            paranoia_level,
+            rules,
+        } => (paranoia_level.map(|p| p.clamp(1, 4)), rules),
+    };
+
+    let mut rules = Vec::with_capacity(raw_rules.len());
+    for entry in raw_rules {
+        let severity = match entry.severity {
+            Some(sev) => sev,
+            None => score_to_severity(entry.score.unwrap_or(5)),
+        };
+        let targets = match entry.targets {
+            Some(YamlTargets::Mask(m)) => RuleTargets(m),
+            Some(YamlTargets::Single(ref s)) => parse_target_name(s).unwrap_or(RuleTargets::ALL),
+            Some(YamlTargets::List(ref items)) => {
+                let mut mask = RuleTargets(0);
+                for item in items {
+                    if let Some(t) = parse_target_name(item) {
+                        mask = mask.union(t);
+                    }
+                }
+                if mask.0 == 0 { RuleTargets::ALL } else { mask }
+            }
+            None => RuleTargets::ALL,
+        };
+        let anchors = if entry.anchors.is_empty() {
+            extract_regex_anchors(&entry.pattern)
+        } else {
+            entry.anchors
+        };
+
+        // Validate regex eagerly at parse time.
+        Regex::new(&entry.pattern).map_err(|e| WafError::InvalidRule {
+            rule_id: entry.id,
+            reason: e.to_string(),
+        })?;
+
+        rules.push(CustomRuleSpec {
+            id: entry.id,
+            category: entry.category.unwrap_or(RuleCategory::Custom),
+            severity,
+            paranoia_level: entry.paranoia_level.unwrap_or(1).clamp(1, 4),
+            targets,
+            description: entry
+                .description
+                .unwrap_or_else(|| format!("Custom rule {}", entry.id)),
+            anchors,
+            pattern: entry.pattern,
+        });
+    }
+
+    Ok(LoadedCustomRuleset {
+        paranoia_level: pl_opt,
+        rules,
+    })
+}
+
+#[inline]
+const fn score_to_severity(score: u32) -> CrsSeverity {
+    if score >= 5 {
+        CrsSeverity::Critical
+    } else if score == 4 {
+        CrsSeverity::Error
+    } else if score == 3 {
+        CrsSeverity::Warning
+    } else {
+        CrsSeverity::Notice
+    }
+}
+
+fn parse_target_name(raw: &str) -> Option<RuleTargets> {
+    let norm = raw.trim().to_ascii_uppercase();
+    match norm.as_str() {
+        "URI" | "REQUEST_URI" | "REQUEST_URI_RAW" => Some(RuleTargets::URI),
+        "QUERY" | "QUERY_STRING" | "ARGS_GET" | "ARGS_GET_NAMES" => Some(RuleTargets::QUERY),
+        "HEADERS" | "REQUEST_HEADERS" | "REQUEST_HEADERS_NAMES" => Some(RuleTargets::HEADERS),
+        "USER_AGENT" | "REQUEST_HEADERS:USER-AGENT" => Some(RuleTargets::USER_AGENT),
+        "COOKIES" | "REQUEST_COOKIES" | "REQUEST_COOKIES_NAMES" => Some(RuleTargets::COOKIES),
+        "BODY" | "REQUEST_BODY" | "ARGS_POST" | "ARGS_POST_NAMES" | "XML" => {
+            Some(RuleTargets::BODY)
+        }
+        "ARGS" | "ARGS_NAMES" => Some(RuleTargets::QUERY.union(RuleTargets::BODY)),
+        "PARAMS" => Some(RuleTargets::PARAMS),
+        "RESPONSE_BODY" => Some(RuleTargets::RESPONSE_BODY),
+        "RESPONSE_HEADERS" => Some(RuleTargets::RESPONSE_HEADERS),
+        "RESPONSE" => Some(RuleTargets::RESPONSE),
+        "ALL" => Some(RuleTargets::ALL),
+        _ => None,
+    }
+}
+
+/// Parses ModSecurity `SecRule` directives of the form:
+/// `SecRule VARIABLES "@rx PATTERN" "id:N,phase:1|2,deny|log,status:403,score:N"`
+pub fn parse_modsec_secrules(content: &str) -> Result<Vec<CustomRuleSpec>, WafError> {
+    let joined_lines = join_modsec_continuations(content);
+    let mut rules = Vec::new();
+
+    for raw_line in joined_lines {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let tokens = tokenize_modsec_line(line)?;
+        let Some(directive) = tokens.first() else {
+            continue;
+        };
+        if !directive.eq_ignore_ascii_case("SecRule") {
+            // Allow benign companion directives like `SecRuleEngine` or `SecAction` without
+            // failing rule compilation if present in exported ModSecurity files.
+            if directive.eq_ignore_ascii_case("SecRuleEngine")
+                || directive.eq_ignore_ascii_case("SecDefaultAction")
+            {
+                continue;
+            }
+            return Err(WafError::Compilation(format!(
+                "unsupported ModSecurity directive '{directive}'"
+            )));
+        }
+
+        let (Some(vars_tok), Some(op_tok)) = (tokens.get(1), tokens.get(2)) else {
+            return Err(WafError::InvalidRule {
+                rule_id: 0,
+                reason: "SecRule requires VARIABLES and OPERATOR arguments".to_owned(),
+            });
+        };
+        let actions_tok = tokens.get(3).map(String::as_str).unwrap_or("");
+
+        let actions = parse_modsec_actions(actions_tok)?;
+        let mut targets = parse_modsec_variables(vars_tok);
+        if targets.0 == 0 {
+            targets = match actions.phase {
+                Some(3) => RuleTargets::RESPONSE_HEADERS,
+                Some(4) => RuleTargets::RESPONSE_BODY,
+                _ => RuleTargets::ALL,
+            };
+        }
+
+        let (anchors, pattern) = compile_modsec_operator(op_tok, actions.id)?;
+        Regex::new(&pattern).map_err(|e| WafError::InvalidRule {
+            rule_id: actions.id,
+            reason: e.to_string(),
+        })?;
+
+        let severity = actions
+            .severity
+            .unwrap_or_else(|| score_to_severity(actions.score.unwrap_or(5)));
+
+        rules.push(CustomRuleSpec {
+            id: actions.id,
+            category: RuleCategory::Custom,
+            severity,
+            paranoia_level: actions.paranoia_level.unwrap_or(1).clamp(1, 4),
+            targets,
+            description: actions
+                .description
+                .unwrap_or_else(|| format!("ModSecurity custom rule {}", actions.id)),
+            anchors,
+            pattern,
+        });
+    }
+
+    Ok(rules)
+}
+
+fn join_modsec_continuations(content: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut current = String::new();
+    for raw_line in content.lines() {
+        let trimmed_end = raw_line.trim_end();
+        if let Some(without_slash) = trimmed_end.strip_suffix('\\') {
+            current.push_str(without_slash.trim_start());
+            current.push(' ');
+        } else if current.is_empty() {
+            out.push(raw_line.to_owned());
+        } else {
+            current.push_str(raw_line.trim_start());
+            out.push(std::mem::take(&mut current));
+        }
+    }
+    if !current.is_empty() {
+        out.push(current);
+    }
+    out
+}
+
+fn tokenize_modsec_line(line: &str) -> Result<Vec<String>, WafError> {
+    let mut tokens = Vec::new();
+    let bytes = line.as_bytes();
+    let mut i = 0_usize;
+
+    while let Some(&b) = bytes.get(i) {
+        if b.is_ascii_whitespace() {
+            i = i.saturating_add(1);
+            continue;
+        }
+        if b == b'#' {
+            break;
+        }
+        if b == b'"' || b == b'\'' {
+            let quote = b;
+            i = i.saturating_add(1);
+            let mut val = String::new();
+            let mut closed = false;
+            while let Some(&c) = bytes.get(i) {
+                if c == b'\\'
+                    && let Some(&next_c) = bytes.get(i.saturating_add(1))
+                    && (next_c == quote || next_c == b'\\')
+                {
+                    val.push(char::from(next_c));
+                    i = i.saturating_add(2);
+                    continue;
+                }
+                if c == quote {
+                    closed = true;
+                    i = i.saturating_add(1);
+                    break;
+                }
+                if let Some(rest) = line.get(i..)
+                    && let Some(ch) = rest.chars().next()
+                {
+                    val.push(ch);
+                    i = i.saturating_add(ch.len_utf8());
+                } else {
+                    break;
+                }
+            }
+            if !closed {
+                return Err(WafError::Compilation(
+                    "unclosed quote in SecRule directive".to_owned(),
+                ));
+            }
+            tokens.push(val);
+        } else {
+            let start = i;
+            while let Some(&c) = bytes.get(i) {
+                if c.is_ascii_whitespace() {
+                    break;
+                }
+                i = i.saturating_add(1);
+            }
+            if let Some(tok) = line.get(start..i) {
+                tokens.push(tok.to_owned());
+            }
+        }
+    }
+
+    Ok(tokens)
+}
+
+#[derive(Default)]
+struct ModsecActions {
+    id: u32,
+    phase: Option<u8>,
+    score: Option<u32>,
+    severity: Option<CrsSeverity>,
+    paranoia_level: Option<u8>,
+    description: Option<String>,
+}
+
+fn parse_modsec_actions(raw_actions: &str) -> Result<ModsecActions, WafError> {
+    let mut out = ModsecActions::default();
+    let mut has_id = false;
+
+    for item in split_modsec_actions(raw_actions) {
+        let trimmed = item.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let (key_raw, val_opt) = match trimmed.split_once(':') {
+            Some((k, v)) => (k.trim(), Some(strip_single_quotes(v.trim()))),
+            None => (trimmed, None),
+        };
+        let key = key_raw.to_ascii_lowercase();
+        match key.as_str() {
+            "id" => {
+                let id_str = val_opt.unwrap_or("");
+                let id = id_str.parse::<u32>().map_err(|_| WafError::InvalidRule {
+                    rule_id: 0,
+                    reason: format!("invalid SecRule id '{id_str}'"),
+                })?;
+                out.id = id;
+                has_id = true;
+            }
+            "phase" => {
+                let p_str = val_opt.unwrap_or("");
+                let phase = p_str.parse::<u8>().map_err(|_| WafError::InvalidRule {
+                    rule_id: out.id,
+                    reason: format!("invalid SecRule phase '{p_str}'"),
+                })?;
+                if !matches!(phase, 1..=4) {
+                    return Err(WafError::InvalidRule {
+                        rule_id: out.id,
+                        reason: format!("unsupported SecRule phase '{phase}'"),
+                    });
+                }
+                out.phase = Some(phase);
+            }
+            "status" => {
+                let st_str = val_opt.unwrap_or("");
+                let status = st_str.parse::<u16>().map_err(|_| WafError::InvalidRule {
+                    rule_id: out.id,
+                    reason: format!("invalid SecRule status '{st_str}'"),
+                })?;
+                if !(400..=599).contains(&status) {
+                    return Err(WafError::InvalidRule {
+                        rule_id: out.id,
+                        reason: format!("SecRule status '{status}' out of 400..=599 range"),
+                    });
+                }
+            }
+            "score" => {
+                let sc_str = val_opt.unwrap_or("");
+                let score = sc_str.parse::<u32>().map_err(|_| WafError::InvalidRule {
+                    rule_id: out.id,
+                    reason: format!("invalid SecRule score '{sc_str}'"),
+                })?;
+                out.score = Some(score);
+            }
+            "severity" => {
+                let sv = val_opt.unwrap_or("").to_ascii_lowercase();
+                out.severity = Some(match sv.as_str() {
+                    "critical" | "emergency" | "alert" | "5" => CrsSeverity::Critical,
+                    "error" | "4" => CrsSeverity::Error,
+                    "warning" | "3" => CrsSeverity::Warning,
+                    "notice" | "info" | "debug" | "2" | "1" => CrsSeverity::Notice,
+                    other => {
+                        return Err(WafError::InvalidRule {
+                            rule_id: out.id,
+                            reason: format!("unknown SecRule severity '{other}'"),
+                        });
+                    }
+                });
+            }
+            "paranoia_level" => {
+                let pl_str = val_opt.unwrap_or("");
+                let pl = pl_str.parse::<u8>().map_err(|_| WafError::InvalidRule {
+                    rule_id: out.id,
+                    reason: format!("invalid SecRule paranoia_level '{pl_str}'"),
+                })?;
+                out.paranoia_level = Some(pl.clamp(1, 4));
+            }
+            "tag" => {
+                if let Some(tag_val) = val_opt
+                    && let Some(pl_part) = tag_val.strip_prefix("paranoia-level/")
+                    && let Ok(pl) = pl_part.parse::<u8>()
+                {
+                    out.paranoia_level = Some(pl.clamp(1, 4));
+                }
+            }
+            "msg" => {
+                if let Some(msg) = val_opt {
+                    out.description = Some(msg.to_owned());
+                }
+            }
+            "deny" | "block" | "log" | "nolog" | "pass" | "drop" | "auditlog" | "noauditlog"
+            | "t" | "capture" | "multiMatch" | "multimatch" | "ver" | "rev" | "maturity"
+            | "accuracy" | "setvar" => {}
+            _ => {}
+        }
+    }
+
+    if !has_id {
+        return Err(WafError::InvalidRule {
+            rule_id: 0,
+            reason: "SecRule actions must include 'id:<number>'".to_owned(),
+        });
+    }
+
+    Ok(out)
+}
+
+fn split_modsec_actions(raw: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut start = 0_usize;
+    let mut in_single_quote = false;
+    let mut prev_backslash = false;
+
+    for (idx, ch) in raw.char_indices() {
+        if ch == '\'' && !prev_backslash {
+            in_single_quote = !in_single_quote;
+        } else if ch == ',' && !in_single_quote {
+            if let Some(seg) = raw.get(start..idx) {
+                parts.push(seg);
+            }
+            start = idx.saturating_add(1);
+        }
+        prev_backslash = ch == '\\' && !prev_backslash;
+    }
+    if let Some(tail) = raw.get(start..) {
+        parts.push(tail);
+    }
+    parts
+}
+
+fn strip_single_quotes(s: &str) -> &str {
+    s.strip_prefix('\'')
+        .and_then(|inner| inner.strip_suffix('\''))
+        .unwrap_or(s)
+}
+
+fn parse_modsec_variables(vars: &str) -> RuleTargets {
+    let mut mask = RuleTargets(0);
+    for raw_var in vars.split(['|', ',']) {
+        let var = raw_var.trim();
+        if var.is_empty() || var.starts_with('!') {
+            continue;
+        }
+        if let Some(t) = parse_target_name(var) {
+            mask = mask.union(t);
+        } else if let Some((prefix, _)) = var.split_once(':')
+            && let Some(t) = parse_target_name(prefix)
+        {
+            mask = mask.union(t);
+        }
+    }
+    mask
+}
+
+fn compile_modsec_operator(op: &str, _rule_id: u32) -> Result<(Vec<String>, String), WafError> {
+    let trimmed = op.trim();
+    if let Some(rest) = trimmed.strip_prefix("@rx ") {
+        let pat = rest.trim().to_owned();
+        let anchors = extract_regex_anchors(&pat);
+        return Ok((anchors, pat));
+    }
+    if let Some(rest) = trimmed.strip_prefix("@contains ") {
+        let lit = rest.trim();
+        return Ok((vec![lit.to_owned()], regex::escape(lit)));
+    }
+    if let Some(rest) = trimmed.strip_prefix("@streq ") {
+        let lit = rest.trim();
+        return Ok((vec![lit.to_owned()], format!("^{}$", regex::escape(lit))));
+    }
+    if let Some(rest) = trimmed.strip_prefix("@beginsWith ") {
+        let lit = rest.trim();
+        return Ok((vec![lit.to_owned()], format!("^{}", regex::escape(lit))));
+    }
+    if let Some(rest) = trimmed.strip_prefix("@endsWith ") {
+        let lit = rest.trim();
+        return Ok((vec![lit.to_owned()], format!("{}$", regex::escape(lit))));
+    }
+    if let Some(rest) = trimmed.strip_prefix("@pm ") {
+        let words: Vec<String> = rest.split_whitespace().map(str::to_owned).collect();
+        let escaped: Vec<String> = words.iter().map(|w| regex::escape(w)).collect();
+        let pat = format!("(?i)(?:{})", escaped.join("|"));
+        return Ok((words, pat));
+    }
+
+    // Default ModSecurity operator is `@rx`.
+    let pat = trimmed.to_owned();
+    let anchors = extract_regex_anchors(&pat);
+    Ok((anchors, pat))
+}
+
+/// Extracts literal Aho-Corasick pre-filter anchor(s) from a linear-time regex pattern.
+#[must_use]
+pub fn extract_regex_anchors(pattern: &str) -> Vec<String> {
+    let stripped = strip_leading_inline_flags(pattern);
+    if let Some(branches) = split_top_level_alternation(stripped)
+        && branches.len() > 1
+    {
+        let mut branch_anchors = Vec::new();
+        for branch in branches {
+            if let Some(best) = longest_literal_run(branch) {
+                branch_anchors.push(best);
+            } else {
+                // One alternation branch has no guaranteed literal -> cannot pre-filter all
+                // branches via Aho-Corasick safely; fall back to anchorless evaluation.
+                return Vec::new();
+            }
+        }
+        return branch_anchors;
+    }
+
+    match longest_literal_run(stripped) {
+        Some(best) => vec![best],
+        None => Vec::new(),
+    }
+}
+
+fn strip_leading_inline_flags(mut pat: &str) -> &str {
+    while let Some(rest) = pat.strip_prefix("(?") {
+        let Some(end) = rest.find(')') else {
+            break;
+        };
+        let flags = rest.get(..end).unwrap_or("");
+        if flags
+            .bytes()
+            .all(|b| matches!(b, b'i' | b'm' | b's' | b'x' | b'U' | b'-'))
+        {
+            pat = rest.get(end.saturating_add(1)..).unwrap_or("");
+        } else {
+            break;
+        }
+    }
+    pat
+}
+
+fn split_top_level_alternation(pat: &str) -> Option<Vec<&str>> {
+    let bytes = pat.as_bytes();
+    let mut branches = Vec::new();
+    let mut start = 0_usize;
+    let mut paren_depth = 0_usize;
+    let mut in_class = false;
+    let mut escaped = false;
+
+    for (idx, &b) in bytes.iter().enumerate() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if b == b'\\' {
+            escaped = true;
+            continue;
+        }
+        if in_class {
+            if b == b']' {
+                in_class = false;
+            }
+            continue;
+        }
+        match b {
+            b'[' => in_class = true,
+            b'(' => paren_depth = paren_depth.saturating_add(1),
+            b')' => paren_depth = paren_depth.saturating_sub(1),
+            b'|' if paren_depth == 0 => {
+                branches.push(pat.get(start..idx).unwrap_or(""));
+                start = idx.saturating_add(1);
+            }
+            _ => {}
+        }
+    }
+    if start > 0 {
+        branches.push(pat.get(start..).unwrap_or(""));
+        Some(branches)
+    } else {
+        None
+    }
+}
+
+fn longest_literal_run(pat: &str) -> Option<String> {
+    let bytes = pat.as_bytes();
+    let mut i = 0_usize;
+    let mut paren_depth = 0_usize;
+    let mut alt_at_depth = false;
+    let mut best = String::new();
+    let mut current = String::new();
+
+    while let Some(&b) = bytes.get(i) {
+        if b == b'[' {
+            commit_run(&mut best, &mut current);
+            i = skip_char_class(bytes, i);
+            continue;
+        }
+        if b == b'(' {
+            commit_run(&mut best, &mut current);
+            paren_depth = paren_depth.saturating_add(1);
+            // Skip `(?:`, `(?i)`, etc. prefix bytes without treating them as literals.
+            if bytes.get(i.saturating_add(1)) == Some(&b'?') {
+                if bytes.get(i.saturating_add(2)) == Some(&b':') {
+                    i = i.saturating_add(3);
+                    continue;
+                }
+                if let Some(rel_close) = bytes
+                    .get(i..)
+                    .and_then(|s| s.iter().position(|&c| c == b')'))
+                {
+                    let inner = pat.get(i + 2..i + rel_close).unwrap_or("");
+                    if inner
+                        .bytes()
+                        .all(|c| matches!(c, b'i' | b'm' | b's' | b'x' | b'U' | b'-'))
+                    {
+                        paren_depth = paren_depth.saturating_sub(1);
+                        i = i.saturating_add(rel_close).saturating_add(1);
+                        continue;
+                    }
+                }
+            }
+            i = i.saturating_add(1);
+            continue;
+        }
+        if b == b')' {
+            commit_run(&mut best, &mut current);
+            paren_depth = paren_depth.saturating_sub(1);
+            if paren_depth == 0 {
+                alt_at_depth = false;
+            }
+            i = i.saturating_add(1);
+            continue;
+        }
+        if b == b'|' {
+            commit_run(&mut best, &mut current);
+            alt_at_depth = true;
+            i = i.saturating_add(1);
+            continue;
+        }
+        if matches!(b, b'^' | b'$' | b'.') {
+            commit_run(&mut best, &mut current);
+            i = i.saturating_add(1);
+            continue;
+        }
+        if matches!(b, b'*' | b'?') {
+            // Previous literal char was optional: drop it!
+            let _ = current.pop();
+            commit_run(&mut best, &mut current);
+            i = i.saturating_add(1);
+            continue;
+        }
+        if b == b'+' {
+            // Previous literal char occurs >= 1 times, but subsequent chars break the run.
+            commit_run(&mut best, &mut current);
+            i = i.saturating_add(1);
+            continue;
+        }
+        if b == b'{' {
+            let allows_zero = bytes.get(i.saturating_add(1)).is_some_and(|&c| c == b'0');
+            if allows_zero {
+                let _ = current.pop();
+            }
+            commit_run(&mut best, &mut current);
+            if let Some(rel_close) = bytes
+                .get(i..)
+                .and_then(|s| s.iter().position(|&c| c == b'}'))
+            {
+                i = i.saturating_add(rel_close).saturating_add(1);
+            } else {
+                i = i.saturating_add(1);
+            }
+            continue;
+        }
+
+        if alt_at_depth && paren_depth > 0 {
+            i = i.saturating_add(1);
+            continue;
+        }
+
+        if b == b'\\' {
+            if let Some(&esc) = bytes.get(i.saturating_add(1)) {
+                if matches!(
+                    esc,
+                    b'.' | b'/'
+                        | b'-'
+                        | b'+'
+                        | b'?'
+                        | b'('
+                        | b')'
+                        | b'['
+                        | b']'
+                        | b'{'
+                        | b'}'
+                        | b'|'
+                        | b'\\'
+                        | b'*'
+                        | b'^'
+                        | b'$'
+                        | b':'
+                        | b'='
+                        | b'\''
+                        | b'"'
+                ) {
+                    current.push(char::from(esc));
+                    i = i.saturating_add(2);
+                    continue;
+                }
+            }
+            commit_run(&mut best, &mut current);
+            i = i.saturating_add(2);
+            continue;
+        }
+
+        if paren_depth > 0 && is_group_with_alternation(bytes, i, paren_depth) {
+            commit_run(&mut best, &mut current);
+            i = i.saturating_add(1);
+            continue;
+        }
+
+        if let Some(rest) = pat.get(i..)
+            && let Some(ch) = rest.chars().next()
+        {
+            current.push(ch);
+            i = i.saturating_add(ch.len_utf8());
+        } else {
+            break;
+        }
+    }
+
+    commit_run(&mut best, &mut current);
+    if best.len() >= 2 || (best.len() == 1 && !best.starts_with('/')) {
+        Some(best)
+    } else {
+        None
+    }
+}
+
+fn commit_run(best: &mut String, current: &mut String) {
+    if current.len() > best.len() {
+        *best = std::mem::take(current);
+    } else {
+        current.clear();
+    }
+}
+
+fn skip_char_class(bytes: &[u8], mut i: usize) -> usize {
+    i = i.saturating_add(1);
+    if bytes.get(i) == Some(&b'^') {
+        i = i.saturating_add(1);
+    }
+    if bytes.get(i) == Some(&b']') {
+        i = i.saturating_add(1);
+    }
+    let mut escaped = false;
+    while let Some(&b) = bytes.get(i) {
+        if escaped {
+            escaped = false;
+            i = i.saturating_add(1);
+            continue;
+        }
+        if b == b'\\' {
+            escaped = true;
+            i = i.saturating_add(1);
+            continue;
+        }
+        i = i.saturating_add(1);
+        if b == b']' {
+            break;
+        }
+    }
+    i
+}
+
+fn is_group_with_alternation(bytes: &[u8], pos: usize, target_depth: usize) -> bool {
+    let mut depth = target_depth;
+    let mut idx = pos;
+    let mut escaped = false;
+    let mut in_class = false;
+    while let Some(&b) = bytes.get(idx) {
+        if escaped {
+            escaped = false;
+            idx = idx.saturating_add(1);
+            continue;
+        }
+        if b == b'\\' {
+            escaped = true;
+            idx = idx.saturating_add(1);
+            continue;
+        }
+        if in_class {
+            if b == b']' {
+                in_class = false;
+            }
+            idx = idx.saturating_add(1);
+            continue;
+        }
+        match b {
+            b'[' => in_class = true,
+            b'(' => depth = depth.saturating_add(1),
+            b')' => {
+                if depth == target_depth {
+                    return false;
+                }
+                depth = depth.saturating_sub(1);
+            }
+            b'|' if depth == target_depth => return true,
+            _ => {}
+        }
+        idx = idx.saturating_add(1);
+    }
+    false
 }
