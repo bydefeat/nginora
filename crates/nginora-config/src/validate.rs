@@ -9,11 +9,14 @@ use crate::include::MAX_MERGED_BLOCK_DEPTH;
 use crate::lower::{LocationCheckMeta, ValidationMeta};
 use crate::units::{
     extract_listen_port, extract_var_references, is_loopback_listen_addr, normalize_listen_addr,
-    parse_cidr_or_ip, parse_proxy_pass_target, validate_upstream_peer_addr,
+    parse_cidr_or_ip, parse_proxy_pass_target, validate_grpc_pass_target, validate_so_keepalive,
+    validate_upstream_peer_addr,
 };
 use crate::{
-    AccessRule, AcmeChallenge, Diagnostic, DiagnosticCode, IfBlockConfig, IfCondition,
-    LocationConfig, LocationModifier, NginoraConfig, RewriteRule, WafConfig, WorkerProcesses,
+    AccessRule, AcmeChallenge, AuthHmacConfig, AuthJwtConfig, ClusterConfig, CompressionExtConfig,
+    Diagnostic, DiagnosticCode, IfBlockConfig, IfCondition, LocationConfig, LocationModifier,
+    NginoraConfig, ProxyCookieFlagRule, ProxyCookieRewriteRule, ProxyRedirectRule, RewriteRule,
+    StreamConfig, UpstreamConfig, WafConfig, WafLocationConfig, WasmFilterConfig, WorkerProcesses,
 };
 
 /// Runs all cross-cutting semantic validations and lint checks over a lowered [`NginoraConfig`].
@@ -398,6 +401,36 @@ fn check_acme_requirements(
         return;
     };
 
+    if acme.eab_kid.is_some() != acme.eab_hmac_key.is_some() {
+        diagnostics.push(Diagnostic::error(
+            DiagnosticCode::E0103,
+            "ACME External Account Binding requires both 'eab_kid' and 'eab_hmac_key'",
+            meta.acme_span,
+            None,
+        ));
+    }
+    if let Some(url) = &acme.dns_webhook_url
+        && !url.starts_with("http://")
+        && !url.starts_with("https://")
+    {
+        diagnostics.push(Diagnostic::error(
+            DiagnosticCode::E0103,
+            format!("invalid ACME dns_webhook_url '{url}': expected 'http://' or 'https://'"),
+            meta.acme_span,
+            None,
+        ));
+    }
+    if matches!(&acme.challenge, AcmeChallenge::Dns01 { provider } if provider == "webhook")
+        && acme.dns_webhook_url.is_none()
+    {
+        diagnostics.push(Diagnostic::error(
+            DiagnosticCode::E0103,
+            "ACME 'dns_provider webhook' requires 'dns_webhook_url' to be set",
+            meta.acme_span,
+            None,
+        ));
+    }
+
     if acme.challenge == AcmeChallenge::Http01
         && (!config.http.servers.is_empty() || !meta.server_acme_spans.is_empty())
     {
@@ -508,6 +541,19 @@ fn check_zone_references(
             diagnostics.push(Diagnostic::error(
                 DiagnosticCode::E0103,
                 format!("proxy_cache references undeclared cache_zone '{zone}'"),
+                Some(*span),
+                Some(format!(
+                    "declare 'cache_zone {zone} {{ memory_size 64m; }}' or 'proxy_cache_path ... keys_zone={zone}:10m;' in http"
+                )),
+            ));
+        }
+    }
+
+    for (zone, span) in &meta.fastcgi_cache_refs {
+        if !config.http.cache_zones.contains_key(zone) {
+            diagnostics.push(Diagnostic::error(
+                DiagnosticCode::E0103,
+                format!("fastcgi_cache references undeclared cache_zone '{zone}'"),
                 Some(*span),
                 Some(format!(
                     "declare 'cache_zone {zone} {{ memory_size 64m; }}' or 'proxy_cache_path ... keys_zone={zone}:10m;' in http"
@@ -823,6 +869,29 @@ pub(crate) fn validate_ir_full(config: &NginoraConfig) -> Vec<Diagnostic> {
     if let Some(waf) = &http.waf {
         validate_waf_ir(waf, &mut diagnostics);
     }
+    validate_compression_ext_ir(&http.compression_ext, &mut diagnostics);
+    if http.proxy_cache_min_uses == 0 {
+        diagnostics.push(Diagnostic::error(
+            DiagnosticCode::E0103,
+            "http.proxy_cache_min_uses must be >= 1",
+            None,
+            None,
+        ));
+    }
+    validate_proxy_redirect_rules_ir(&http.proxy_redirect_rules, &mut diagnostics);
+    validate_proxy_cookie_ir(
+        &http.proxy_cookie_domains,
+        &http.proxy_cookie_paths,
+        &http.proxy_cookie_flags,
+        &mut diagnostics,
+    );
+    validate_waf_location_ir(&http.waf_location, &mut diagnostics);
+    validate_auth_and_wasm_ir(
+        http.auth_jwt.as_ref(),
+        http.auth_hmac.as_ref(),
+        &http.wasm_filters,
+        &mut diagnostics,
+    );
 
     for m in &http.maps {
         validate_var_ident_ir(&m.target, "map", &mut diagnostics);
@@ -905,41 +974,13 @@ pub(crate) fn validate_ir_full(config: &NginoraConfig) -> Vec<Diagnostic> {
         }
     }
 
-    for (up_name, up) in &http.upstreams {
-        if up.servers.is_empty() {
-            diagnostics.push(Diagnostic::error(
-                DiagnosticCode::E0103,
-                format!("upstream '{up_name}' must declare at least one 'server'"),
-                None,
-                None,
-            ));
-        }
-        for srv in &up.servers {
-            if let Err(msg) = validate_upstream_peer_addr(&srv.addr) {
-                diagnostics.push(Diagnostic::error(DiagnosticCode::E0103, msg, None, None));
-            }
-            if srv.weight == 0 {
-                diagnostics.push(Diagnostic::error(
-                    DiagnosticCode::E0103,
-                    format!(
-                        "upstream '{up_name}' server '{}' weight must be >= 1",
-                        srv.addr
-                    ),
-                    None,
-                    None,
-                ));
-            }
-        }
-        if let Some(hc) = &up.health_check
-            && (hc.rise == 0 || hc.fall == 0)
-        {
-            diagnostics.push(Diagnostic::error(
-                DiagnosticCode::E0103,
-                format!("upstream '{up_name}' health_check rise and fall must be >= 1"),
-                None,
-                None,
-            ));
-        }
+    validate_upstream_map(&http.upstreams, &mut diagnostics);
+
+    if let Some(stream) = &config.stream {
+        validate_stream_ir(stream, &mut diagnostics);
+    }
+    if let Some(cluster) = &config.cluster {
+        validate_cluster_ir(cluster, &mut diagnostics);
     }
 
     for srv in &http.servers {
@@ -985,6 +1026,11 @@ pub(crate) fn validate_ir_full(config: &NginoraConfig) -> Vec<Diagnostic> {
                     None,
                     None,
                 ));
+            }
+            if let Some(sk) = &l.so_keepalive
+                && let Err(msg) = validate_so_keepalive(sk)
+            {
+                diagnostics.push(Diagnostic::error(DiagnosticCode::E0103, msg, None, None));
             }
         }
 
@@ -1054,6 +1100,29 @@ pub(crate) fn validate_ir_full(config: &NginoraConfig) -> Vec<Diagnostic> {
         if let Some(waf) = &srv.waf {
             validate_waf_ir(waf, &mut diagnostics);
         }
+        validate_compression_ext_ir(&srv.compression_ext, &mut diagnostics);
+        if srv.proxy_cache_min_uses == 0 {
+            diagnostics.push(Diagnostic::error(
+                DiagnosticCode::E0103,
+                "server.proxy_cache_min_uses must be >= 1",
+                None,
+                None,
+            ));
+        }
+        validate_proxy_redirect_rules_ir(&srv.proxy_redirect_rules, &mut diagnostics);
+        validate_proxy_cookie_ir(
+            &srv.proxy_cookie_domains,
+            &srv.proxy_cookie_paths,
+            &srv.proxy_cookie_flags,
+            &mut diagnostics,
+        );
+        validate_waf_location_ir(&srv.waf_location, &mut diagnostics);
+        validate_auth_and_wasm_ir(
+            srv.auth_jwt.as_ref(),
+            srv.auth_hmac.as_ref(),
+            &srv.wasm_filters,
+            &mut diagnostics,
+        );
 
         // Iteratively traverse locations & nested_locations bounded by MAX_MERGED_BLOCK_DEPTH
         let mut stack: Vec<(&[LocationConfig], bool, usize)> = vec![(&srv.locations, false, 0)];
@@ -1184,15 +1253,9 @@ fn validate_single_location_ir(
     }
 
     if let Some(gp) = &loc.grpc_pass
-        && !gp.starts_with("grpc://")
-        && !gp.starts_with("grpcs://")
+        && let Err(msg) = validate_grpc_pass_target(gp)
     {
-        diagnostics.push(Diagnostic::error(
-            DiagnosticCode::E0103,
-            format!("invalid grpc_pass target '{gp}': must start with 'grpc://' or 'grpcs://'"),
-            None,
-            None,
-        ));
+        diagnostics.push(Diagnostic::error(DiagnosticCode::E0103, msg, None, None));
     }
 
     if let Some(fcgi) = &loc.fastcgi {
@@ -1207,6 +1270,9 @@ fn validate_single_location_ir(
         if let Some(split_pat) = &fcgi.split_path_info {
             validate_regex_ir(split_pat, false, "fastcgi_split_path_info", diagnostics);
         }
+    }
+    if let Some(zone) = &loc.fastcgi_ext.cache {
+        meta.fastcgi_cache_refs.push((zone.clone(), dummy_span));
     }
 
     if let Some(zone) = &loc.proxy_cache {
@@ -1298,6 +1364,29 @@ fn validate_single_location_ir(
     if let Some(waf) = &loc.waf {
         validate_waf_ir(waf, diagnostics);
     }
+    validate_compression_ext_ir(&loc.compression_ext, diagnostics);
+    if loc.proxy_cache_min_uses == 0 {
+        diagnostics.push(Diagnostic::error(
+            DiagnosticCode::E0103,
+            "location.proxy_cache_min_uses must be >= 1",
+            None,
+            None,
+        ));
+    }
+    validate_proxy_redirect_rules_ir(&loc.proxy_redirect_rules, diagnostics);
+    validate_proxy_cookie_ir(
+        &loc.proxy_cookie_domains,
+        &loc.proxy_cookie_paths,
+        &loc.proxy_cookie_flags,
+        diagnostics,
+    );
+    validate_waf_location_ir(&loc.waf_location, diagnostics);
+    validate_auth_and_wasm_ir(
+        loc.auth_jwt.as_ref(),
+        loc.auth_hmac.as_ref(),
+        &loc.wasm_filters,
+        diagnostics,
+    );
 }
 
 fn validate_access_rules_ir(rules: &[AccessRule], diagnostics: &mut Vec<Diagnostic>) {
@@ -1443,6 +1532,273 @@ fn validate_regex_ir(
         diagnostics.push(Diagnostic::error(
             DiagnosticCode::E0103,
             format!("invalid regular expression '{pattern}' in '{directive}': {err}"),
+            None,
+            None,
+        ));
+    }
+}
+
+fn validate_upstream_map(
+    upstreams: &BTreeMap<String, UpstreamConfig>,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    for (up_name, up) in upstreams {
+        if up.servers.is_empty() {
+            diagnostics.push(Diagnostic::error(
+                DiagnosticCode::E0103,
+                format!("upstream '{up_name}' must declare at least one 'server'"),
+                None,
+                None,
+            ));
+        }
+        for srv in &up.servers {
+            if let Err(msg) = validate_upstream_peer_addr(&srv.addr) {
+                diagnostics.push(Diagnostic::error(DiagnosticCode::E0103, msg, None, None));
+            }
+            if srv.weight == 0 {
+                diagnostics.push(Diagnostic::error(
+                    DiagnosticCode::E0103,
+                    format!(
+                        "upstream '{up_name}' server '{}' weight must be >= 1",
+                        srv.addr
+                    ),
+                    None,
+                    None,
+                ));
+            }
+        }
+        if let Some(hc) = &up.health_check
+            && (hc.rise == 0 || hc.fall == 0)
+        {
+            diagnostics.push(Diagnostic::error(
+                DiagnosticCode::E0103,
+                format!("upstream '{up_name}' health_check rise and fall must be >= 1"),
+                None,
+                None,
+            ));
+        }
+    }
+}
+
+fn validate_compression_ext_ir(ext: &CompressionExtConfig, diagnostics: &mut Vec<Diagnostic>) {
+    if !(1..=11).contains(&ext.brotli_comp_level) {
+        diagnostics.push(Diagnostic::error(
+            DiagnosticCode::E0103,
+            format!(
+                "invalid brotli_comp_level '{}': expected 1..=11",
+                ext.brotli_comp_level
+            ),
+            None,
+            None,
+        ));
+    }
+    if !(1..=21).contains(&ext.zstd_comp_level) {
+        diagnostics.push(Diagnostic::error(
+            DiagnosticCode::E0103,
+            format!(
+                "invalid zstd_comp_level '{}': expected 1..=21",
+                ext.zstd_comp_level
+            ),
+            None,
+            None,
+        ));
+    }
+}
+
+fn validate_proxy_redirect_rules_ir(
+    rules: &[ProxyRedirectRule],
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    for rule in rules {
+        if let ProxyRedirectRule::Regex {
+            pattern,
+            case_insensitive,
+            ..
+        } = rule
+        {
+            validate_regex_ir(pattern, *case_insensitive, "proxy_redirect", diagnostics);
+        }
+    }
+}
+
+fn validate_proxy_cookie_ir(
+    domains: &[ProxyCookieRewriteRule],
+    paths: &[ProxyCookieRewriteRule],
+    flags: &[ProxyCookieFlagRule],
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    for rule in domains {
+        if rule.is_regex {
+            validate_regex_ir(
+                &rule.pattern,
+                rule.case_insensitive,
+                "proxy_cookie_domain",
+                diagnostics,
+            );
+        }
+    }
+    for rule in paths {
+        if rule.is_regex {
+            validate_regex_ir(
+                &rule.pattern,
+                rule.case_insensitive,
+                "proxy_cookie_path",
+                diagnostics,
+            );
+        }
+    }
+    for rule in flags {
+        if rule.is_regex {
+            validate_regex_ir(
+                &rule.cookie,
+                rule.case_insensitive,
+                "proxy_cookie_flags",
+                diagnostics,
+            );
+        }
+    }
+}
+
+fn validate_waf_location_ir(waf_loc: &WafLocationConfig, diagnostics: &mut Vec<Diagnostic>) {
+    if !(1..=4).contains(&waf_loc.paranoia_level) {
+        diagnostics.push(Diagnostic::error(
+            DiagnosticCode::E0103,
+            format!(
+                "invalid WAF paranoia_level '{}': expected 1..=4",
+                waf_loc.paranoia_level
+            ),
+            None,
+            None,
+        ));
+    }
+    if waf_loc.flood_threshold_rps == Some(0) {
+        diagnostics.push(Diagnostic::error(
+            DiagnosticCode::E0103,
+            "WAF flood_threshold_rps must be >= 1",
+            None,
+            None,
+        ));
+    }
+    for code in waf_loc
+        .allow_countries
+        .iter()
+        .chain(waf_loc.deny_countries.iter())
+    {
+        if code.len() != 2 || !code.bytes().all(|b| b.is_ascii_alphabetic()) {
+            diagnostics.push(Diagnostic::error(
+                DiagnosticCode::E0103,
+                format!("invalid ISO 3166-1 alpha-2 country code '{code}'"),
+                None,
+                None,
+            ));
+        }
+    }
+    for asn in waf_loc.allow_asns.iter().chain(waf_loc.deny_asns.iter()) {
+        if *asn == 0 {
+            diagnostics.push(Diagnostic::error(
+                DiagnosticCode::E0103,
+                "ASN number must be >= 1",
+                None,
+                None,
+            ));
+        }
+    }
+}
+
+fn validate_auth_and_wasm_ir(
+    jwt: Option<&AuthJwtConfig>,
+    hmac: Option<&AuthHmacConfig>,
+    wasm_filters: &[WasmFilterConfig],
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    if let Some(j) = jwt
+        && let Some(uri) = &j.jwks_uri
+        && !uri.starts_with("http://")
+        && !uri.starts_with("https://")
+    {
+        diagnostics.push(Diagnostic::error(
+            DiagnosticCode::E0103,
+            format!("invalid auth_jwt_jwks_uri '{uri}': expected 'http://' or 'https://'"),
+            None,
+            None,
+        ));
+    }
+    if let Some(h) = hmac
+        && let Some(alg) = &h.alg
+        && !matches!(
+            alg.to_ascii_lowercase().as_str(),
+            "sha256" | "sha384" | "sha512" | "hmac-sha256" | "hmac-sha384" | "hmac-sha512"
+        )
+    {
+        diagnostics.push(Diagnostic::error(
+            DiagnosticCode::E0103,
+            format!("invalid auth_hmac_alg '{alg}'"),
+            None,
+            None,
+        ));
+    }
+    for wf in wasm_filters {
+        if wf.path.trim().is_empty() {
+            diagnostics.push(Diagnostic::error(
+                DiagnosticCode::E0103,
+                "wasm_filter path cannot be empty",
+                None,
+                None,
+            ));
+        }
+        if let Some(cfg) = &wf.config
+            && let Err(err) = serde_json::from_str::<serde_json::Value>(cfg)
+        {
+            diagnostics.push(Diagnostic::error(
+                DiagnosticCode::E0103,
+                format!(
+                    "invalid JSON in wasm_filter config for '{}': {err}",
+                    wf.path
+                ),
+                None,
+                None,
+            ));
+        }
+    }
+}
+
+fn validate_stream_ir(stream: &StreamConfig, diagnostics: &mut Vec<Diagnostic>) {
+    validate_upstream_map(&stream.upstreams, diagnostics);
+    for srv in &stream.servers {
+        for l in &srv.listens {
+            if let Err(msg) = normalize_listen_addr(&l.addr) {
+                diagnostics.push(Diagnostic::error(DiagnosticCode::E0103, msg, None, None));
+            }
+        }
+        if let Some(pp) = &srv.proxy_pass
+            && pp.trim().is_empty()
+        {
+            diagnostics.push(Diagnostic::error(
+                DiagnosticCode::E0103,
+                "stream server proxy_pass cannot be empty",
+                None,
+                None,
+            ));
+        }
+        validate_access_rules_ir(&srv.access_rules, diagnostics);
+    }
+}
+
+fn validate_cluster_ir(cluster: &ClusterConfig, diagnostics: &mut Vec<Diagnostic>) {
+    for node in &cluster.nodes {
+        if !node.starts_with("http://") && !node.starts_with("https://") {
+            diagnostics.push(Diagnostic::error(
+                DiagnosticCode::E0103,
+                format!("invalid cluster node URL '{node}': expected 'http://' or 'https://'"),
+                None,
+                None,
+            ));
+        }
+    }
+    if cluster.sync_interval.millis == 0 {
+        diagnostics.push(Diagnostic::error(
+            DiagnosticCode::E0103,
+            "cluster.sync_interval must be > 0",
             None,
             None,
         ));
