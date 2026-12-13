@@ -287,13 +287,19 @@ impl LocationRouter {
     /// Performs **0 heap allocations** for exact, prefix, `^~`, and non-capturing `RegexSet` matches.
     #[must_use]
     pub fn match_location_fast(&self, uri: &str) -> Option<FastLocationMatch> {
-        self.match_scope_fast(&self.root, uri)
+        self.resolve_scope_fast(&self.root, uri)
+            .map(|res| match res {
+                ScopeResolutionFast::Final(m) | ScopeResolutionFast::PrefixFallback(m) => m,
+            })
     }
 
     /// Full location lookup returning [`LocationMatch`] with regex captures and `matchit` params.
     #[must_use]
     pub fn match_location(&self, uri: &str) -> Option<LocationMatch> {
-        self.match_scope_full(&self.root, uri)
+        self.resolve_scope_full(&self.root, uri)
+            .map(|res| match res {
+                ScopeResolutionFull::Final(m) | ScopeResolutionFull::PrefixFallback(m) => m,
+            })
     }
 
     /// Looks up a named internal location (`location @fallback`) by name (with or without `@`).
@@ -313,28 +319,55 @@ impl LocationRouter {
         })
     }
 
-    fn match_scope_fast(&self, scope: &LocationScope, uri: &str) -> Option<FastLocationMatch> {
+    fn resolve_scope_fast(&self, scope: &LocationScope, uri: &str) -> Option<ScopeResolutionFast> {
         // Step 1: Exact match (`=`) -> stop immediately.
         if let Some(&id) = scope.exact.get(uri) {
-            return Some(FastLocationMatch {
+            return Some(ScopeResolutionFast::Final(FastLocationMatch {
                 location_id: id,
                 tier: LocationMatchTier::Exact,
                 needs_param_extraction: false,
-            });
+            }));
         }
 
         // Step 2: Longest prefix match (`/` and `^~`).
         let best_prefix = scope.prefix_trie.longest_prefix(uri.as_bytes());
+        let mut prefix_fallback: Option<FastLocationMatch> = None;
 
-        // Step 3: Preferential prefix short-circuit (`^~`) -> skip regex & matchit!
         if let Some(pref) = best_prefix {
+            // Step 3: Preferential prefix short-circuit (`^~`) -> skip regex & matchit!
             if pref.preferential {
                 let candidate = FastLocationMatch {
                     location_id: pref.location_id,
                     tier: LocationMatchTier::PreferentialPrefix,
                     needs_param_extraction: false,
                 };
-                return Some(self.descend_nested_fast(scope, candidate, uri));
+                return Some(ScopeResolutionFast::Final(
+                    self.descend_nested_fast(scope, candidate, uri),
+                ));
+            }
+
+            // Non-`^~` prefix: if it has nested child locations, evaluate the nested scope FIRST
+            // (so nested exact / `^~` / `~matchit` / regex children win before current-scope
+            // regexes, matching Nginx `ngx_http_core_find_location`).
+            let parent_candidate = FastLocationMatch {
+                location_id: pref.location_id,
+                tier: LocationMatchTier::Prefix,
+                needs_param_extraction: false,
+            };
+            if let Some(child_scope) = scope.nested.get(&pref.location_id) {
+                match self.resolve_scope_fast(child_scope, uri) {
+                    Some(ScopeResolutionFast::Final(m)) => {
+                        return Some(ScopeResolutionFast::Final(m));
+                    }
+                    Some(ScopeResolutionFast::PrefixFallback(m)) => {
+                        prefix_fallback = Some(m);
+                    }
+                    None => {
+                        prefix_fallback = Some(parent_candidate);
+                    }
+                }
+            } else {
+                prefix_fallback = Some(parent_candidate);
             }
         }
 
@@ -348,7 +381,9 @@ impl LocationRouter {
                     tier: LocationMatchTier::Matchit,
                     needs_param_extraction: has_params,
                 };
-                return Some(self.descend_nested_fast(scope, candidate, uri));
+                return Some(ScopeResolutionFast::Final(
+                    self.descend_nested_fast(scope, candidate, uri),
+                ));
             }
         }
 
@@ -361,19 +396,15 @@ impl LocationRouter {
                         tier: LocationMatchTier::Regex,
                         needs_param_extraction: compiled.has_captures,
                     };
-                    return Some(self.descend_nested_fast(scope, candidate, uri));
+                    return Some(ScopeResolutionFast::Final(
+                        self.descend_nested_fast(scope, candidate, uri),
+                    ));
                 }
             }
         }
 
-        // Step 5: Fallback to longest standard prefix match.
-        let pref = best_prefix?;
-        let candidate = FastLocationMatch {
-            location_id: pref.location_id,
-            tier: LocationMatchTier::Prefix,
-            needs_param_extraction: false,
-        };
-        Some(self.descend_nested_fast(scope, candidate, uri))
+        // Step 5: Fallback to deepest matched standard prefix.
+        prefix_fallback.map(ScopeResolutionFast::PrefixFallback)
     }
 
     fn descend_nested_fast(
@@ -383,28 +414,55 @@ impl LocationRouter {
         uri: &str,
     ) -> FastLocationMatch {
         if let Some(child_scope) = scope.nested.get(&parent_match.location_id) {
-            if let Some(child_match) = self.match_scope_fast(child_scope, uri) {
-                return child_match;
+            if let Some(res) = self.resolve_scope_fast(child_scope, uri) {
+                return match res {
+                    ScopeResolutionFast::Final(m) | ScopeResolutionFast::PrefixFallback(m) => m,
+                };
             }
         }
         parent_match
     }
 
-    fn match_scope_full(&self, scope: &LocationScope, uri: &str) -> Option<LocationMatch> {
+    fn resolve_scope_full(&self, scope: &LocationScope, uri: &str) -> Option<ScopeResolutionFull> {
         // Step 1: Exact match (`=`).
         if let Some(&id) = scope.exact.get(uri) {
-            return self.build_plain_match(id, LocationMatchTier::Exact);
+            return self
+                .build_plain_match(id, LocationMatchTier::Exact)
+                .map(ScopeResolutionFull::Final);
         }
 
         // Step 2: Longest prefix match.
         let best_prefix = scope.prefix_trie.longest_prefix(uri.as_bytes());
+        let mut prefix_fallback: Option<LocationMatch> = None;
 
-        // Step 3: Preferential prefix short-circuit (`^~`).
         if let Some(pref) = best_prefix {
+            // Step 3: Preferential prefix short-circuit (`^~`).
             if pref.preferential {
                 let candidate = self
                     .build_plain_match(pref.location_id, LocationMatchTier::PreferentialPrefix)?;
-                return Some(self.descend_nested_full(scope, candidate, uri));
+                return Some(ScopeResolutionFull::Final(
+                    self.descend_nested_full(scope, candidate, uri),
+                ));
+            }
+
+            // Non-`^~` prefix: evaluate nested scope before current-scope regex/`~matchit`
+            // (matching Nginx `ngx_http_core_find_location`).
+            let parent_candidate =
+                self.build_plain_match(pref.location_id, LocationMatchTier::Prefix)?;
+            if let Some(child_scope) = scope.nested.get(&pref.location_id) {
+                match self.resolve_scope_full(child_scope, uri) {
+                    Some(ScopeResolutionFull::Final(m)) => {
+                        return Some(ScopeResolutionFull::Final(m));
+                    }
+                    Some(ScopeResolutionFull::PrefixFallback(m)) => {
+                        prefix_fallback = Some(m);
+                    }
+                    None => {
+                        prefix_fallback = Some(parent_candidate);
+                    }
+                }
+            } else {
+                prefix_fallback = Some(parent_candidate);
             }
         }
 
@@ -426,7 +484,9 @@ impl LocationRouter {
                     named_captures: SmallVec::new(),
                     route_params,
                 };
-                return Some(self.descend_nested_full(scope, candidate, uri));
+                return Some(ScopeResolutionFull::Final(
+                    self.descend_nested_full(scope, candidate, uri),
+                ));
             }
         }
 
@@ -459,15 +519,15 @@ impl LocationRouter {
                         named_captures,
                         route_params: SmallVec::new(),
                     };
-                    return Some(self.descend_nested_full(scope, candidate, uri));
+                    return Some(ScopeResolutionFull::Final(
+                        self.descend_nested_full(scope, candidate, uri),
+                    ));
                 }
             }
         }
 
         // Step 5: Prefix fallback.
-        let pref = best_prefix?;
-        let candidate = self.build_plain_match(pref.location_id, LocationMatchTier::Prefix)?;
-        Some(self.descend_nested_full(scope, candidate, uri))
+        prefix_fallback.map(ScopeResolutionFull::PrefixFallback)
     }
 
     fn descend_nested_full(
@@ -477,8 +537,10 @@ impl LocationRouter {
         uri: &str,
     ) -> LocationMatch {
         if let Some(child_scope) = scope.nested.get(&parent_match.location_id) {
-            if let Some(child_match) = self.match_scope_full(child_scope, uri) {
-                return child_match;
+            if let Some(res) = self.resolve_scope_full(child_scope, uri) {
+                return match res {
+                    ScopeResolutionFull::Final(m) | ScopeResolutionFull::PrefixFallback(m) => m,
+                };
             }
         }
         parent_match
@@ -496,6 +558,18 @@ impl LocationRouter {
             route_params: SmallVec::new(),
         })
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScopeResolutionFast {
+    Final(FastLocationMatch),
+    PrefixFallback(FastLocationMatch),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ScopeResolutionFull {
+    Final(LocationMatch),
+    PrefixFallback(LocationMatch),
 }
 
 fn compile_scope(
