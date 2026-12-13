@@ -480,6 +480,43 @@ async fn sec_002_008_036_037_054_tls_mtls_alpn01_coalescing_keymatch_and_permiss
         );
     }
 
+    // 1b.2 TLS 1.2-only client (EVEN WITH valid client cert AND active ALPN challenge on `api.example.com`)
+    //      MUST fail TLS handshake against `ssl_protocols TLSv1.3;` (`NGN-SEC-002` OpenSSL 3 pre-version check)!
+    for send_alpn in [true, false] {
+        let (c_std, s_std) = StdUnixStream::pair()?;
+        s_std.set_nonblocking(true)?;
+        c_std.set_nonblocking(false)?;
+        let s_async = TokioUnixStream::from_std(s_std)?;
+        let acc = Arc::clone(&acceptor);
+        let cb = Arc::clone(&callbacks);
+        let srv_handle =
+            tokio::spawn(async move { handshake_with_callback(&acc, s_async, cb.as_ref()).await });
+        let c_cert_clone = client_cert_pem.clone();
+        let c_key_clone = client_key_pem.clone();
+        let tls12_res = tokio::task::spawn_blocking(move || {
+            let mut conn_b = SslConnector::builder(SslMethod::tls()).map_err(|e| e.to_string())?;
+            conn_b.set_verify(SslVerifyMode::NONE);
+            let _ = conn_b.set_max_proto_version(Some(openssl::ssl::SslVersion::TLS1_2));
+            if send_alpn {
+                let _ = conn_b.set_alpn_protos(b"\x08http/1.1");
+            }
+            let x509 = openssl::x509::X509::from_pem(&c_cert_clone).map_err(|e| e.to_string())?;
+            let pkey = openssl::pkey::PKey::private_key_from_pem(&c_key_clone)
+                .map_err(|e| e.to_string())?;
+            let _ = conn_b.set_certificate(&x509);
+            let _ = conn_b.set_private_key(&pkey);
+            conn_b
+                .build()
+                .connect("api.example.com", c_std)
+                .map_err(|e| e.to_string())
+        })
+        .await?;
+        assert!(
+            tls12_res.is_err() || srv_handle.await?.is_err(),
+            "TLS 1.2 client MUST fail handshake against ssl_protocols TLSv1.3 (send_alpn={send_alpn})"
+        );
+    }
+
     // 1c. Exclusive `ALPN: ["acme-tls/1"]` receives ephemeral challenge cert (without client cert!),
     //     while mixed `ALPN: ["acme-tls/1", "http/1.1"]` is rejected with fatal alert!
     let acme_ssl_digest = {

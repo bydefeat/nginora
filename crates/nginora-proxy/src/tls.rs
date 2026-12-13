@@ -1154,6 +1154,18 @@ fn apply_openssl_cert_and_policy(
 ) {
     use openssl::ssl::{SslVerifyMode, SslVersion};
 
+    // Post-version-selection enforcement: reject if the negotiated TLS version is disallowed by
+    // `cert.ssl_policy` (covers no-SNI handshakes and non-ACME TLS 1.2 attempts during active
+    // `acme-tls/1` challenges; legitimate TLS 1.2 `acme-tls/1` validators attach `alpn_cert` in
+    // `alpn_select_callback`).
+    let negotiated = ssl.version_str();
+    if (negotiated == "TLSv1.2" && !cert.ssl_policy.allow_tls12)
+        || (negotiated == "TLSv1.3" && !cert.ssl_policy.allow_tls13)
+        || !matches!(negotiated, "TLSv1.2" | "TLSv1.3")
+    {
+        return;
+    }
+
     if let Err(err) = pingora_openssl::ext::ssl_use_certificate(ssl, &cert.leaf) {
         tracing::warn!(error = %err, "failed to attach leaf certificate in SNI callback");
         return;
@@ -1427,7 +1439,7 @@ pub fn configure_tls_acceptor_builder(
     listener_key: Option<String>,
     enable_h2: bool,
 ) -> pingora_error::Result<()> {
-    use openssl::ssl::{AlpnError, SslVerifyMode, SslVersion};
+    use openssl::ssl::{AlpnError, NameType, SniError, SslVerifyMode, SslVersion};
     use pingora_error::{ErrorType, OrErr};
 
     // Secure default: TLS 1.2 minimum floor (`docs/SECURITY.md` §3).
@@ -1438,9 +1450,65 @@ pub fn configure_tls_acceptor_builder(
             "failed to set TLS 1.2 min version",
         )?;
 
+    // NGN-SEC-002: OpenSSL 3 runs `servername_callback` inside `tls_early_post_process_client_hello`
+    // *before* `ssl_choose_server_version` (whereas `SSL_CTX_set_cert_cb` runs *after* version
+    // selection). Configure per-vhost `min_proto_version` / `max_proto_version` and cipher suites
+    // here so `ssl_protocols TLSv1.3;` rejects TLS 1.2 clients during version negotiation!
+    let sni_cert_store = Arc::clone(&cert_store);
+    let sni_listener_key = listener_key.clone();
+    builder.set_servername_callback(move |ssl, _alert| {
+        let store = sni_cert_store.load();
+        let sni = ssl.servername(NameType::HOST_NAME);
+        let has_alpn_challenge = sni.is_some_and(|h| store.resolve_alpn_challenge(h).is_some());
+
+        let Some(cert) = store.resolve_sni_for_listener(sni_listener_key.as_deref(), sni) else {
+            return if has_alpn_challenge {
+                Ok(())
+            } else {
+                Err(SniError::ALERT_FATAL)
+            };
+        };
+
+        if has_alpn_challenge {
+            // Keep TLS 1.2..=1.3 open until `alpn_select_callback` inspects whether the client
+            // exclusively negotiated `acme-tls/1`; non-ACME connections re-verify `ssl_policy` below!
+            let _ = ssl.set_min_proto_version(Some(SslVersion::TLS1_2));
+            let _ = ssl.set_max_proto_version(Some(SslVersion::TLS1_3));
+        } else {
+            let min_ver = if cert.ssl_policy.allow_tls12 {
+                SslVersion::TLS1_2
+            } else {
+                SslVersion::TLS1_3
+            };
+            let max_ver = if cert.ssl_policy.allow_tls13 {
+                SslVersion::TLS1_3
+            } else {
+                SslVersion::TLS1_2
+            };
+            if ssl.set_min_proto_version(Some(min_ver)).is_err()
+                || ssl.set_max_proto_version(Some(max_ver)).is_err()
+            {
+                return Err(SniError::ALERT_FATAL);
+            }
+        }
+
+        if let Some(ref c12) = cert.ssl_policy.tls12_cipher_list
+            && ssl.set_cipher_list(c12).is_err()
+        {
+            return Err(SniError::ALERT_FATAL);
+        }
+        if let Some(ref c13) = cert.ssl_policy.tls13_ciphersuites
+            && ssl.set_ciphersuites(c13).is_err()
+        {
+            return Err(SniError::ALERT_FATAL);
+        }
+
+        Ok(())
+    });
+
     builder.set_alpn_select_callback(move |ssl, client_wire| {
         let store = cert_store.load();
-        let sni = ssl.servername(openssl::ssl::NameType::HOST_NAME);
+        let sni = ssl.servername(NameType::HOST_NAME);
 
         // NGN-SEC-008: If ClientHello offers `acme-tls/1`, enforce RFC 8737 §3 exclusive ALPN
         // negotiation and attach the ephemeral `acme-tls/1` certificate ONLY here!
@@ -1462,11 +1530,19 @@ pub fn configure_tls_acceptor_builder(
             return Err(AlpnError::ALERT_FATAL);
         }
 
-        // Non-ACME handshake: ensure a production certificate exists for this SNI (and attach any
-        // deferred intermediates if an active ALPN challenge existed concurrently for `sni`).
+        // Non-ACME handshake: ensure a production certificate exists for this SNI, enforce its
+        // `ssl_protocols` policy even if an `alpn_challenge` kept TLS 1.2 open during `servername_callback`
+        // or if SNI was omitted, and attach any deferred intermediates!
         let Some(prod_cert) = store.resolve_sni_for_listener(listener_key.as_deref(), sni) else {
             return Err(AlpnError::ALERT_FATAL);
         };
+        let negotiated_ver = ssl.version_str();
+        if (negotiated_ver == "TLSv1.2" && !prod_cert.ssl_policy.allow_tls12)
+            || (negotiated_ver == "TLSv1.3" && !prod_cert.ssl_policy.allow_tls13)
+            || !matches!(negotiated_ver, "TLSv1.2" | "TLSv1.3")
+        {
+            return Err(AlpnError::ALERT_FATAL);
+        }
         if sni.is_some_and(|h| store.resolve_alpn_challenge(h).is_some()) {
             for inter in &prod_cert.intermediates {
                 let _ = pingora_openssl::ext::ssl_add_chain_cert(ssl, inter);
