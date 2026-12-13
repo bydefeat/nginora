@@ -16,6 +16,7 @@ use rcgen::{
     BasicConstraints, CertificateParams, DistinguishedName, DnType, IsCa, KeyPair,
     PKCS_ECDSA_P256_SHA256,
 };
+use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
 
 use crate::challenge::{Alpn01ChallengeMap, Http01ChallengeMap};
@@ -44,6 +45,8 @@ pub struct InstantAcmeClient {
     custom_ca_root_pem: Option<PathBuf>,
     retry_policy: RetryPolicy,
     cached_account: ArcSwap<Option<(String, Account)>>,
+    /// Control-Plane singleflight guard preventing concurrent account registrations from racing (`NGN-SEC-064`).
+    account_init_lock: tokio::sync::Mutex<()>,
 }
 
 impl std::fmt::Debug for InstantAcmeClient {
@@ -89,6 +92,7 @@ impl InstantAcmeClient {
                 .backoff(2.0)
                 .timeout(Duration::from_secs(90)),
             cached_account: ArcSwap::from_pointee(None),
+            account_init_lock: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -115,7 +119,11 @@ impl InstantAcmeClient {
     }
 
     /// Restores the persisted `account.json` credentials (`0600`) or registers a new ACME account
-    /// with the configured directory URL and persists it atomically.
+    /// when `account.json` does not exist yet.
+    ///
+    /// Serialized via an async singleflight mutex (`NGN-SEC-064`): when `account.json` exists on
+    /// disk, any deserialization or transient CA `from_credentials` failure is propagated strictly
+    /// so persisted account credentials are NEVER overwritten.
     pub async fn get_or_create_account(&self, config: &AcmeConfig) -> Result<Account, AcmeError> {
         if config.directory.trim().is_empty() {
             return Err(AcmeError::Config(
@@ -129,15 +137,21 @@ impl InstantAcmeClient {
             return Ok(account.clone());
         }
 
-        if let Some(saved_json) = self.persistence.load_account_json().await?
-            && let Ok(creds) = serde_json::from_str::<AccountCredentials>(saved_json.expose())
+        let _singleflight = self.account_init_lock.lock().await;
+
+        if let Some((cached_dir, account)) = self.cached_account.load().as_ref()
+            && cached_dir == &config.directory
         {
+            return Ok(account.clone());
+        }
+
+        if let Some(saved_json) = self.persistence.load_account_json().await? {
+            let creds: AccountCredentials = serde_json::from_str(saved_json.expose())?;
             let builder = self.build_account_builder()?;
-            if let Ok(restored) = builder.from_credentials(creds).await {
-                self.cached_account
-                    .store(Arc::new(Some((config.directory.clone(), restored.clone()))));
-                return Ok(restored);
-            }
+            let restored = builder.from_credentials(creds).await?;
+            self.cached_account
+                .store(Arc::new(Some((config.directory.clone(), restored.clone()))));
+            return Ok(restored);
         }
 
         let mailto = if config.email.trim().is_empty() {
@@ -583,114 +597,10 @@ pub fn sign_mock_certificate_chain(
     )
 }
 
-/// Pure-Rust FIPS 180-4 SHA-256 implementation using checked slice access (zero `buf[i]` indexing)
-/// for deterministic offline challenge digest computation.
+/// Computes a 32-byte SHA-256 digest via RustCrypto `sha2::Sha256` (`NGN-SEC-072`).
 #[must_use]
 pub fn sha256_pure(data: &[u8]) -> [u8; 32] {
-    const K: [u32; 64] = [
-        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
-        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
-        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
-        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
-        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
-        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
-        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
-        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
-        0xc67178f2,
-    ];
-
-    let mut h0: u32 = 0x6a09e667;
-    let mut h1: u32 = 0xbb67ae85;
-    let mut h2: u32 = 0x3c6ef372;
-    let mut h3: u32 = 0xa54ff53a;
-    let mut h4: u32 = 0x510e527f;
-    let mut h5: u32 = 0x9b05688c;
-    let mut h6: u32 = 0x1f83d9ab;
-    let mut h7: u32 = 0x5be0cd19;
-
-    let bit_len = (data.len() as u64).wrapping_mul(8);
-    let mut padded = Vec::with_capacity(data.len() + 72);
-    padded.extend_from_slice(data);
-    padded.push(0x80);
-    while (padded.len() % 64) != 56 {
-        padded.push(0x00);
-    }
-    padded.extend_from_slice(&bit_len.to_be_bytes());
-
-    for block in padded.chunks_exact(64) {
-        let mut w = [0u32; 64];
-        for (i, word_bytes) in block.chunks_exact(4).enumerate() {
-            let b0 = word_bytes.first().copied().unwrap_or(0);
-            let b1 = word_bytes.get(1).copied().unwrap_or(0);
-            let b2 = word_bytes.get(2).copied().unwrap_or(0);
-            let b3 = word_bytes.get(3).copied().unwrap_or(0);
-            if let Some(slot) = w.get_mut(i) {
-                *slot = u32::from_be_bytes([b0, b1, b2, b3]);
-            }
-        }
-        for i in 16..64 {
-            let w15 = w.get(i - 15).copied().unwrap_or(0);
-            let w2 = w.get(i - 2).copied().unwrap_or(0);
-            let w16 = w.get(i - 16).copied().unwrap_or(0);
-            let w7 = w.get(i - 7).copied().unwrap_or(0);
-            let s0 = w15.rotate_right(7) ^ w15.rotate_right(18) ^ (w15 >> 3);
-            let s1 = w2.rotate_right(17) ^ w2.rotate_right(19) ^ (w2 >> 10);
-            let next = w16.wrapping_add(s0).wrapping_add(w7).wrapping_add(s1);
-            if let Some(slot) = w.get_mut(i) {
-                *slot = next;
-            }
-        }
-
-        let mut a = h0;
-        let mut b = h1;
-        let mut c = h2;
-        let mut d = h3;
-        let mut e = h4;
-        let mut f = h5;
-        let mut g = h6;
-        let mut h = h7;
-
-        for (&ki, &wi) in K.iter().zip(w.iter()) {
-            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-            let ch = (e & f) ^ ((!e) & g);
-            let temp1 = h
-                .wrapping_add(s1)
-                .wrapping_add(ch)
-                .wrapping_add(ki)
-                .wrapping_add(wi);
-            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-            let maj = (a & b) ^ (a & c) ^ (b & c);
-            let temp2 = s0.wrapping_add(maj);
-
-            h = g;
-            g = f;
-            f = e;
-            e = d.wrapping_add(temp1);
-            d = c;
-            c = b;
-            b = a;
-            a = temp1.wrapping_add(temp2);
-        }
-
-        h0 = h0.wrapping_add(a);
-        h1 = h1.wrapping_add(b);
-        h2 = h2.wrapping_add(c);
-        h3 = h3.wrapping_add(d);
-        h4 = h4.wrapping_add(e);
-        h5 = h5.wrapping_add(f);
-        h6 = h6.wrapping_add(g);
-        h7 = h7.wrapping_add(h);
-    }
-
-    let mut out = [0u8; 32];
-    for (idx, word) in [h0, h1, h2, h3, h4, h5, h6, h7].into_iter().enumerate() {
-        let start = idx * 4;
-        if let Some(dest) = out.get_mut(start..start + 4) {
-            dest.copy_from_slice(&word.to_be_bytes());
-        }
-    }
-    out
+    Sha256::digest(data).into()
 }
 
 /// Encodes `bytes` using RFC 4648 base64url without padding (`=`), matching ACME DNS-01 encoding.

@@ -34,12 +34,14 @@ pub use client::{
 pub use dns::{
     BoxFuture, CloudflareDnsProvider, Dns01Provider, DnsHttpRequest, DnsHttpResponse,
     DnsHttpTransport, InMemoryDns01Provider, Route53DnsProvider, WebhookDnsPayload,
-    WebhookDnsProvider, dns01_record_fqdn,
+    WebhookDnsProvider, dns01_record_fqdn, escape_xml_text, validate_acme_record_fqdn,
+    validate_dns_provider_https_url, validate_dns_provider_id, validate_dns01_txt_value,
 };
 pub use error::AcmeError;
 pub use manager::{
     AcmeCertRegistry, AcmeManager, AcmeManagerBuilder, AcmeMetricsSnapshot, CertStoreUpdateSink,
-    FnCertUpdateSink, extract_acme_domain_groups, validate_acme_config,
+    DEFAULT_MANUAL_RENEW_COOLDOWN, FnCertUpdateSink, extract_acme_domain_groups,
+    validate_acme_config,
 };
 pub use nginora_config::{AcmeChallenge, AcmeConfig};
 pub use scheduler::{RenewalBackoff, RenewalConfig, RenewalHandle, RenewalScheduler};

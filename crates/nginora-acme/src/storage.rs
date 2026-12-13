@@ -1,25 +1,34 @@
 //! Atomic `0700` / `0600` certificate and ACME account persistence (`CertPersistence`).
 //!
 //! All disk I/O runs exclusively inside `tokio::task::spawn_blocking` so Pingora and Tokio
-//! async worker threads are never blocked. Private keys and ACME account credentials are wrapped
-//! in [`SecretString`] and rejected on load if group/world-accessible (`mode & 0o077 != 0`).
+//! async worker threads are never blocked. Hardened with `symlink_metadata`, `O_NOFOLLOW`,
+//! open-FD permission verification, and kernel advisory `Flock` + `(dev, ino)` lease locking
+//! (`NGN-SEC-070`).
 
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use nginora_config::SecretString;
+#[cfg(unix)]
+use nix::fcntl::{Flock, FlockArg, OFlag};
 use serde::{Deserialize, Serialize};
 
 use crate::challenge::normalize_sni_domain;
 use crate::error::AcmeError;
 use crate::x509::parse_leaf_cert_metadata_from_pem;
 
-/// Monotonic counter ensuring unique `.tmp.<pid>.<seq>` filenames during concurrent atomic writes.
+/// Monotonic counter ensuring unique `.tmp.<pid>.<seq>.<nanos>` filenames during concurrent atomic writes.
 static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Upper bound (`4 MiB`) on individual PEM / JSON files read from ACME storage.
+const MAX_STORAGE_FILE_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Maximum retry attempts when opening & `flock`-verifying `(dev, ino)` on `.renewal.lock`.
+const MAX_FLOCK_OPEN_RETRIES: usize = 4;
 
 /// On-disk metadata stored alongside `fullchain.pem` and `privkey.pem` at
 /// `certs/<domain>/meta.json` (`0600`).
@@ -309,16 +318,16 @@ impl CertPersistence {
         .await
     }
 
-    /// Loads `<root>/account.json` if it exists, rejecting group/world-accessible permissions
-    /// (`mode & 0o077 != 0`).
+    /// Loads `<root>/account.json` if it exists, rejecting symlinks (`NGN-SEC-070`) and
+    /// group/world-accessible permissions (`mode & 0o077 != 0`).
     pub async fn load_account_json(&self) -> Result<Option<SecretString>, AcmeError> {
         let path = self.account_path();
         run_blocking(move || {
-            if !path.exists() {
+            let Some(_meta) = reject_if_symlink(&path)? else {
                 return Ok(None);
-            }
+            };
             verify_secret_file_mode_0600(&path)?;
-            let content = fs::read_to_string(&path).map_err(|e| AcmeError::io(&path, e))?;
+            let content = read_regular_file_nofollow(&path, true)?;
             Ok(Some(SecretString::new(content)))
         })
         .await
@@ -350,8 +359,8 @@ impl CertPersistence {
         .await
     }
 
-    /// Loads a persisted certificate bundle for `primary_domain` if present on disk, verifying
-    /// `0600` permissions on `privkey.pem`.
+    /// Loads a persisted certificate bundle for `primary_domain` if present on disk, rejecting
+    /// symlinks (`NGN-SEC-070`) and verifying `0600` permissions on `privkey.pem`.
     pub async fn load_certificate(
         &self,
         primary_domain: &str,
@@ -361,19 +370,39 @@ impl CertPersistence {
         run_blocking(move || load_cert_from_dir_sync(&cert_dir, Some(&fallback_domain))).await
     }
 
-    /// Scans `<root>/certs/*` on `spawn_blocking` and loads all persisted certificate bundles.
+    /// Scans `<root>/certs/*` on `spawn_blocking` and loads all persisted certificate bundles,
+    /// rejecting any planted symlinks inside `<root>` or `<root>/certs` (`NGN-SEC-070`).
     pub async fn load_all_certificates(&self) -> Result<Vec<IssuedCertificate>, AcmeError> {
+        let root = self.root.clone();
         let certs_root = self.root.join("certs");
         run_blocking(move || {
-            if !certs_root.exists() {
+            if reject_if_symlink(&root)?.is_none() {
                 return Ok(Vec::new());
             }
+            let Some(certs_meta) = reject_if_symlink(&certs_root)? else {
+                return Ok(Vec::new());
+            };
+            if !certs_meta.is_dir() {
+                return Err(AcmeError::io(
+                    &certs_root,
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "`certs` path is not a directory",
+                    ),
+                ));
+            }
+
             let entries = fs::read_dir(&certs_root).map_err(|e| AcmeError::io(&certs_root, e))?;
             let mut loaded = Vec::new();
             for entry_res in entries {
                 let entry = entry_res.map_err(|e| AcmeError::io(&certs_root, e))?;
                 let path = entry.path();
-                if !path.is_dir() {
+                // `DirEntry::file_type()` inspects lstat without following symlinks (`NGN-SEC-070`).
+                let ft = entry.file_type().map_err(|e| AcmeError::io(&path, e))?;
+                if ft.is_symlink() {
+                    return Err(AcmeError::SymlinkRejected { path });
+                }
+                if !ft.is_dir() {
                     continue;
                 }
                 let dir_name = entry.file_name().to_str().map(|name| {
@@ -390,10 +419,9 @@ impl CertPersistence {
         .await
     }
 
-    /// Attempts to acquire an atomic filesystem renewal lease lock for `primary_domain`
-    /// (`docs/WAF_ACME_AND_ADMIN_API.md` §2.3 Multi-Node HA Coordination).
-    ///
-    /// Automatically reclaims crashed-node locks older than `lease_ttl`.
+    /// Acquires an exclusive kernel advisory `Flock` renewal lease on
+    /// `<root>/certs/<domain>/.renewal.lock` (`0600`, `O_NOFOLLOW`), verifying `(dev, ino)`
+    /// consistency while holding `LOCK_EX` to prevent stale-unlink TOCTOU races (`NGN-SEC-070`).
     pub async fn try_acquire_lease(
         &self,
         primary_domain: &str,
@@ -408,62 +436,202 @@ impl CertPersistence {
             ensure_dir_0700(&cert_dir)?;
 
             let lock_path = cert_dir.join(".renewal.lock");
-            if lock_path.exists()
-                && let Ok(meta) = fs::metadata(&lock_path)
-                && let Ok(modified) = meta.modified()
-                && let Ok(age) = SystemTime::now().duration_since(modified)
-                && age >= lease_ttl
-            {
-                let _ = fs::remove_file(&lock_path);
-            }
-
-            let mut opts = OpenOptions::new();
-            opts.write(true).create_new(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                opts.mode(0o600);
-            }
-
-            match opts.open(&lock_path) {
-                Ok(mut file) => {
-                    let now_secs = current_unix_timestamp();
-                    let payload = format!("pid={}\nts={now_secs}\n", std::process::id());
-                    file.write_all(payload.as_bytes())
-                        .map_err(|e| AcmeError::io(&lock_path, e))?;
-                    file.sync_all().map_err(|e| AcmeError::io(&lock_path, e))?;
-                    Ok(DomainLeaseGuard { lock_path })
-                }
-                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-                    Err(AcmeError::LeaseBusy {
-                        domain: domain_label,
-                    })
-                }
-                Err(err) => Err(AcmeError::io(&lock_path, err)),
-            }
+            acquire_flock_lease_sync(&lock_path, &domain_label, lease_ttl)
         })
         .await
     }
 }
 
-/// Handle representing an acquired per-domain renewal lockfile; call [`DomainLeaseGuard::release`]
-/// after renewal finishes.
+/// Handle representing an acquired per-domain kernel advisory `Flock` lease; call
+/// [`DomainLeaseGuard::release`] after renewal finishes.
 #[derive(Debug)]
 pub struct DomainLeaseGuard {
     lock_path: PathBuf,
+    #[cfg(unix)]
+    flock: Option<Flock<File>>,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
 }
 
 impl DomainLeaseGuard {
-    /// Releases the lockfile asynchronously on `spawn_blocking`.
-    pub async fn release(self) -> Result<(), AcmeError> {
-        let path = self.lock_path;
+    /// Verifies `(dev, ino)` while still holding `LOCK_EX`, unlinks `.renewal.lock`, and unlocks
+    /// the kernel advisory lock on `spawn_blocking` (`NGN-SEC-070`).
+    pub async fn release(mut self) -> Result<(), AcmeError> {
         run_blocking(move || {
-            if path.exists() {
-                fs::remove_file(&path).map_err(|e| AcmeError::io(&path, e))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if let Some(locked) = self.flock.take() {
+                    if let Ok(path_meta) = fs::symlink_metadata(&self.lock_path)
+                        && !path_meta.file_type().is_symlink()
+                        && path_meta.dev() == self.dev
+                        && path_meta.ino() == self.ino
+                    {
+                        fs::remove_file(&self.lock_path)
+                            .map_err(|e| AcmeError::io(&self.lock_path, e))?;
+                    }
+                    let _ = locked.unlock();
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                if self.lock_path.exists() {
+                    fs::remove_file(&self.lock_path)
+                        .map_err(|e| AcmeError::io(&self.lock_path, e))?;
+                }
             }
             Ok(())
         })
         .await
+    }
+}
+
+#[cfg(unix)]
+fn acquire_flock_lease_sync(
+    lock_path: &Path,
+    domain_label: &str,
+    lease_ttl: Duration,
+) -> Result<DomainLeaseGuard, AcmeError> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+
+    for _ in 0..MAX_FLOCK_OPEN_RETRIES {
+        if let Some(existing_meta) = reject_if_symlink(lock_path)?
+            && !existing_meta.file_type().is_file()
+        {
+            return Err(AcmeError::io(
+                lock_path,
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "`.renewal.lock` is not a regular file",
+                ),
+            ));
+        }
+
+        let mut opts = OpenOptions::new();
+        opts.read(true)
+            .write(true)
+            .create(true)
+            .mode(0o600)
+            .custom_flags(OFlag::O_NOFOLLOW.bits() | OFlag::O_NONBLOCK.bits());
+
+        let file = match opts.open(lock_path) {
+            Ok(f) => f,
+            Err(err) if err.raw_os_error() == Some(nix::libc::ELOOP) => {
+                return Err(AcmeError::SymlinkRejected {
+                    path: lock_path.to_path_buf(),
+                });
+            }
+            Err(err) => return Err(AcmeError::io(lock_path, err)),
+        };
+
+        let fd_meta = file.metadata().map_err(|e| AcmeError::io(lock_path, e))?;
+        if !fd_meta.is_file() {
+            return Err(AcmeError::io(
+                lock_path,
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "opened `.renewal.lock` FD is not a regular file",
+                ),
+            ));
+        }
+        file.set_permissions(fs::Permissions::from_mode(0o600))
+            .map_err(|e| AcmeError::io(lock_path, e))?;
+
+        let mut locked = match Flock::lock(file, FlockArg::LockExclusiveNonblock) {
+            Ok(l) => l,
+            Err((_f, errno))
+                if errno == nix::errno::Errno::EWOULDBLOCK
+                    || errno == nix::errno::Errno::EAGAIN =>
+            {
+                return Err(AcmeError::LeaseBusy {
+                    domain: domain_label.to_owned(),
+                });
+            }
+            Err((_f, errno)) => {
+                return Err(AcmeError::io(
+                    lock_path,
+                    std::io::Error::from_raw_os_error(errno as i32),
+                ));
+            }
+        };
+
+        // Verify while holding LOCK_EX that `lock_path` on disk still points to our locked `(dev, ino)`
+        // (guards against a concurrent `release()` unlinking the previous inode right after our `open()`).
+        let current_path_meta = match fs::symlink_metadata(lock_path) {
+            Ok(m) => m,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                let _ = locked.unlock();
+                continue;
+            }
+            Err(err) => return Err(AcmeError::io(lock_path, err)),
+        };
+        if current_path_meta.file_type().is_symlink() {
+            let _ = locked.unlock();
+            return Err(AcmeError::SymlinkRejected {
+                path: lock_path.to_path_buf(),
+            });
+        }
+        let fd_dev = fd_meta.dev();
+        let fd_ino = fd_meta.ino();
+        if current_path_meta.dev() != fd_dev || current_path_meta.ino() != fd_ino {
+            let _ = locked.unlock();
+            continue;
+        }
+
+        locked.set_len(0).map_err(|e| AcmeError::io(lock_path, e))?;
+        locked
+            .seek(SeekFrom::Start(0))
+            .map_err(|e| AcmeError::io(lock_path, e))?;
+        let now_secs = current_unix_timestamp();
+        let payload = format!(
+            "pid={}\nts={now_secs}\nttl_secs={}\n",
+            std::process::id(),
+            lease_ttl.as_secs()
+        );
+        locked
+            .write_all(payload.as_bytes())
+            .map_err(|e| AcmeError::io(lock_path, e))?;
+        locked.sync_all().map_err(|e| AcmeError::io(lock_path, e))?;
+
+        return Ok(DomainLeaseGuard {
+            lock_path: lock_path.to_path_buf(),
+            flock: Some(locked),
+            dev: fd_dev,
+            ino: fd_ino,
+        });
+    }
+
+    Err(AcmeError::LeaseBusy {
+        domain: domain_label.to_owned(),
+    })
+}
+
+#[cfg(not(unix))]
+fn acquire_flock_lease_sync(
+    lock_path: &Path,
+    domain_label: &str,
+    lease_ttl: Duration,
+) -> Result<DomainLeaseGuard, AcmeError> {
+    let _ = lease_ttl;
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    match opts.open(lock_path) {
+        Ok(mut file) => {
+            let now_secs = current_unix_timestamp();
+            let payload = format!("pid={}\nts={now_secs}\n", std::process::id());
+            file.write_all(payload.as_bytes())
+                .map_err(|e| AcmeError::io(lock_path, e))?;
+            file.sync_all().map_err(|e| AcmeError::io(lock_path, e))?;
+            Ok(DomainLeaseGuard {
+                lock_path: lock_path.to_path_buf(),
+            })
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Err(AcmeError::LeaseBusy {
+            domain: domain_label.to_owned(),
+        }),
+        Err(err) => Err(AcmeError::io(lock_path, err)),
     }
 }
 
@@ -485,28 +653,125 @@ where
         .map_err(|err| AcmeError::BlockingTask(err.to_string()))?
 }
 
+/// Inspects `path` via `fs::symlink_metadata` (never following symlinks).
+/// Returns `Ok(None)` if `NotFound`, `Err(AcmeError::SymlinkRejected)` if a symlink, or `Ok(Some(meta))`.
+fn reject_if_symlink(path: &Path) -> Result<Option<fs::Metadata>, AcmeError> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                Err(AcmeError::SymlinkRejected {
+                    path: path.to_path_buf(),
+                })
+            } else {
+                Ok(Some(meta))
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(AcmeError::io(path, err)),
+    }
+}
+
+/// Opens `path` with `O_NOFOLLOW | O_NONBLOCK`, verifies on the open FD that it is a regular file
+/// (and `mode & 0o077 == 0` when `require_0600` is set), and reads up to `MAX_STORAGE_FILE_BYTES`.
+fn read_regular_file_nofollow(path: &Path, require_0600: bool) -> Result<String, AcmeError> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(OFlag::O_NOFOLLOW.bits() | OFlag::O_NONBLOCK.bits());
+    }
+
+    let file = match opts.open(path) {
+        Ok(f) => f,
+        #[cfg(unix)]
+        Err(err) if err.raw_os_error() == Some(nix::libc::ELOOP) => {
+            return Err(AcmeError::SymlinkRejected {
+                path: path.to_path_buf(),
+            });
+        }
+        Err(err) => return Err(AcmeError::io(path, err)),
+    };
+
+    let fd_meta = file.metadata().map_err(|e| AcmeError::io(path, e))?;
+    if !fd_meta.is_file() {
+        return Err(AcmeError::io(
+            path,
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a regular file"),
+        ));
+    }
+
+    #[cfg(unix)]
+    if require_0600 {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fd_meta.permissions().mode() & 0o777;
+        if (mode & 0o077) != 0 {
+            return Err(AcmeError::InsecurePermissions {
+                path: path.to_path_buf(),
+                mode,
+            });
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = require_0600;
+
+    let mut limited = file.take(MAX_STORAGE_FILE_BYTES + 1);
+    let mut buf = Vec::new();
+    limited
+        .read_to_end(&mut buf)
+        .map_err(|e| AcmeError::io(path, e))?;
+    if u64::try_from(buf.len()).unwrap_or(u64::MAX) > MAX_STORAGE_FILE_BYTES {
+        return Err(AcmeError::io(
+            path,
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "ACME storage file exceeds 4 MiB safety limit",
+            ),
+        ));
+    }
+    String::from_utf8(buf).map_err(|e| {
+        AcmeError::io(
+            path,
+            std::io::Error::new(std::io::ErrorKind::InvalidData, e),
+        )
+    })
+}
+
 fn load_cert_from_dir_sync(
     cert_dir: &Path,
     fallback_domain: Option<&str>,
 ) -> Result<Option<IssuedCertificate>, AcmeError> {
+    let Some(dir_meta) = reject_if_symlink(cert_dir)? else {
+        return Ok(None);
+    };
+    if !dir_meta.is_dir() {
+        return Err(AcmeError::io(
+            cert_dir,
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "certificate path is not a directory",
+            ),
+        ));
+    }
+
     let fullchain_path = cert_dir.join("fullchain.pem");
     let privkey_path = cert_dir.join("privkey.pem");
     let meta_path = cert_dir.join("meta.json");
 
-    if !fullchain_path.exists() || !privkey_path.exists() {
+    let has_fullchain = reject_if_symlink(&fullchain_path)?.is_some();
+    let has_privkey = reject_if_symlink(&privkey_path)?.is_some();
+    if !has_fullchain || !has_privkey {
         return Ok(None);
     }
 
     verify_secret_file_mode_0600(&privkey_path)?;
 
-    let fullchain_pem =
-        fs::read_to_string(&fullchain_path).map_err(|e| AcmeError::io(&fullchain_path, e))?;
-    let privkey_raw =
-        fs::read_to_string(&privkey_path).map_err(|e| AcmeError::io(&privkey_path, e))?;
+    let fullchain_pem = read_regular_file_nofollow(&fullchain_path, false)?;
+    let privkey_raw = read_regular_file_nofollow(&privkey_path, true)?;
     let privkey_pem = SecretString::new(privkey_raw);
 
-    if meta_path.exists() {
-        let meta_raw = fs::read_to_string(&meta_path).map_err(|e| AcmeError::io(&meta_path, e))?;
+    if reject_if_symlink(&meta_path)?.is_some() {
+        let meta_raw = read_regular_file_nofollow(&meta_path, false)?;
         let meta: StoredCertMeta = serde_json::from_str(&meta_raw)?;
         return Ok(Some(IssuedCertificate {
             primary_domain: meta.primary_domain,
@@ -536,15 +801,42 @@ fn load_cert_from_dir_sync(
 }
 
 fn ensure_dir_0700(dir: &Path) -> Result<(), AcmeError> {
+    if let Some(existing) = reject_if_symlink(dir)?
+        && !existing.is_dir()
+    {
+        return Err(AcmeError::io(
+            dir,
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "ACME storage directory path exists as non-directory",
+            ),
+        ));
+    }
+
     #[cfg(unix)]
     {
-        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-        if !dir.exists() {
+        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+        if reject_if_symlink(dir)?.is_none() {
             let mut builder = fs::DirBuilder::new();
             builder.recursive(true).mode(0o700);
             builder.create(dir).map_err(|e| AcmeError::io(dir, e))?;
         }
-        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
+        // Open the directory with O_DIRECTORY | O_NOFOLLOW and fchmod via the FD so a symlink can never be chmodded.
+        let dir_fd = OpenOptions::new()
+            .read(true)
+            .custom_flags(OFlag::O_DIRECTORY.bits() | OFlag::O_NOFOLLOW.bits())
+            .open(dir)
+            .map_err(|err| {
+                if err.raw_os_error() == Some(nix::libc::ELOOP) {
+                    AcmeError::SymlinkRejected {
+                        path: dir.to_path_buf(),
+                    }
+                } else {
+                    AcmeError::io(dir, err)
+                }
+            })?;
+        dir_fd
+            .set_permissions(fs::Permissions::from_mode(0o700))
             .map_err(|e| AcmeError::io(dir, e))?;
     }
     #[cfg(not(unix))]
@@ -554,13 +846,28 @@ fn ensure_dir_0700(dir: &Path) -> Result<(), AcmeError> {
     Ok(())
 }
 
-/// Verifies that a sensitive file (`privkey.pem` or `account.json`) has no group/world permission
-/// bits set (`mode & 0o077 == 0`), matching `docs/SECURITY.md` §2.
+/// Verifies via `symlink_metadata` (`NGN-SEC-070`) that a sensitive file (`privkey.pem` or
+/// `account.json`) is a non-symlink regular file with no group/world permission bits set
+/// (`mode & 0o077 == 0`, matching `docs/SECURITY.md` §2).
 pub fn verify_secret_file_mode_0600(path: &Path) -> Result<(), AcmeError> {
+    let meta = fs::symlink_metadata(path).map_err(|e| AcmeError::io(path, e))?;
+    if meta.file_type().is_symlink() {
+        return Err(AcmeError::SymlinkRejected {
+            path: path.to_path_buf(),
+        });
+    }
+    if !meta.file_type().is_file() {
+        return Err(AcmeError::io(
+            path,
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "secret file path is not a regular file",
+            ),
+        ));
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let meta = fs::metadata(path).map_err(|e| AcmeError::io(path, e))?;
         let mode = meta.permissions().mode() & 0o777;
         if (mode & 0o077) != 0 {
             return Err(AcmeError::InsecurePermissions {
@@ -569,16 +876,12 @@ pub fn verify_secret_file_mode_0600(path: &Path) -> Result<(), AcmeError> {
             });
         }
     }
-    #[cfg(not(unix))]
-    {
-        let _ = path;
-    }
     Ok(())
 }
 
-/// Atomically writes `contents` to `target_path` by creating a sibling `.tmp.<pid>.<seq>` file
-/// with `0600` permissions BEFORE writing any bytes, flushing via `sync_all()`, and renaming over
-/// `target_path`.
+/// Atomically writes `contents` to `target_path` by creating a sibling `.tmp.<pid>.<seq>.<nanos>`
+/// file with `0600` + `O_NOFOLLOW` permissions BEFORE writing any bytes, flushing via `sync_all()`,
+/// rejecting symlinks at `target_path`, and renaming over `target_path`.
 fn atomic_write_0600(target_path: &Path, contents: &[u8]) -> Result<(), AcmeError> {
     let parent = target_path.parent().ok_or_else(|| {
         AcmeError::io(
@@ -586,6 +889,26 @@ fn atomic_write_0600(target_path: &Path, contents: &[u8]) -> Result<(), AcmeErro
             std::io::Error::new(std::io::ErrorKind::InvalidInput, "missing parent directory"),
         )
     })?;
+    let Some(parent_meta) = reject_if_symlink(parent)? else {
+        return Err(AcmeError::io(
+            parent,
+            std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "parent directory does not exist",
+            ),
+        ));
+    };
+    if !parent_meta.is_dir() {
+        return Err(AcmeError::io(
+            parent,
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "parent path is not a directory",
+            ),
+        ));
+    }
+    let _ = reject_if_symlink(target_path)?;
+
     let file_name = target_path
         .file_name()
         .and_then(|n| n.to_str())
@@ -593,14 +916,17 @@ fn atomic_write_0600(target_path: &Path, contents: &[u8]) -> Result<(), AcmeErro
 
     let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
-    let tmp_path = parent.join(format!(".{file_name}.tmp.{pid}.{seq}"));
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.subsec_nanos());
+    let tmp_path = parent.join(format!(".{file_name}.tmp.{pid}.{seq}.{nanos:08x}"));
 
     let mut opts = OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
+        opts.mode(0o600).custom_flags(OFlag::O_NOFOLLOW.bits());
     }
 
     let write_result = (|| -> Result<(), AcmeError> {
@@ -618,10 +944,22 @@ fn atomic_write_0600(target_path: &Path, contents: &[u8]) -> Result<(), AcmeErro
         file.sync_all().map_err(|e| AcmeError::io(&tmp_path, e))?;
         drop(file);
 
+        let _ = reject_if_symlink(target_path)?;
         fs::rename(&tmp_path, target_path).map_err(|e| AcmeError::io(target_path, e))?;
 
-        // Best-effort directory metadata fsync on Unix for crash durability.
+        // Directory metadata fsync via O_DIRECTORY | O_NOFOLLOW FD on Unix for crash durability.
         #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            if let Ok(dir_file) = OpenOptions::new()
+                .read(true)
+                .custom_flags(OFlag::O_DIRECTORY.bits() | OFlag::O_NOFOLLOW.bits())
+                .open(parent)
+            {
+                let _ = dir_file.sync_all();
+            }
+        }
+        #[cfg(not(unix))]
         if let Ok(dir_file) = File::open(parent) {
             let _ = dir_file.sync_all();
         }

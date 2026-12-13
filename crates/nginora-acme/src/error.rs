@@ -1,6 +1,7 @@
 //! Error types for Automated TLS (`nginora-acme`).
 
 use std::path::PathBuf;
+use std::time::Duration;
 
 use thiserror::Error;
 
@@ -33,6 +34,25 @@ pub enum AcmeError {
     #[error("wildcard domain `{0}` requires `challenge dns-01`")]
     WildcardRequiresDns01(String),
 
+    /// Out-of-band renewal requested for a domain not present in configured `acme on;` servers.
+    #[error("domain `{domain}` is not configured in any `acme on;` server allowlist")]
+    DomainNotManaged {
+        /// Unconfigured domain rejected by `renew_domain_now`.
+        domain: String,
+    },
+
+    /// Out-of-band renewal requested before the per-domain cooldown elapsed.
+    #[error(
+        "manual renewal cooldown active for `{domain}` (retry after {}s)",
+        retry_after.as_secs()
+    )]
+    RenewalCooldown {
+        /// Managed primary domain under cooldown.
+        domain: String,
+        /// Remaining cooldown duration.
+        retry_after: Duration,
+    },
+
     /// Upstream RFC 8555 ACME protocol error from `instant-acme`.
     #[error("ACME protocol error: {0}")]
     Protocol(#[from] instant_acme::Error),
@@ -53,6 +73,13 @@ pub enum AcmeError {
         /// Underlying OS I/O error.
         #[source]
         source: std::io::Error,
+    },
+
+    /// Symlink encountered inside ACME secret/certificate storage (`NGN-SEC-070`).
+    #[error("refusing to follow symlink in ACME storage at `{path}`")]
+    SymlinkRejected {
+        /// Path of the rejected symbolic link.
+        path: PathBuf,
     },
 
     /// Private key or account credentials file has group/world-accessible permissions (`mode & 0o077 != 0`).

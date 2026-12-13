@@ -4,7 +4,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
 use nginora_config::{
@@ -16,6 +16,10 @@ use crate::client::{AcmeOrderClient, InstantAcmeClient};
 use crate::dns::Dns01Provider;
 use crate::error::AcmeError;
 use crate::storage::{CertPersistence, CertificateSummary, IssuedCertificate};
+
+/// Default per-domain cooldown (`5 minutes`) enforced on out-of-band `renew_domain_now` requests
+/// to prevent exhausting Let's Encrypt duplicate/failed-validation rate limits (`NGN-SEC-064`).
+pub const DEFAULT_MANUAL_RENEW_COOLDOWN: Duration = Duration::from_secs(5 * 60);
 
 /// Callback sink notified whenever `nginora-acme` loads, issues, or renews a TLS certificate.
 ///
@@ -193,7 +197,10 @@ pub fn validate_acme_config(config: &NginoraConfig) -> Vec<Diagnostic> {
                         "wildcard ACME server_name `{domain}` requires `challenge dns-01 <provider>;`"
                     ),
                     None,
-                    Some("Configure `challenge dns-01 cloudflare;` (or `route53` / `webhook`).".to_owned()),
+                    Some(
+                        "Configure `challenge dns-01 cloudflare;` (or `route53` / `webhook`)."
+                            .to_owned(),
+                    ),
                 ));
             }
         }
@@ -260,6 +267,7 @@ pub struct AcmeManagerBuilder {
     client: Option<Arc<dyn AcmeOrderClient>>,
     update_sink: Option<Arc<dyn CertStoreUpdateSink>>,
     lease_ttl: Duration,
+    manual_renew_cooldown: Duration,
 }
 
 impl AcmeManagerBuilder {
@@ -276,6 +284,7 @@ impl AcmeManagerBuilder {
             client: None,
             update_sink: None,
             lease_ttl: Duration::from_secs(15 * 60),
+            manual_renew_cooldown: DEFAULT_MANUAL_RENEW_COOLDOWN,
         }
     }
 
@@ -290,7 +299,17 @@ impl AcmeManagerBuilder {
     /// Sets the initial managed domain groups (each `Vec<String>` corresponds to one certificate's SANs).
     #[must_use]
     pub fn with_domain_groups(mut self, groups: Vec<Vec<String>>) -> Self {
-        self.domain_groups = groups;
+        let normalized_groups = groups
+            .into_iter()
+            .map(|g| {
+                g.into_iter()
+                    .map(|d| normalize_sni_domain(&d))
+                    .filter(|d| !d.is_empty())
+                    .collect::<Vec<_>>()
+            })
+            .filter(|g| !g.is_empty())
+            .collect();
+        self.domain_groups = normalized_groups;
         self
     }
 
@@ -344,6 +363,14 @@ impl AcmeManagerBuilder {
         self
     }
 
+    /// Configures the per-domain cooldown enforced on `renew_domain_now` (`NGN-SEC-064`,
+    /// defaults to [`DEFAULT_MANUAL_RENEW_COOLDOWN`]).
+    #[must_use]
+    pub const fn with_manual_renew_cooldown(mut self, cooldown: Duration) -> Self {
+        self.manual_renew_cooldown = cooldown;
+        self
+    }
+
     /// Finalizes and constructs the [`AcmeManager`].
     #[must_use]
     pub fn build(self) -> AcmeManager {
@@ -367,6 +394,8 @@ impl AcmeManagerBuilder {
             client,
             update_sink: self.update_sink,
             lease_ttl: self.lease_ttl,
+            manual_renew_cooldown: self.manual_renew_cooldown,
+            manual_renew_last: tokio::sync::Mutex::new(HashMap::new()),
             renewals_succeeded_total: AtomicU64::new(0),
             renewal_errors_total: AtomicU64::new(0),
         }
@@ -387,6 +416,9 @@ pub struct AcmeManager {
     client: Arc<dyn AcmeOrderClient>,
     update_sink: Option<Arc<dyn CertStoreUpdateSink>>,
     lease_ttl: Duration,
+    manual_renew_cooldown: Duration,
+    /// Control-Plane cooldown map guarding `renew_domain_now` against CA rate-limit exhaustion (`NGN-SEC-064`).
+    manual_renew_last: tokio::sync::Mutex<HashMap<String, Instant>>,
     renewals_succeeded_total: AtomicU64,
     renewal_errors_total: AtomicU64,
 }
@@ -396,6 +428,7 @@ impl std::fmt::Debug for AcmeManager {
         f.debug_struct("AcmeManager")
             .field("storage", &self.persistence.root_dir())
             .field("loaded_certs", &self.registry.len())
+            .field("manual_renew_cooldown", &self.manual_renew_cooldown)
             .field(
                 "renewals_succeeded_total",
                 &self.renewals_succeeded_total.load(Ordering::Relaxed),
@@ -571,6 +604,9 @@ impl AcmeManager {
 
     /// Triggers an immediate out-of-band certificate renewal for `domain`
     /// (`POST /v1/certs/{domain}/renew` and `nginora acme renew`).
+    ///
+    /// Enforces both the configured `acme on;` managed-domain allowlist and per-domain cooldown
+    /// (`NGN-SEC-064`).
     pub async fn renew_domain_now(
         &self,
         domain: &str,
@@ -583,18 +619,36 @@ impl AcmeManager {
             });
         }
 
-        // Match an existing managed SAN group if `domain` belongs to one; otherwise renew `[norm]`.
         let groups = self.domain_groups.load_full();
         let target_domains = groups
             .iter()
             .find(|g| g.iter().any(|d| d == &norm))
             .cloned()
-            .or_else(|| {
-                self.registry
-                    .lookup_domain(&norm)
-                    .map(|c| c.domains.clone())
-            })
-            .unwrap_or_else(|| vec![norm]);
+            .ok_or_else(|| AcmeError::DomainNotManaged { domain: norm })?;
+
+        let primary = target_domains
+            .first()
+            .cloned()
+            .ok_or_else(|| AcmeError::Config("empty ACME domain list".to_owned()))?;
+
+        if !self.manual_renew_cooldown.is_zero() {
+            let now = Instant::now();
+            let mut cooldowns = self.manual_renew_last.lock().await;
+            if let Some(&last_at) = cooldowns.get(&primary) {
+                let elapsed = now.saturating_duration_since(last_at);
+                if elapsed < self.manual_renew_cooldown {
+                    return Err(AcmeError::RenewalCooldown {
+                        domain: primary,
+                        retry_after: self.manual_renew_cooldown.saturating_sub(elapsed),
+                    });
+                }
+            }
+            // Bound map size to currently configured groups before recording timestamp.
+            if cooldowns.len() > groups.len().saturating_add(16) {
+                cooldowns.retain(|k, _| groups.iter().any(|g| g.first() == Some(k)));
+            }
+            cooldowns.insert(primary, now);
+        }
 
         self.issue_and_publish(&target_domains).await
     }

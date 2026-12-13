@@ -500,6 +500,7 @@ async fn manager_and_scheduler_issue_renew_and_hot_swap_across_all_challenges() 
         ..AcmeConfig::default()
     };
     let alpn_mgr = AcmeManager::builder(alpn_cfg)
+        .with_domain_groups(vec![vec!["alpn.example.com".to_owned()]])
         .with_http01_map(http01.clone())
         .with_alpn01_map(alpn01.clone())
         .with_order_client(Arc::clone(&mock_ca) as Arc<dyn nginora_acme::AcmeOrderClient>)
