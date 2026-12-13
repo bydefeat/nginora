@@ -9,20 +9,24 @@ use nginora_ast::{ArgKind, Argument, SourceSpan, Statement};
 use crate::include::MAX_MERGED_BLOCK_DEPTH;
 use crate::units::{
     arg_full_text, extract_kv, normalize_listen_addr, parse_cidr_or_ip, parse_octal_mode,
-    parse_on_off, validate_upstream_peer_addr,
+    parse_on_off, validate_grpc_pass_target, validate_so_keepalive, validate_upstream_peer_addr,
 };
 use crate::{
-    AccessLogConfig, AccessRule, AcmeChallenge, AcmeConfig, AdminApiConfig, AuthRequestConfig,
-    CacheZoneConfig, CompressionConfig, Diagnostic, DiagnosticCode, DisableSymlinks,
-    DnsResolverConfig, DurationSpec, ErrorLogConfig, ErrorPageDirective, EventsConfig,
-    FastCgiConfig, GeoConfig, HeaderDirective, HealthCheckConfig, HealthCheckType, HttpConfig,
-    IfBlockConfig, IfCondition, JsChallengeConfig, LargeClientHeaderBuffers, LbAlgorithm,
-    LimitConnDirective, LimitConnZoneConfig, LimitExceptConfig, LimitReqDirective,
-    LimitReqZoneConfig, ListenConfig, LocationConfig, LocationModifier, MapConfig, MetricsConfig,
-    MirrorConfig, NginoraConfig, OnBodyLimit, ProxySslConfig, RateLimitBackendConfig, RateSpec,
-    ReturnDirective, RewriteFlag, RewriteRule, SecretString, ServerConfig, ShutdownSignalMode,
-    SizeBytes, SplitClientsConfig, SslConfig, TracingConfig, UpstreamConfig, UpstreamServerConfig,
-    WafConfig, WafMode, WafRuleset, WorkerProcesses,
+    AccessLogConfig, AccessRule, AcmeChallenge, AcmeConfig, AdminApiConfig, AuthApiKeyConfig,
+    AuthBasicConfig, AuthHmacConfig, AuthJwtConfig, AuthRequestConfig, AutoindexFormat,
+    AutoindexOptions, CacheZoneConfig, ClusterConfig, CompressionConfig, CompressionExtConfig,
+    Diagnostic, DiagnosticCode, DisableSymlinks, DnsResolverConfig, DurationSpec, ErrorLogConfig,
+    ErrorPageDirective, EventsConfig, FastCgiConfig, FastCgiExtConfig, GeoConfig, GrpcConfig,
+    HeaderDirective, HealthCheckConfig, HealthCheckType, HttpConfig, IfBlockConfig, IfCondition,
+    JsChallengeConfig, LargeClientHeaderBuffers, LbAlgorithm, LimitConnDirective,
+    LimitConnZoneConfig, LimitExceptConfig, LimitReqDirective, LimitReqZoneConfig, ListenConfig,
+    LocationConfig, LocationModifier, MapConfig, MetricsConfig, MirrorConfig, NginoraConfig,
+    OnBodyLimit, ProxyCookieFlagRule, ProxyCookieRewriteRule, ProxyRedirectRule, ProxySslConfig,
+    RateLimitBackendConfig, RateSpec, ReturnDirective, RewriteFlag, RewriteRule, SecretString,
+    ServerConfig, ShutdownSignalMode, SizeBytes, SplitClientsConfig, SslConfig,
+    StaticCompressionMode, StreamConfig, StreamListenConfig, StreamServerConfig, SubFilterRule,
+    TracingConfig, UpstreamConfig, UpstreamServerConfig, WafConfig, WafLocationConfig, WafMode,
+    WafRuleset, WasmFilterConfig, WorkerProcesses,
 };
 
 /// Options controlling configuration compilation, strictness, and CLI overrides.
@@ -81,6 +85,7 @@ pub(crate) struct ValidationMeta {
     pub limit_req_refs: Vec<(String, SourceSpan)>,
     pub limit_conn_refs: Vec<(String, SourceSpan)>,
     pub proxy_cache_refs: Vec<(String, SourceSpan)>,
+    pub fastcgi_cache_refs: Vec<(String, SourceSpan)>,
     pub ssl_protocol_tokens: Vec<(String, SourceSpan)>,
     pub location_checks: Vec<LocationCheckMeta>,
     pub sibling_location_groups: Vec<Vec<(LocationModifier, String, SourceSpan)>>,
@@ -94,7 +99,7 @@ pub(crate) struct LocationCheckMeta {
 }
 
 /// Inheritable directives flowing down `http` -> `server` -> `location` -> `nested_location`.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 struct InheritedProps {
     client_max_body_size: Option<SizeBytes>,
     underscores_in_headers: bool,
@@ -102,13 +107,17 @@ struct InheritedProps {
     proxy_set_headers: Vec<HeaderDirective>,
     waf: Option<WafConfig>,
     waf_allow_compressed_explicit: bool,
+    waf_location: WafLocationConfig,
     ssl: SslConfig,
     http2: bool,
+    http3: bool,
+    quic_retry: bool,
     static_root: Option<String>,
     static_index: Vec<String>,
     static_autoindex: bool,
     static_etag: Option<bool>,
     static_disable_symlinks: DisableSymlinks,
+    autoindex_options: AutoindexOptions,
     error_pages: Vec<ErrorPageDirective>,
     limit_reqs: Vec<LimitReqDirective>,
     limit_conns: Vec<LimitConnDirective>,
@@ -125,20 +134,273 @@ struct InheritedProps {
     proxy_hide_headers: Vec<String>,
     proxy_pass_headers: Vec<String>,
     proxy_redirects: Vec<(String, String)>,
+    proxy_redirect_rules: Vec<ProxyRedirectRule>,
     proxy_ssl: ProxySslConfig,
     proxy_cache: Option<String>,
     proxy_cache_key: Option<String>,
     proxy_cache_valid: Vec<(Vec<u16>, DurationSpec)>,
     proxy_cache_bypass: Vec<String>,
     proxy_no_cache: Vec<String>,
+    proxy_cache_lock: bool,
+    proxy_cache_use_stale: Vec<String>,
+    proxy_cache_methods: Vec<String>,
+    proxy_cache_min_uses: u32,
+    proxy_pass_request_body: bool,
+    proxy_pass_request_headers: bool,
+    absolute_redirect: bool,
+    port_in_redirect: bool,
+    server_name_in_redirect: bool,
+    fastcgi_intercept_errors: bool,
+    proxy_protocol: bool,
+    auth_basic: Option<AuthBasicConfig>,
+    proxy_cookie_domains: Vec<ProxyCookieRewriteRule>,
+    proxy_cookie_paths: Vec<ProxyCookieRewriteRule>,
+    proxy_cookie_flags: Vec<ProxyCookieFlagRule>,
+    sub_filters: Vec<SubFilterRule>,
+    sub_filter_once: bool,
+    sub_filter_types: Vec<String>,
+    compression_ext: CompressionExtConfig,
+    grpc: GrpcConfig,
     expires: Option<String>,
     fastcgi_params: Vec<(String, String)>,
     fastcgi_index: Option<String>,
     fastcgi_read_timeout: Option<DurationSpec>,
     fastcgi_send_timeout: Option<DurationSpec>,
     fastcgi_keep_conn: bool,
+    fastcgi_ext: FastCgiExtConfig,
     auth_request: Option<AuthRequestConfig>,
     mirror: Option<MirrorConfig>,
+    auth_jwt: Option<AuthJwtConfig>,
+    auth_apikey: Option<AuthApiKeyConfig>,
+    auth_hmac: Option<AuthHmacConfig>,
+    wasm_filters: Vec<WasmFilterConfig>,
+}
+
+impl Default for InheritedProps {
+    fn default() -> Self {
+        Self {
+            client_max_body_size: None,
+            underscores_in_headers: false,
+            add_headers: Vec::new(),
+            proxy_set_headers: Vec::new(),
+            waf: None,
+            waf_allow_compressed_explicit: false,
+            waf_location: WafLocationConfig::default(),
+            ssl: SslConfig::default(),
+            http2: false,
+            http3: false,
+            quic_retry: false,
+            static_root: None,
+            static_index: Vec::new(),
+            static_autoindex: false,
+            static_etag: None,
+            static_disable_symlinks: DisableSymlinks::default(),
+            autoindex_options: AutoindexOptions::default(),
+            error_pages: Vec::new(),
+            limit_reqs: Vec::new(),
+            limit_conns: Vec::new(),
+            limit_req_dry_run: false,
+            proxy_http_version: None,
+            proxy_connect_timeout: None,
+            proxy_read_timeout: None,
+            proxy_send_timeout: None,
+            proxy_buffering: None,
+            proxy_intercept_errors: false,
+            proxy_next_upstream: Vec::new(),
+            proxy_next_upstream_tries: None,
+            proxy_next_upstream_timeout: None,
+            proxy_hide_headers: Vec::new(),
+            proxy_pass_headers: Vec::new(),
+            proxy_redirects: Vec::new(),
+            proxy_redirect_rules: Vec::new(),
+            proxy_ssl: ProxySslConfig::default(),
+            proxy_cache: None,
+            proxy_cache_key: None,
+            proxy_cache_valid: Vec::new(),
+            proxy_cache_bypass: Vec::new(),
+            proxy_no_cache: Vec::new(),
+            proxy_cache_lock: false,
+            proxy_cache_use_stale: Vec::new(),
+            proxy_cache_methods: vec!["GET".to_owned(), "HEAD".to_owned()],
+            proxy_cache_min_uses: 1,
+            proxy_pass_request_body: true,
+            proxy_pass_request_headers: true,
+            absolute_redirect: true,
+            port_in_redirect: true,
+            server_name_in_redirect: false,
+            fastcgi_intercept_errors: false,
+            proxy_protocol: false,
+            auth_basic: None,
+            proxy_cookie_domains: Vec::new(),
+            proxy_cookie_paths: Vec::new(),
+            proxy_cookie_flags: Vec::new(),
+            sub_filters: Vec::new(),
+            sub_filter_once: true,
+            sub_filter_types: vec!["text/html".to_owned()],
+            compression_ext: CompressionExtConfig::default(),
+            grpc: GrpcConfig::default(),
+            expires: None,
+            fastcgi_params: Vec::new(),
+            fastcgi_index: None,
+            fastcgi_read_timeout: None,
+            fastcgi_send_timeout: None,
+            fastcgi_keep_conn: false,
+            fastcgi_ext: FastCgiExtConfig::default(),
+            auth_request: None,
+            mirror: None,
+            auth_jwt: None,
+            auth_apikey: None,
+            auth_hmac: None,
+            wasm_filters: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct ScopeOverrideFlags {
+    proxy_hide_headers: bool,
+    proxy_pass_headers: bool,
+    proxy_redirects: bool,
+    proxy_cache_valid: bool,
+    proxy_cache_bypass: bool,
+    proxy_no_cache: bool,
+    proxy_cache_use_stale: bool,
+    proxy_cache_methods: bool,
+    proxy_cookie_domains: bool,
+    proxy_cookie_paths: bool,
+    proxy_cookie_flags: bool,
+    sub_filters: bool,
+    sub_filter_types: bool,
+    grpc_set_headers: bool,
+    fastcgi_cache_valid: bool,
+    wasm_filters: bool,
+    auth_apikey_clients: bool,
+    allow_countries: bool,
+    deny_countries: bool,
+    allow_asns: bool,
+    deny_asns: bool,
+}
+
+impl InheritedProps {
+    fn sync_to_http(&self, http: &mut HttpConfig) {
+        http.http3 = self.http3;
+        http.quic_retry = self.quic_retry;
+        http.waf_location = self.waf_location.clone();
+        http.proxy_redirect_rules = self.proxy_redirect_rules.clone();
+        http.proxy_cache_lock = self.proxy_cache_lock;
+        http.proxy_cache_use_stale = self.proxy_cache_use_stale.clone();
+        http.proxy_cache_valid = self.proxy_cache_valid.clone();
+        http.proxy_cache_methods = self.proxy_cache_methods.clone();
+        http.proxy_cache_min_uses = self.proxy_cache_min_uses;
+        http.proxy_pass_request_body = self.proxy_pass_request_body;
+        http.proxy_pass_request_headers = self.proxy_pass_request_headers;
+        http.absolute_redirect = self.absolute_redirect;
+        http.port_in_redirect = self.port_in_redirect;
+        http.server_name_in_redirect = self.server_name_in_redirect;
+        http.fastcgi_intercept_errors = self.fastcgi_intercept_errors;
+        http.proxy_protocol = self.proxy_protocol;
+        http.auth_basic = self.auth_basic.clone();
+        http.proxy_cookie_domains = self.proxy_cookie_domains.clone();
+        http.proxy_cookie_paths = self.proxy_cookie_paths.clone();
+        http.proxy_cookie_flags = self.proxy_cookie_flags.clone();
+        http.sub_filters = self.sub_filters.clone();
+        http.sub_filter_once = self.sub_filter_once;
+        http.sub_filter_types = self.sub_filter_types.clone();
+        http.compression_ext = self.compression_ext.clone();
+        http.autoindex_options = self.autoindex_options;
+        http.grpc = self.grpc.clone();
+        http.fastcgi_ext = self.fastcgi_ext.clone();
+        http.auth_jwt = self.auth_jwt.clone();
+        http.auth_apikey = self.auth_apikey.clone();
+        http.auth_hmac = self.auth_hmac.clone();
+        http.wasm_filters = self.wasm_filters.clone();
+    }
+
+    fn sync_to_server(&self, srv: &mut ServerConfig) {
+        srv.http3 = self.http3;
+        srv.quic_retry = self.quic_retry;
+        srv.waf_location = self.waf_location.clone();
+        srv.proxy_redirect_rules = self.proxy_redirect_rules.clone();
+        srv.proxy_cache_lock = self.proxy_cache_lock;
+        srv.proxy_cache_use_stale = self.proxy_cache_use_stale.clone();
+        srv.proxy_cache_valid = self.proxy_cache_valid.clone();
+        srv.proxy_cache_methods = self.proxy_cache_methods.clone();
+        srv.proxy_cache_min_uses = self.proxy_cache_min_uses;
+        srv.proxy_pass_request_body = self.proxy_pass_request_body;
+        srv.proxy_pass_request_headers = self.proxy_pass_request_headers;
+        srv.absolute_redirect = self.absolute_redirect;
+        srv.port_in_redirect = self.port_in_redirect;
+        srv.server_name_in_redirect = self.server_name_in_redirect;
+        srv.fastcgi_intercept_errors = self.fastcgi_intercept_errors;
+        srv.proxy_protocol = self.proxy_protocol;
+        srv.auth_basic = self.auth_basic.clone();
+        srv.proxy_cookie_domains = self.proxy_cookie_domains.clone();
+        srv.proxy_cookie_paths = self.proxy_cookie_paths.clone();
+        srv.proxy_cookie_flags = self.proxy_cookie_flags.clone();
+        srv.sub_filters = self.sub_filters.clone();
+        srv.sub_filter_once = self.sub_filter_once;
+        srv.sub_filter_types = self.sub_filter_types.clone();
+        srv.compression_ext = self.compression_ext.clone();
+        srv.autoindex_options = self.autoindex_options;
+        srv.grpc = self.grpc.clone();
+        srv.fastcgi_ext = self.fastcgi_ext.clone();
+        srv.auth_jwt = self.auth_jwt.clone();
+        srv.auth_apikey = self.auth_apikey.clone();
+        srv.auth_hmac = self.auth_hmac.clone();
+        srv.wasm_filters = self.wasm_filters.clone();
+    }
+
+    fn sync_to_location(&self, loc: &mut LocationConfig) {
+        loc.proxy_http_version = self.proxy_http_version.clone();
+        loc.proxy_connect_timeout = self.proxy_connect_timeout;
+        loc.proxy_read_timeout = self.proxy_read_timeout;
+        loc.proxy_send_timeout = self.proxy_send_timeout;
+        loc.proxy_buffering = self.proxy_buffering;
+        loc.proxy_intercept_errors = self.proxy_intercept_errors;
+        loc.proxy_next_upstream = self.proxy_next_upstream.clone();
+        loc.proxy_next_upstream_tries = self.proxy_next_upstream_tries;
+        loc.proxy_next_upstream_timeout = self.proxy_next_upstream_timeout;
+        loc.proxy_hide_headers = self.proxy_hide_headers.clone();
+        loc.proxy_pass_headers = self.proxy_pass_headers.clone();
+        loc.proxy_redirects = self.proxy_redirects.clone();
+        loc.proxy_redirect_rules = self.proxy_redirect_rules.clone();
+        loc.proxy_ssl = self.proxy_ssl.clone();
+        loc.proxy_cache = self.proxy_cache.clone();
+        loc.proxy_cache_key = self.proxy_cache_key.clone();
+        loc.proxy_cache_valid = self.proxy_cache_valid.clone();
+        loc.proxy_cache_bypass = self.proxy_cache_bypass.clone();
+        loc.proxy_no_cache = self.proxy_no_cache.clone();
+        loc.expires = self.expires.clone();
+        loc.auth_request = self.auth_request.clone();
+        loc.mirror = self.mirror.clone();
+        loc.waf_location = self.waf_location.clone();
+        loc.proxy_cache_lock = self.proxy_cache_lock;
+        loc.proxy_cache_use_stale = self.proxy_cache_use_stale.clone();
+        loc.proxy_cache_methods = self.proxy_cache_methods.clone();
+        loc.proxy_cache_min_uses = self.proxy_cache_min_uses;
+        loc.proxy_pass_request_body = self.proxy_pass_request_body;
+        loc.proxy_pass_request_headers = self.proxy_pass_request_headers;
+        loc.absolute_redirect = self.absolute_redirect;
+        loc.port_in_redirect = self.port_in_redirect;
+        loc.server_name_in_redirect = self.server_name_in_redirect;
+        loc.fastcgi_intercept_errors = self.fastcgi_intercept_errors;
+        loc.proxy_protocol = self.proxy_protocol;
+        loc.auth_basic = self.auth_basic.clone();
+        loc.proxy_cookie_domains = self.proxy_cookie_domains.clone();
+        loc.proxy_cookie_paths = self.proxy_cookie_paths.clone();
+        loc.proxy_cookie_flags = self.proxy_cookie_flags.clone();
+        loc.sub_filters = self.sub_filters.clone();
+        loc.sub_filter_once = self.sub_filter_once;
+        loc.sub_filter_types = self.sub_filter_types.clone();
+        loc.compression_ext = self.compression_ext.clone();
+        loc.autoindex_options = self.autoindex_options;
+        loc.grpc = self.grpc.clone();
+        loc.fastcgi_ext = self.fastcgi_ext.clone();
+        loc.auth_jwt = self.auth_jwt.clone();
+        loc.auth_apikey = self.auth_apikey.clone();
+        loc.auth_hmac = self.auth_hmac.clone();
+        loc.wasm_filters = self.wasm_filters.clone();
+    }
 }
 
 #[derive(Debug, Default)]
@@ -151,15 +413,25 @@ struct PartialWaf {
     allow_compressed_request_body: Option<bool>,
     exclude_rules: Vec<u32>,
     js_challenge: Option<JsChallengeConfig>,
+    paranoia_level: Option<u8>,
+    custom_ruleset_path: Option<PathBuf>,
+    flood_threshold_rps: Option<u32>,
+    geoip_country_db: Option<PathBuf>,
+    geoip_asn_db: Option<PathBuf>,
+    allow_countries: Option<Vec<String>>,
+    deny_countries: Option<Vec<String>>,
+    allow_asns: Option<Vec<u32>>,
+    deny_asns: Option<Vec<u32>>,
 }
 
 impl PartialWaf {
     fn merge_over(
         self,
         parent: Option<&WafConfig>,
+        parent_loc: &WafLocationConfig,
         allow_compressed_explicit: &mut bool,
         mode_explicit_in_scope: &mut bool,
-    ) -> WafConfig {
+    ) -> (WafConfig, WafLocationConfig) {
         let mut base = parent.cloned().unwrap_or_default();
         if let Some(m) = self.mode {
             base.mode = m;
@@ -192,7 +464,37 @@ impl PartialWaf {
         if let Some(jsc) = self.js_challenge {
             base.js_challenge = Some(jsc);
         }
-        base
+
+        let mut loc_cfg = parent_loc.clone();
+        if let Some(pl) = self.paranoia_level {
+            loc_cfg.paranoia_level = pl;
+        }
+        if let Some(p) = self.custom_ruleset_path {
+            loc_cfg.custom_ruleset_path = Some(p);
+        }
+        if let Some(rps) = self.flood_threshold_rps {
+            loc_cfg.flood_threshold_rps = Some(rps);
+        }
+        if let Some(db) = self.geoip_country_db {
+            loc_cfg.geoip_country_db = Some(db);
+        }
+        if let Some(db) = self.geoip_asn_db {
+            loc_cfg.geoip_asn_db = Some(db);
+        }
+        if let Some(ac) = self.allow_countries {
+            loc_cfg.allow_countries = ac;
+        }
+        if let Some(dc) = self.deny_countries {
+            loc_cfg.deny_countries = dc;
+        }
+        if let Some(aa) = self.allow_asns {
+            loc_cfg.allow_asns = aa;
+        }
+        if let Some(da) = self.deny_asns {
+            loc_cfg.deny_asns = da;
+        }
+
+        (base, loc_cfg)
     }
 }
 
@@ -560,6 +862,18 @@ impl<'a> LoweringEngine<'a> {
                     self.lower_http_block(children);
                 }
             }
+            "stream" => {
+                if let Some(children) = self.require_block(stmt, 0, Some(0)) {
+                    let s = self.lower_stream_block(children);
+                    self.config.stream = Some(s);
+                }
+            }
+            "cluster" => {
+                if let Some(children) = self.require_block(stmt, 0, Some(0)) {
+                    let c = self.lower_cluster_block(children);
+                    self.config.cluster = Some(c);
+                }
+            }
             _ => self.emit_unknown_or_misplaced(stmt, "main"),
         }
     }
@@ -818,6 +1132,8 @@ impl<'a> LoweringEngine<'a> {
 
     fn lower_acme_block(&mut self, children: &[Statement]) -> AcmeConfig {
         let mut cfg = AcmeConfig::default();
+        let mut explicit_dns_provider: Option<String> = None;
+        let mut challenge_had_explicit_provider = false;
         for stmt in children {
             if !self.check_identifier_head(stmt, "acme") {
                 continue;
@@ -864,15 +1180,19 @@ impl<'a> LoweringEngine<'a> {
                                 "http-01" => cfg.challenge = AcmeChallenge::Http01,
                                 "tls-alpn-01" => cfg.challenge = AcmeChallenge::TlsAlpn01,
                                 "dns-01" => {
-                                    let provider = stmt
-                                        .args
-                                        .get(1)
-                                        .map(|p| {
-                                            extract_kv(p)
-                                                .filter(|(k, _)| *k == "provider")
-                                                .map_or_else(|| p.as_str().to_owned(), |(_, v)| v.to_owned())
-                                        })
-                                        .unwrap_or_else(|| "webhook".to_owned());
+                                    let provider = if let Some(p) = stmt.args.get(1) {
+                                        challenge_had_explicit_provider = true;
+                                        extract_kv(p)
+                                            .filter(|(k, _)| *k == "provider")
+                                            .map_or_else(
+                                                || p.as_str().to_owned(),
+                                                |(_, v)| v.to_owned(),
+                                            )
+                                    } else {
+                                        explicit_dns_provider
+                                            .clone()
+                                            .unwrap_or_else(|| "webhook".to_owned())
+                                    };
                                     cfg.challenge = AcmeChallenge::Dns01 { provider };
                                 }
                                 other => self.diagnostics.push(Diagnostic::error(
@@ -883,6 +1203,30 @@ impl<'a> LoweringEngine<'a> {
                                     Some(arg.span),
                                     None,
                                 )),
+                            }
+                        }
+                    }
+                }
+                "dns_provider" => {
+                    if self.require_simple(stmt, 1, Some(1))
+                        && let Some(arg) = stmt.args.first()
+                    {
+                        let provider = arg.as_str().trim();
+                        if provider.is_empty() {
+                            self.diagnostics.push(Diagnostic::error(
+                                DiagnosticCode::E0103,
+                                "acme 'dns_provider' cannot be empty",
+                                Some(arg.span),
+                                None,
+                            ));
+                        } else {
+                            explicit_dns_provider = Some(provider.to_owned());
+                            if matches!(cfg.challenge, AcmeChallenge::Dns01 { .. })
+                                && !challenge_had_explicit_provider
+                            {
+                                cfg.challenge = AcmeChallenge::Dns01 {
+                                    provider: provider.to_owned(),
+                                };
                             }
                         }
                     }
@@ -924,6 +1268,73 @@ impl<'a> LoweringEngine<'a> {
                 "dns_token" => {
                     if self.require_simple(stmt, 1, Some(1)) {
                         cfg.dns_token = stmt.args.first().map(|a| SecretString::new(a.as_str()));
+                    }
+                }
+                "eab_kid" => {
+                    if self.require_simple(stmt, 1, Some(1))
+                        && let Some(arg) = stmt.args.first()
+                    {
+                        if arg.as_str().trim().is_empty() {
+                            self.diagnostics.push(Diagnostic::error(
+                                DiagnosticCode::E0103,
+                                "acme 'eab_kid' cannot be empty",
+                                Some(arg.span),
+                                None,
+                            ));
+                        } else {
+                            cfg.eab_kid = Some(arg.as_str().to_owned());
+                        }
+                    }
+                }
+                "eab_hmac_key" => {
+                    if self.require_simple(stmt, 1, Some(1))
+                        && let Some(arg) = stmt.args.first()
+                    {
+                        if arg.as_str().trim().is_empty() {
+                            self.diagnostics.push(Diagnostic::error(
+                                DiagnosticCode::E0103,
+                                "acme 'eab_hmac_key' cannot be empty",
+                                Some(arg.span),
+                                None,
+                            ));
+                        } else {
+                            cfg.eab_hmac_key = Some(SecretString::new(arg.as_str()));
+                        }
+                    }
+                }
+                "dns_zone_id" => {
+                    if self.require_simple(stmt, 1, Some(1))
+                        && let Some(arg) = stmt.args.first()
+                    {
+                        if arg.as_str().trim().is_empty() {
+                            self.diagnostics.push(Diagnostic::error(
+                                DiagnosticCode::E0103,
+                                "acme 'dns_zone_id' cannot be empty",
+                                Some(arg.span),
+                                None,
+                            ));
+                        } else {
+                            cfg.dns_zone_id = Some(arg.as_str().to_owned());
+                        }
+                    }
+                }
+                "dns_webhook_url" => {
+                    if self.require_simple(stmt, 1, Some(1))
+                        && let Some(arg) = stmt.args.first()
+                    {
+                        let url = arg.as_str();
+                        if url.starts_with("https://") || url.starts_with("http://") {
+                            cfg.dns_webhook_url = Some(url.to_owned());
+                        } else {
+                            self.diagnostics.push(Diagnostic::error(
+                                DiagnosticCode::E0103,
+                                format!(
+                                    "invalid acme 'dns_webhook_url' '{url}': expected https:// or http://"
+                                ),
+                                Some(arg.span),
+                                None,
+                            ));
+                        }
                     }
                 }
                 _ => self.emit_unknown_or_misplaced(stmt, "acme"),
@@ -1060,15 +1471,73 @@ impl<'a> LoweringEngine<'a> {
                                 "crs_core" => Some(WafRuleset::CrsCore),
                                 "crs_strict" => Some(WafRuleset::CrsStrict),
                                 "custom" => {
-                                    let id = stmt.args.get(1).map_or_else(
-                                        || "custom".to_owned(),
-                                        |a| a.as_str().to_owned(),
-                                    );
-                                    Some(WafRuleset::Custom(id))
+                                    if let Some(path_arg) = stmt.args.get(1) {
+                                        let p = path_arg.as_str();
+                                        if p.trim().is_empty() {
+                                            self.diagnostics.push(Diagnostic::error(
+                                                DiagnosticCode::E0103,
+                                                "waf 'ruleset custom' path cannot be empty",
+                                                Some(path_arg.span),
+                                                None,
+                                            ));
+                                            None
+                                        } else {
+                                            partial.custom_ruleset_path = Some(PathBuf::from(p));
+                                            Some(WafRuleset::Custom(p.to_owned()))
+                                        }
+                                    } else {
+                                        Some(WafRuleset::Custom("custom".to_owned()))
+                                    }
                                 }
                                 other => Some(WafRuleset::Custom(other.to_owned())),
                             };
                         }
+                    }
+                }
+                "paranoia_level" => {
+                    if let Some(pl) = self.parse_paranoia_level(stmt) {
+                        partial.paranoia_level = Some(pl);
+                    }
+                }
+                "flood_threshold_rps" => {
+                    if let Some(rps) = self.parse_positive_u32(stmt) {
+                        partial.flood_threshold_rps = Some(rps);
+                    }
+                }
+                "geoip_country_db" => {
+                    if let Some(path) = self.parse_nonempty_path(stmt, "geoip_country_db") {
+                        partial.geoip_country_db = Some(path);
+                    }
+                }
+                "geoip_asn_db" => {
+                    if let Some(path) = self.parse_nonempty_path(stmt, "geoip_asn_db") {
+                        partial.geoip_asn_db = Some(path);
+                    }
+                }
+                "allow_country" | "allow_countries" => {
+                    if let Some(list) = self.parse_country_list(stmt) {
+                        partial
+                            .allow_countries
+                            .get_or_insert_with(Vec::new)
+                            .extend(list);
+                    }
+                }
+                "deny_country" | "deny_countries" => {
+                    if let Some(list) = self.parse_country_list(stmt) {
+                        partial
+                            .deny_countries
+                            .get_or_insert_with(Vec::new)
+                            .extend(list);
+                    }
+                }
+                "allow_asn" | "allow_asns" => {
+                    if let Some(list) = self.parse_asn_list(stmt) {
+                        partial.allow_asns.get_or_insert_with(Vec::new).extend(list);
+                    }
+                }
+                "deny_asn" | "deny_asns" => {
+                    if let Some(list) = self.parse_asn_list(stmt) {
+                        partial.deny_asns.get_or_insert_with(Vec::new).extend(list);
                     }
                 }
                 "anomaly_threshold" => {
@@ -1263,6 +1732,7 @@ impl<'a> LoweringEngine<'a> {
     fn lower_http_block(&mut self, children: &[Statement]) {
         let mut http = HttpConfig::default();
         let mut inherited = InheritedProps::default();
+        let mut own_flags = ScopeOverrideFlags::default();
         let mut raw_server_stmts: Vec<&Statement> = Vec::new();
         let mut own_upstream_deny_cidrs = false;
         let mut waf_allow_compressed_explicit = false;
@@ -1522,6 +1992,16 @@ impl<'a> LoweringEngine<'a> {
                         http.proxy_set_headers.push(h);
                     }
                 }
+                "grpc_set_header" => {
+                    if let Some(h) = self.parse_proxy_set_header(stmt) {
+                        http.proxy_set_headers.push(h.clone());
+                        if !own_flags.grpc_set_headers {
+                            inherited.grpc.set_headers.clear();
+                            own_flags.grpc_set_headers = true;
+                        }
+                        inherited.grpc.set_headers.push(h);
+                    }
+                }
                 "allow" | "deny" => {
                     if let Some(rule) = self.parse_access_rule(stmt) {
                         http.access_rules.push(rule);
@@ -1530,11 +2010,14 @@ impl<'a> LoweringEngine<'a> {
                 "waf" => {
                     if let Some(waf_children) = self.require_block(stmt, 0, Some(0)) {
                         let partial = self.lower_waf_block(waf_children);
-                        http.waf = Some(partial.merge_over(
+                        let (w, wl) = partial.merge_over(
                             http.waf.as_ref(),
+                            &inherited.waf_location,
                             &mut waf_allow_compressed_explicit,
                             &mut waf_mode_explicit,
-                        ));
+                        );
+                        http.waf = Some(w);
+                        inherited.waf_location = wl;
                     }
                 }
                 "waf_mode" => {
@@ -1553,11 +2036,21 @@ impl<'a> LoweringEngine<'a> {
                         inherited.http2 = v;
                     }
                 }
+                "http3" => {
+                    if let Some(v) = self.parse_bool_directive(stmt) {
+                        inherited.http3 = v;
+                    }
+                }
+                "quic_retry" => {
+                    if let Some(v) = self.parse_bool_directive(stmt) {
+                        inherited.quic_retry = v;
+                    }
+                }
                 name if is_ssl_directive(name) => {
                     self.apply_ssl_directive(stmt, &mut inherited.ssl);
                 }
                 name if is_inheritable_location_directive(name) => {
-                    self.apply_inheritable_prop(stmt, &mut inherited);
+                    self.apply_inheritable_prop_with_flags(stmt, &mut inherited, &mut own_flags);
                 }
                 name if is_http_tier3_directive(name) => {
                     if self.require_simple(stmt, 1, None) {
@@ -1577,6 +2070,7 @@ impl<'a> LoweringEngine<'a> {
             .clone_from(&http.proxy_set_headers);
         inherited.waf.clone_from(&http.waf);
         inherited.waf_allow_compressed_explicit = waf_allow_compressed_explicit;
+        inherited.sync_to_http(&mut http);
 
         for server_stmt in raw_server_stmts {
             if let Some(server_children) = &server_stmt.block {
@@ -1599,6 +2093,8 @@ impl<'a> LoweringEngine<'a> {
     ) -> ServerConfig {
         let mut srv = ServerConfig {
             http2: parent.http2,
+            http3: parent.http3,
+            quic_retry: parent.quic_retry,
             ssl: parent.ssl.clone(),
             underscores_in_headers: parent.underscores_in_headers,
             ..ServerConfig::default()
@@ -1609,6 +2105,7 @@ impl<'a> LoweringEngine<'a> {
         local_inherited.limit_conns.clear();
         local_inherited.error_pages.clear();
 
+        let mut own_flags = ScopeOverrideFlags::default();
         let mut own_add_headers: Vec<(HeaderDirective, SourceSpan)> = Vec::new();
         let mut own_proxy_set_headers: Vec<(HeaderDirective, SourceSpan)> = Vec::new();
         let mut own_waf: Option<WafConfig> = parent.waf.clone().map(|mut w| {
@@ -1618,8 +2115,6 @@ impl<'a> LoweringEngine<'a> {
         let mut waf_allow_compressed_explicit = parent.waf_allow_compressed_explicit;
         let mut waf_mode_explicit = false;
         let mut own_disable_symlinks: Option<DisableSymlinks> = None;
-        let mut own_proxy_cache_bypass = false;
-        let mut own_proxy_no_cache = false;
         let mut raw_location_stmts: Vec<&Statement> = Vec::new();
 
         for stmt in children {
@@ -1658,6 +2153,23 @@ impl<'a> LoweringEngine<'a> {
                         srv.http2 = v;
                     }
                 }
+                "http3" => {
+                    if let Some(v) = self.parse_bool_directive(stmt) {
+                        srv.http3 = v;
+                        local_inherited.http3 = v;
+                    }
+                }
+                "quic_retry" => {
+                    if let Some(v) = self.parse_bool_directive(stmt) {
+                        srv.quic_retry = v;
+                        local_inherited.quic_retry = v;
+                    }
+                }
+                "stub_status" => {
+                    if let Some(v) = self.parse_stub_status(stmt) {
+                        srv.stub_status = v;
+                    }
+                }
                 "acme" => {
                     if let Some(v) = self.parse_bool_directive(stmt) {
                         srv.acme_enabled = v;
@@ -1683,6 +2195,16 @@ impl<'a> LoweringEngine<'a> {
                 "proxy_set_header" => {
                     if let Some(h) = self.parse_proxy_set_header(stmt) {
                         own_proxy_set_headers.push((h, stmt.span));
+                    }
+                }
+                "grpc_set_header" => {
+                    if let Some(h) = self.parse_proxy_set_header(stmt) {
+                        own_proxy_set_headers.push((h.clone(), stmt.span));
+                        if !own_flags.grpc_set_headers {
+                            local_inherited.grpc.set_headers.clear();
+                            own_flags.grpc_set_headers = true;
+                        }
+                        local_inherited.grpc.set_headers.push(h);
                     }
                 }
                 "allow" | "deny" => {
@@ -1767,36 +2289,17 @@ impl<'a> LoweringEngine<'a> {
                         own_disable_symlinks = Some(ds);
                     }
                 }
-                "proxy_cache_bypass" => {
-                    if self.require_simple(stmt, 1, None) {
-                        if !own_proxy_cache_bypass {
-                            local_inherited.proxy_cache_bypass.clear();
-                            own_proxy_cache_bypass = true;
-                        }
-                        local_inherited
-                            .proxy_cache_bypass
-                            .extend(stmt.args.iter().map(|a| a.as_str().to_owned()));
-                    }
-                }
-                "proxy_no_cache" => {
-                    if self.require_simple(stmt, 1, None) {
-                        if !own_proxy_no_cache {
-                            local_inherited.proxy_no_cache.clear();
-                            own_proxy_no_cache = true;
-                        }
-                        local_inherited
-                            .proxy_no_cache
-                            .extend(stmt.args.iter().map(|a| a.as_str().to_owned()));
-                    }
-                }
                 "waf" => {
                     if let Some(waf_children) = self.require_block(stmt, 0, Some(0)) {
                         let partial = self.lower_waf_block(waf_children);
-                        own_waf = Some(partial.merge_over(
+                        let (w, wl) = partial.merge_over(
                             own_waf.as_ref(),
+                            &local_inherited.waf_location,
                             &mut waf_allow_compressed_explicit,
                             &mut waf_mode_explicit,
-                        ));
+                        );
+                        own_waf = Some(w);
+                        local_inherited.waf_location = wl;
                     }
                 }
                 "waf_mode" => {
@@ -1848,7 +2351,11 @@ impl<'a> LoweringEngine<'a> {
                     }
                 }
                 name if is_inheritable_location_directive(name) => {
-                    self.apply_inheritable_prop(stmt, &mut local_inherited);
+                    self.apply_inheritable_prop_with_flags(
+                        stmt,
+                        &mut local_inherited,
+                        &mut own_flags,
+                    );
                 }
                 name if is_http_tier3_directive(name) => {
                     if self.require_simple(stmt, 1, None) {
@@ -1911,6 +2418,7 @@ impl<'a> LoweringEngine<'a> {
             false,
         );
         srv.waf = own_waf;
+        local_inherited.sync_to_server(&mut srv);
 
         local_inherited.add_headers.clone_from(&srv.add_headers);
         local_inherited
@@ -1971,28 +2479,7 @@ impl<'a> LoweringEngine<'a> {
         let mut loc = LocationConfig {
             modifier,
             pattern: pattern.clone(),
-            proxy_http_version: parent.proxy_http_version.clone(),
-            proxy_connect_timeout: parent.proxy_connect_timeout,
-            proxy_read_timeout: parent.proxy_read_timeout,
-            proxy_send_timeout: parent.proxy_send_timeout,
-            proxy_buffering: parent.proxy_buffering,
-            proxy_intercept_errors: parent.proxy_intercept_errors,
-            proxy_next_upstream: parent.proxy_next_upstream.clone(),
-            proxy_next_upstream_tries: parent.proxy_next_upstream_tries,
-            proxy_next_upstream_timeout: parent.proxy_next_upstream_timeout,
-            proxy_hide_headers: parent.proxy_hide_headers.clone(),
-            proxy_pass_headers: parent.proxy_pass_headers.clone(),
-            proxy_redirects: parent.proxy_redirects.clone(),
-            proxy_ssl: parent.proxy_ssl.clone(),
-            proxy_cache: parent.proxy_cache.clone(),
-            proxy_cache_key: parent.proxy_cache_key.clone(),
-            proxy_cache_valid: parent.proxy_cache_valid.clone(),
-            proxy_cache_bypass: parent.proxy_cache_bypass.clone(),
-            proxy_no_cache: parent.proxy_no_cache.clone(),
-            expires: parent.expires.clone(),
             client_max_body_size: parent.client_max_body_size,
-            auth_request: parent.auth_request.clone(),
-            mirror: parent.mirror.clone(),
             ..LocationConfig::default()
         };
         loc.static_files
@@ -2000,6 +2487,7 @@ impl<'a> LoweringEngine<'a> {
             .clone_from(&parent.static_disable_symlinks);
 
         let mut local_inherited = parent.clone();
+        let mut own_flags = ScopeOverrideFlags::default();
         let mut own_add_headers: Vec<(HeaderDirective, SourceSpan)> = Vec::new();
         let mut own_proxy_set_headers: Vec<(HeaderDirective, SourceSpan)> = Vec::new();
         let mut own_waf: Option<WafConfig> = parent.waf.clone().map(|mut w| {
@@ -2009,12 +2497,6 @@ impl<'a> LoweringEngine<'a> {
         let mut waf_allow_compressed_explicit = parent.waf_allow_compressed_explicit;
         let mut waf_mode_explicit = false;
         let mut own_root_set = false;
-        let mut own_proxy_hide = false;
-        let mut own_proxy_pass_hdr = false;
-        let mut own_proxy_redirects = false;
-        let mut own_proxy_cache_valid = false;
-        let mut own_proxy_cache_bypass = false;
-        let mut own_proxy_no_cache = false;
         let mut proxy_pass_span: Option<SourceSpan> = None;
 
         // FastCGI builder (materialized onto `loc.fastcgi` if `fastcgi_pass` is configured)
@@ -2050,6 +2532,11 @@ impl<'a> LoweringEngine<'a> {
                         loc.internal = true;
                     }
                 }
+                "stub_status" => {
+                    if let Some(v) = self.parse_stub_status(stmt) {
+                        loc.stub_status = v;
+                    }
+                }
                 "proxy_pass" => {
                     if self.require_simple(stmt, 1, Some(1)) {
                         if let Some(arg) = stmt.args.first() {
@@ -2062,17 +2549,14 @@ impl<'a> LoweringEngine<'a> {
                     if self.require_simple(stmt, 1, Some(1)) {
                         if let Some(arg) = stmt.args.first() {
                             let target = arg.as_str();
-                            if target.starts_with("grpc://") || target.starts_with("grpcs://") {
-                                loc.grpc_pass = Some(target.to_owned());
-                            } else {
-                                self.diagnostics.push(Diagnostic::error(
+                            match validate_grpc_pass_target(target) {
+                                Ok(()) => loc.grpc_pass = Some(target.to_owned()),
+                                Err(msg) => self.diagnostics.push(Diagnostic::error(
                                     DiagnosticCode::E0103,
-                                    format!(
-                                        "invalid grpc_pass target '{target}': must start with 'grpc://' or 'grpcs://'"
-                                    ),
+                                    msg,
                                     Some(arg.span),
                                     None,
-                                ));
+                                )),
                             }
                         }
                     }
@@ -2124,163 +2608,24 @@ impl<'a> LoweringEngine<'a> {
                         fcgi_keep_conn = v;
                     }
                 }
-                "proxy_http_version" => {
-                    if let Some(ver) = self.parse_proxy_http_version(stmt) {
-                        loc.proxy_http_version = Some(ver.clone());
-                        local_inherited.proxy_http_version = Some(ver);
-                    }
-                }
-                "proxy_connect_timeout" => {
-                    if let Some(d) = self.parse_duration_directive(stmt) {
-                        loc.proxy_connect_timeout = Some(d);
-                        local_inherited.proxy_connect_timeout = Some(d);
-                    }
-                }
-                "proxy_read_timeout" | "grpc_read_timeout" => {
-                    if let Some(d) = self.parse_duration_directive(stmt) {
-                        loc.proxy_read_timeout = Some(d);
-                        local_inherited.proxy_read_timeout = Some(d);
-                    }
-                }
-                "proxy_send_timeout" | "grpc_send_timeout" => {
-                    if let Some(d) = self.parse_duration_directive(stmt) {
-                        loc.proxy_send_timeout = Some(d);
-                        local_inherited.proxy_send_timeout = Some(d);
-                    }
-                }
-                "proxy_buffering" => {
-                    if let Some(v) = self.parse_bool_directive(stmt) {
-                        loc.proxy_buffering = Some(v);
-                        local_inherited.proxy_buffering = Some(v);
-                    }
-                }
-                "proxy_intercept_errors" => {
-                    if let Some(v) = self.parse_bool_directive(stmt) {
-                        loc.proxy_intercept_errors = v;
-                        local_inherited.proxy_intercept_errors = v;
-                    }
-                }
-                "proxy_next_upstream" => {
-                    if let Some(conds) = self.parse_proxy_next_upstream(stmt) {
-                        loc.proxy_next_upstream.clone_from(&conds);
-                        local_inherited.proxy_next_upstream = conds;
-                    }
-                }
-                "proxy_next_upstream_tries" => {
-                    if let Some(n) = self.parse_u32_directive(stmt) {
-                        loc.proxy_next_upstream_tries = Some(n);
-                        local_inherited.proxy_next_upstream_tries = Some(n);
-                    }
-                }
-                "proxy_next_upstream_timeout" => {
-                    if let Some(d) = self.parse_duration_directive(stmt) {
-                        loc.proxy_next_upstream_timeout = Some(d);
-                        local_inherited.proxy_next_upstream_timeout = Some(d);
-                    }
-                }
-                "proxy_hide_header" => {
-                    if self.require_simple(stmt, 1, Some(1)) {
-                        if !own_proxy_hide {
-                            loc.proxy_hide_headers.clear();
-                            own_proxy_hide = true;
-                        }
-                        if let Some(arg) = stmt.args.first() {
-                            loc.proxy_hide_headers.push(arg.as_str().to_owned());
-                        }
-                    }
-                }
-                "proxy_pass_header" => {
-                    if self.require_simple(stmt, 1, Some(1)) {
-                        if !own_proxy_pass_hdr {
-                            loc.proxy_pass_headers.clear();
-                            own_proxy_pass_hdr = true;
-                        }
-                        if let Some(arg) = stmt.args.first() {
-                            loc.proxy_pass_headers.push(arg.as_str().to_owned());
-                        }
-                    }
-                }
-                "proxy_redirect" => {
-                    if let Some(pair) = self.parse_proxy_redirect(stmt) {
-                        if !own_proxy_redirects {
-                            loc.proxy_redirects.clear();
-                            own_proxy_redirects = true;
-                        }
-                        if let Some(p) = pair {
-                            loc.proxy_redirects.push(p);
-                        }
-                    }
-                }
-                name if is_proxy_ssl_directive(name) => {
-                    self.apply_proxy_ssl_directive(stmt, &mut loc.proxy_ssl);
-                }
-                "proxy_cache" => {
-                    if self.require_simple(stmt, 1, Some(1)) {
-                        if let Some(arg) = stmt.args.first() {
-                            if arg.as_str() == "off" {
-                                loc.proxy_cache = None;
-                            } else {
-                                self.meta
-                                    .proxy_cache_refs
-                                    .push((arg.as_str().to_owned(), arg.span));
-                                loc.proxy_cache = Some(arg.as_str().to_owned());
-                            }
-                        }
-                    }
-                }
-                "proxy_cache_key" => {
-                    if self.require_simple(stmt, 1, Some(1)) {
-                        loc.proxy_cache_key = stmt.args.first().map(|a| a.as_str().to_owned());
-                    }
-                }
-                "proxy_cache_valid" => {
-                    if let Some(entry) = self.parse_proxy_cache_valid(stmt) {
-                        if !own_proxy_cache_valid {
-                            loc.proxy_cache_valid.clear();
-                            own_proxy_cache_valid = true;
-                        }
-                        loc.proxy_cache_valid.push(entry);
-                    }
-                }
-                "proxy_cache_bypass" => {
-                    if self.require_simple(stmt, 1, None) {
-                        if !own_proxy_cache_bypass {
-                            loc.proxy_cache_bypass.clear();
-                            own_proxy_cache_bypass = true;
-                        }
-                        loc.proxy_cache_bypass
-                            .extend(stmt.args.iter().map(|a| a.as_str().to_owned()));
-                    }
-                }
-                "proxy_no_cache" => {
-                    if self.require_simple(stmt, 1, None) {
-                        if !own_proxy_no_cache {
-                            loc.proxy_no_cache.clear();
-                            own_proxy_no_cache = true;
-                        }
-                        loc.proxy_no_cache
-                            .extend(stmt.args.iter().map(|a| a.as_str().to_owned()));
-                    }
-                }
-                "proxy_set_header" | "grpc_set_header" => {
+                "proxy_set_header" => {
                     if let Some(h) = self.parse_proxy_set_header(stmt) {
                         own_proxy_set_headers.push((h, stmt.span));
+                    }
+                }
+                "grpc_set_header" => {
+                    if let Some(h) = self.parse_proxy_set_header(stmt) {
+                        own_proxy_set_headers.push((h, stmt.span));
+                        self.apply_inheritable_prop_with_flags(
+                            stmt,
+                            &mut local_inherited,
+                            &mut own_flags,
+                        );
                     }
                 }
                 "add_header" => {
                     if let Some(h) = self.parse_add_header(stmt) {
                         own_add_headers.push((h, stmt.span));
-                    }
-                }
-                "expires" => {
-                    if self.require_simple(stmt, 1, Some(2)) {
-                        let joined = stmt
-                            .args
-                            .iter()
-                            .map(Argument::as_str)
-                            .collect::<Vec<_>>()
-                            .join(" ");
-                        loc.expires = Some(joined);
                     }
                 }
                 "client_max_body_size" => {
@@ -2410,56 +2755,17 @@ impl<'a> LoweringEngine<'a> {
                         loc.static_files.disable_symlinks_explicit = true;
                     }
                 }
-                "auth_request" => {
-                    if self.require_simple(stmt, 1, Some(1)) {
-                        if let Some(arg) = stmt.args.first() {
-                            if arg.as_str() == "off" {
-                                loc.auth_request = None;
-                            } else {
-                                loc.auth_request
-                                    .get_or_insert_with(AuthRequestConfig::default)
-                                    .uri = Some(arg.as_str().to_owned());
-                            }
-                        }
-                    }
-                }
-                "auth_request_set" => {
-                    if let Some((var, val)) = self.parse_set_directive(stmt) {
-                        loc.auth_request
-                            .get_or_insert_with(AuthRequestConfig::default)
-                            .set_vars
-                            .push((var, val));
-                    }
-                }
-                "mirror" => {
-                    if self.require_simple(stmt, 1, Some(1)) {
-                        if let Some(arg) = stmt.args.first() {
-                            if arg.as_str() == "off" {
-                                loc.mirror = None;
-                            } else {
-                                loc.mirror
-                                    .get_or_insert_with(MirrorConfig::default)
-                                    .uris
-                                    .push(arg.as_str().to_owned());
-                            }
-                        }
-                    }
-                }
-                "mirror_request_body" => {
-                    if let Some(v) = self.parse_bool_directive(stmt) {
-                        loc.mirror
-                            .get_or_insert_with(MirrorConfig::default)
-                            .mirror_request_body = v;
-                    }
-                }
                 "waf" => {
                     if let Some(waf_children) = self.require_block(stmt, 0, Some(0)) {
                         let partial = self.lower_waf_block(waf_children);
-                        own_waf = Some(partial.merge_over(
+                        let (w, wl) = partial.merge_over(
                             own_waf.as_ref(),
+                            &local_inherited.waf_location,
                             &mut waf_allow_compressed_explicit,
                             &mut waf_mode_explicit,
-                        ));
+                        );
+                        own_waf = Some(w);
+                        local_inherited.waf_location = wl;
                     }
                 }
                 "waf_mode" => {
@@ -2483,6 +2789,13 @@ impl<'a> LoweringEngine<'a> {
                 }
                 "error_log" => {
                     let _ = self.parse_error_log(stmt);
+                }
+                name if is_inheritable_location_directive(name) => {
+                    self.apply_inheritable_prop_with_flags(
+                        stmt,
+                        &mut local_inherited,
+                        &mut own_flags,
+                    );
                 }
                 name if is_http_tier3_directive(name) => {
                     if self.require_simple(stmt, 1, None) {
@@ -2543,6 +2856,7 @@ impl<'a> LoweringEngine<'a> {
             false,
         );
         loc.waf = own_waf;
+        local_inherited.sync_to_location(&mut loc);
 
         self.meta.location_checks.push(LocationCheckMeta {
             modifier,
@@ -2565,32 +2879,6 @@ impl<'a> LoweringEngine<'a> {
             .static_disable_symlinks
             .clone_from(&loc.static_files.disable_symlinks);
         local_inherited.error_pages.clone_from(&loc.error_pages);
-        local_inherited.proxy_ssl.clone_from(&loc.proxy_ssl);
-        local_inherited.proxy_cache.clone_from(&loc.proxy_cache);
-        local_inherited
-            .proxy_cache_key
-            .clone_from(&loc.proxy_cache_key);
-        local_inherited
-            .proxy_cache_valid
-            .clone_from(&loc.proxy_cache_valid);
-        local_inherited
-            .proxy_cache_bypass
-            .clone_from(&loc.proxy_cache_bypass);
-        local_inherited
-            .proxy_no_cache
-            .clone_from(&loc.proxy_no_cache);
-        local_inherited
-            .proxy_hide_headers
-            .clone_from(&loc.proxy_hide_headers);
-        local_inherited
-            .proxy_pass_headers
-            .clone_from(&loc.proxy_pass_headers);
-        local_inherited
-            .proxy_redirects
-            .clone_from(&loc.proxy_redirects);
-        local_inherited.expires.clone_from(&loc.expires);
-        local_inherited.auth_request.clone_from(&loc.auth_request);
-        local_inherited.mirror.clone_from(&loc.mirror);
         if !fcgi_params.is_empty() {
             local_inherited.fastcgi_params = fcgi_params;
         }
@@ -3752,7 +4040,12 @@ impl<'a> LoweringEngine<'a> {
     // Shared Individual Directive Parsers
     // ========================================================================
 
-    fn apply_inheritable_prop(&mut self, stmt: &Statement, props: &mut InheritedProps) {
+    fn apply_inheritable_prop_with_flags(
+        &mut self,
+        stmt: &Statement,
+        props: &mut InheritedProps,
+        flags: &mut ScopeOverrideFlags,
+    ) {
         match stmt.name() {
             "proxy_http_version" => {
                 if let Some(ver) = self.parse_proxy_http_version(stmt) {
@@ -3764,15 +4057,49 @@ impl<'a> LoweringEngine<'a> {
                     props.proxy_connect_timeout = Some(d);
                 }
             }
-            "proxy_read_timeout" | "grpc_read_timeout" => {
+            "proxy_read_timeout" => {
                 if let Some(d) = self.parse_duration_directive(stmt) {
                     props.proxy_read_timeout = Some(d);
                 }
             }
-            "proxy_send_timeout" | "grpc_send_timeout" => {
+            "proxy_send_timeout" => {
                 if let Some(d) = self.parse_duration_directive(stmt) {
                     props.proxy_send_timeout = Some(d);
                 }
+            }
+            "grpc_connect_timeout" => {
+                if let Some(d) = self.parse_duration_directive(stmt) {
+                    props.grpc.connect_timeout = Some(d);
+                }
+            }
+            "grpc_read_timeout" => {
+                if let Some(d) = self.parse_duration_directive(stmt) {
+                    props.proxy_read_timeout = Some(d);
+                    props.grpc.read_timeout = Some(d);
+                }
+            }
+            "grpc_send_timeout" => {
+                if let Some(d) = self.parse_duration_directive(stmt) {
+                    props.proxy_send_timeout = Some(d);
+                    props.grpc.send_timeout = Some(d);
+                }
+            }
+            "grpc_next_upstream" => {
+                if let Some(conds) = self.parse_proxy_next_upstream(stmt) {
+                    props.grpc.next_upstream = conds;
+                }
+            }
+            "grpc_set_header" => {
+                if let Some(h) = self.parse_proxy_set_header(stmt) {
+                    if !flags.grpc_set_headers {
+                        props.grpc.set_headers.clear();
+                        flags.grpc_set_headers = true;
+                    }
+                    props.grpc.set_headers.push(h);
+                }
+            }
+            name if is_grpc_ssl_directive(name) => {
+                self.apply_grpc_ssl_directive(stmt, &mut props.grpc.ssl);
             }
             "proxy_buffering" => {
                 if let Some(v) = self.parse_bool_directive(stmt) {
@@ -3782,6 +4109,41 @@ impl<'a> LoweringEngine<'a> {
             "proxy_intercept_errors" => {
                 if let Some(v) = self.parse_bool_directive(stmt) {
                     props.proxy_intercept_errors = v;
+                }
+            }
+            "proxy_pass_request_body" => {
+                if let Some(v) = self.parse_bool_directive(stmt) {
+                    props.proxy_pass_request_body = v;
+                }
+            }
+            "proxy_pass_request_headers" => {
+                if let Some(v) = self.parse_bool_directive(stmt) {
+                    props.proxy_pass_request_headers = v;
+                }
+            }
+            "absolute_redirect" => {
+                if let Some(v) = self.parse_bool_directive(stmt) {
+                    props.absolute_redirect = v;
+                }
+            }
+            "port_in_redirect" => {
+                if let Some(v) = self.parse_bool_directive(stmt) {
+                    props.port_in_redirect = v;
+                }
+            }
+            "server_name_in_redirect" => {
+                if let Some(v) = self.parse_bool_directive(stmt) {
+                    props.server_name_in_redirect = v;
+                }
+            }
+            "fastcgi_intercept_errors" => {
+                if let Some(v) = self.parse_bool_directive(stmt) {
+                    props.fastcgi_intercept_errors = v;
+                }
+            }
+            "proxy_protocol" => {
+                if let Some(v) = self.parse_bool_directive(stmt) {
+                    props.proxy_protocol = v;
                 }
             }
             "proxy_next_upstream" => {
@@ -3801,6 +4163,10 @@ impl<'a> LoweringEngine<'a> {
             }
             "proxy_hide_header" => {
                 if self.require_simple(stmt, 1, Some(1)) {
+                    if !flags.proxy_hide_headers {
+                        props.proxy_hide_headers.clear();
+                        flags.proxy_hide_headers = true;
+                    }
                     if let Some(arg) = stmt.args.first() {
                         props.proxy_hide_headers.push(arg.as_str().to_owned());
                     }
@@ -3808,16 +4174,35 @@ impl<'a> LoweringEngine<'a> {
             }
             "proxy_pass_header" => {
                 if self.require_simple(stmt, 1, Some(1)) {
+                    if !flags.proxy_pass_headers {
+                        props.proxy_pass_headers.clear();
+                        flags.proxy_pass_headers = true;
+                    }
                     if let Some(arg) = stmt.args.first() {
                         props.proxy_pass_headers.push(arg.as_str().to_owned());
                     }
                 }
             }
             "proxy_redirect" => {
-                if let Some(opt_pair) = self.parse_proxy_redirect(stmt) {
+                if let Some((opt_pair, rule)) = self.parse_proxy_redirect(stmt) {
+                    if !flags.proxy_redirects {
+                        props.proxy_redirects.clear();
+                        props.proxy_redirect_rules.clear();
+                        flags.proxy_redirects = true;
+                    }
                     match opt_pair {
-                        Some(pair) => props.proxy_redirects.push(pair),
-                        None => props.proxy_redirects.clear(),
+                        Some(pair) => {
+                            props.proxy_redirects.push(pair);
+                            if props.proxy_redirect_rules.as_slice() == [ProxyRedirectRule::Off] {
+                                props.proxy_redirect_rules.clear();
+                            }
+                            props.proxy_redirect_rules.push(rule);
+                        }
+                        None => {
+                            props.proxy_redirects.clear();
+                            props.proxy_redirect_rules.clear();
+                            props.proxy_redirect_rules.push(ProxyRedirectRule::Off);
+                        }
                     }
                 }
             }
@@ -3845,11 +4230,19 @@ impl<'a> LoweringEngine<'a> {
             }
             "proxy_cache_valid" => {
                 if let Some(entry) = self.parse_proxy_cache_valid(stmt) {
+                    if !flags.proxy_cache_valid {
+                        props.proxy_cache_valid.clear();
+                        flags.proxy_cache_valid = true;
+                    }
                     props.proxy_cache_valid.push(entry);
                 }
             }
             "proxy_cache_bypass" => {
                 if self.require_simple(stmt, 1, None) {
+                    if !flags.proxy_cache_bypass {
+                        props.proxy_cache_bypass.clear();
+                        flags.proxy_cache_bypass = true;
+                    }
                     props
                         .proxy_cache_bypass
                         .extend(stmt.args.iter().map(|a| a.as_str().to_owned()));
@@ -3857,9 +4250,509 @@ impl<'a> LoweringEngine<'a> {
             }
             "proxy_no_cache" => {
                 if self.require_simple(stmt, 1, None) {
+                    if !flags.proxy_no_cache {
+                        props.proxy_no_cache.clear();
+                        flags.proxy_no_cache = true;
+                    }
                     props
                         .proxy_no_cache
                         .extend(stmt.args.iter().map(|a| a.as_str().to_owned()));
+                }
+            }
+            "proxy_cache_lock" => {
+                if let Some(v) = self.parse_bool_directive(stmt) {
+                    props.proxy_cache_lock = v;
+                }
+            }
+            "proxy_cache_use_stale" => {
+                if let Some(conds) = self.parse_proxy_cache_use_stale(stmt) {
+                    if !flags.proxy_cache_use_stale {
+                        props.proxy_cache_use_stale.clear();
+                        flags.proxy_cache_use_stale = true;
+                    }
+                    if conds.is_empty() {
+                        props.proxy_cache_use_stale.clear();
+                    } else {
+                        props.proxy_cache_use_stale.extend(conds);
+                    }
+                }
+            }
+            "proxy_cache_methods" => {
+                if let Some(methods) = self.parse_proxy_cache_methods(stmt) {
+                    if !flags.proxy_cache_methods {
+                        props.proxy_cache_methods.clear();
+                        flags.proxy_cache_methods = true;
+                    }
+                    for m in methods {
+                        if !props.proxy_cache_methods.contains(&m) {
+                            props.proxy_cache_methods.push(m);
+                        }
+                    }
+                }
+            }
+            "proxy_cache_min_uses" => {
+                if let Some(n) = self.parse_positive_u32(stmt) {
+                    props.proxy_cache_min_uses = n;
+                }
+            }
+            "proxy_cookie_domain" => {
+                if let Some(opt_rule) = self.parse_proxy_cookie_rewrite(stmt, "proxy_cookie_domain")
+                {
+                    if !flags.proxy_cookie_domains {
+                        props.proxy_cookie_domains.clear();
+                        flags.proxy_cookie_domains = true;
+                    }
+                    match opt_rule {
+                        Some(rule) => props.proxy_cookie_domains.push(rule),
+                        None => props.proxy_cookie_domains.clear(),
+                    }
+                }
+            }
+            "proxy_cookie_path" => {
+                if let Some(opt_rule) = self.parse_proxy_cookie_rewrite(stmt, "proxy_cookie_path") {
+                    if !flags.proxy_cookie_paths {
+                        props.proxy_cookie_paths.clear();
+                        flags.proxy_cookie_paths = true;
+                    }
+                    match opt_rule {
+                        Some(rule) => props.proxy_cookie_paths.push(rule),
+                        None => props.proxy_cookie_paths.clear(),
+                    }
+                }
+            }
+            "proxy_cookie_flags" => {
+                if let Some(opt_rule) = self.parse_proxy_cookie_flags(stmt) {
+                    if !flags.proxy_cookie_flags {
+                        props.proxy_cookie_flags.clear();
+                        flags.proxy_cookie_flags = true;
+                    }
+                    match opt_rule {
+                        Some(rule) => props.proxy_cookie_flags.push(rule),
+                        None => props.proxy_cookie_flags.clear(),
+                    }
+                }
+            }
+            "sub_filter" => {
+                if self.require_simple(stmt, 2, Some(2))
+                    && let (Some(pat), Some(repl)) = (stmt.args.first(), stmt.args.get(1))
+                {
+                    if pat.as_str().is_empty() {
+                        self.diagnostics.push(Diagnostic::error(
+                            DiagnosticCode::E0103,
+                            "sub_filter pattern cannot be empty",
+                            Some(pat.span),
+                            None,
+                        ));
+                    } else {
+                        if !flags.sub_filters {
+                            props.sub_filters.clear();
+                            flags.sub_filters = true;
+                        }
+                        props.sub_filters.push(SubFilterRule {
+                            pattern: pat.as_str().to_owned(),
+                            replacement: repl.as_str().to_owned(),
+                        });
+                    }
+                }
+            }
+            "sub_filter_once" => {
+                if let Some(v) = self.parse_bool_directive(stmt) {
+                    props.sub_filter_once = v;
+                }
+            }
+            "sub_filter_types" => {
+                if self.require_simple(stmt, 1, None) {
+                    if !flags.sub_filter_types {
+                        props.sub_filter_types.clear();
+                        flags.sub_filter_types = true;
+                    }
+                    props
+                        .sub_filter_types
+                        .extend(stmt.args.iter().map(|a| a.as_str().to_owned()));
+                }
+            }
+            "gzip_static" => {
+                if let Some(mode) = self.parse_static_compression_mode(stmt) {
+                    props.compression_ext.gzip_static = mode;
+                }
+            }
+            "brotli_static" => {
+                if let Some(mode) = self.parse_static_compression_mode(stmt) {
+                    props.compression_ext.brotli_static = mode;
+                }
+            }
+            "zstd_static" => {
+                if let Some(mode) = self.parse_static_compression_mode(stmt) {
+                    props.compression_ext.zstd_static = mode;
+                }
+            }
+            "brotli_comp_level" => {
+                if let Some(lvl) = self.parse_bounded_u32(stmt, 1, 11) {
+                    props.compression_ext.brotli_comp_level = lvl;
+                }
+            }
+            "zstd_comp_level" => {
+                if let Some(lvl) = self.parse_bounded_u32(stmt, 1, 21) {
+                    props.compression_ext.zstd_comp_level = lvl;
+                }
+            }
+            "autoindex_format" => {
+                if let Some(fmt) = self.parse_autoindex_format(stmt) {
+                    props.autoindex_options.format = fmt;
+                }
+            }
+            "autoindex_exact_size" => {
+                if let Some(v) = self.parse_bool_directive(stmt) {
+                    props.autoindex_options.exact_size = v;
+                }
+            }
+            "autoindex_localtime" => {
+                if let Some(v) = self.parse_bool_directive(stmt) {
+                    props.autoindex_options.localtime = v;
+                }
+            }
+            "fastcgi_next_upstream" => {
+                if let Some(conds) = self.parse_proxy_next_upstream(stmt) {
+                    props.fastcgi_ext.next_upstream = conds;
+                }
+            }
+            "fastcgi_cache" => {
+                if self.require_simple(stmt, 1, Some(1))
+                    && let Some(arg) = stmt.args.first()
+                {
+                    if arg.as_str() == "off" {
+                        props.fastcgi_ext.cache = None;
+                    } else {
+                        self.meta
+                            .fastcgi_cache_refs
+                            .push((arg.as_str().to_owned(), arg.span));
+                        props.fastcgi_ext.cache = Some(arg.as_str().to_owned());
+                    }
+                }
+            }
+            "fastcgi_cache_key" => {
+                if self.require_simple(stmt, 1, Some(1)) {
+                    props.fastcgi_ext.cache_key = stmt.args.first().map(|a| a.as_str().to_owned());
+                }
+            }
+            "fastcgi_cache_valid" => {
+                if let Some(entry) = self.parse_proxy_cache_valid(stmt) {
+                    if !flags.fastcgi_cache_valid {
+                        props.fastcgi_ext.cache_valid.clear();
+                        flags.fastcgi_cache_valid = true;
+                    }
+                    props.fastcgi_ext.cache_valid.push(entry);
+                }
+            }
+            "fastcgi_buffering" => {
+                if let Some(v) = self.parse_bool_directive(stmt) {
+                    props.fastcgi_ext.buffering = v;
+                }
+            }
+            "auth_basic" => {
+                if self.require_simple(stmt, 1, Some(1))
+                    && let Some(arg) = stmt.args.first()
+                {
+                    if arg.as_str() == "off" {
+                        if let Some(ab) = &mut props.auth_basic {
+                            ab.realm = None;
+                        }
+                    } else if arg.as_str().is_empty() {
+                        self.diagnostics.push(Diagnostic::error(
+                            DiagnosticCode::E0103,
+                            "auth_basic realm cannot be empty",
+                            Some(arg.span),
+                            None,
+                        ));
+                    } else {
+                        props
+                            .auth_basic
+                            .get_or_insert_with(AuthBasicConfig::default)
+                            .realm = Some(arg.as_str().to_owned());
+                    }
+                }
+            }
+            "auth_basic_user_file" => {
+                if let Some(path) = self.parse_nonempty_string(stmt, "auth_basic_user_file") {
+                    props
+                        .auth_basic
+                        .get_or_insert_with(AuthBasicConfig::default)
+                        .user_file = Some(path);
+                }
+            }
+            "auth_jwt" => {
+                if self.require_simple(stmt, 1, Some(1))
+                    && let Some(arg) = stmt.args.first()
+                {
+                    if arg.as_str() == "off" {
+                        if let Some(jwt) = &mut props.auth_jwt {
+                            jwt.realm = None;
+                        }
+                    } else if arg.as_str().is_empty() {
+                        self.diagnostics.push(Diagnostic::error(
+                            DiagnosticCode::E0103,
+                            "auth_jwt realm cannot be empty",
+                            Some(arg.span),
+                            None,
+                        ));
+                    } else {
+                        props
+                            .auth_jwt
+                            .get_or_insert_with(AuthJwtConfig::default)
+                            .realm = Some(arg.as_str().to_owned());
+                    }
+                }
+            }
+            "auth_jwt_key_file" => {
+                if let Some(path) = self.parse_nonempty_string(stmt, "auth_jwt_key_file") {
+                    props
+                        .auth_jwt
+                        .get_or_insert_with(AuthJwtConfig::default)
+                        .key_file = Some(path);
+                }
+            }
+            "auth_jwt_secret" => {
+                if let Some(sec) = self.parse_nonempty_string(stmt, "auth_jwt_secret") {
+                    props
+                        .auth_jwt
+                        .get_or_insert_with(AuthJwtConfig::default)
+                        .secret = Some(SecretString::new(sec));
+                }
+            }
+            "auth_jwt_jwks_uri" => {
+                if self.require_simple(stmt, 1, Some(1))
+                    && let Some(arg) = stmt.args.first()
+                {
+                    let url = arg.as_str();
+                    if url.starts_with("https://") || url.starts_with("http://") {
+                        props
+                            .auth_jwt
+                            .get_or_insert_with(AuthJwtConfig::default)
+                            .jwks_uri = Some(url.to_owned());
+                    } else {
+                        self.diagnostics.push(Diagnostic::error(
+                            DiagnosticCode::E0103,
+                            format!(
+                                "invalid auth_jwt_jwks_uri '{url}': expected http:// or https://"
+                            ),
+                            Some(arg.span),
+                            None,
+                        ));
+                    }
+                }
+            }
+            "auth_jwt_alg" => {
+                if self.require_simple(stmt, 1, Some(1))
+                    && let Some(arg) = stmt.args.first()
+                {
+                    let alg = arg.as_str();
+                    if matches!(
+                        alg,
+                        "HS256"
+                            | "HS384"
+                            | "HS512"
+                            | "RS256"
+                            | "RS384"
+                            | "RS512"
+                            | "ES256"
+                            | "ES384"
+                            | "EdDSA"
+                    ) {
+                        props
+                            .auth_jwt
+                            .get_or_insert_with(AuthJwtConfig::default)
+                            .alg = Some(alg.to_owned());
+                    } else {
+                        self.diagnostics.push(Diagnostic::error(
+                            DiagnosticCode::E0103,
+                            format!("invalid auth_jwt_alg '{alg}'"),
+                            Some(arg.span),
+                            None,
+                        ));
+                    }
+                }
+            }
+            "auth_jwt_iss" => {
+                if let Some(iss) = self.parse_nonempty_string(stmt, "auth_jwt_iss") {
+                    props
+                        .auth_jwt
+                        .get_or_insert_with(AuthJwtConfig::default)
+                        .iss = Some(iss);
+                }
+            }
+            "auth_jwt_aud" => {
+                if let Some(aud) = self.parse_nonempty_string(stmt, "auth_jwt_aud") {
+                    props
+                        .auth_jwt
+                        .get_or_insert_with(AuthJwtConfig::default)
+                        .aud = Some(aud);
+                }
+            }
+            "auth_apikey" => {
+                if let Some(v) = self.parse_bool_directive(stmt) {
+                    props
+                        .auth_apikey
+                        .get_or_insert_with(AuthApiKeyConfig::default)
+                        .enabled = v;
+                }
+            }
+            "auth_apikey_header" => {
+                if let Some(hdr) = self.parse_nonempty_string(stmt, "auth_apikey_header") {
+                    props
+                        .auth_apikey
+                        .get_or_insert_with(AuthApiKeyConfig::default)
+                        .header = Some(hdr);
+                }
+            }
+            "auth_apikey_query" => {
+                if let Some(q) = self.parse_nonempty_string(stmt, "auth_apikey_query") {
+                    props
+                        .auth_apikey
+                        .get_or_insert_with(AuthApiKeyConfig::default)
+                        .query = Some(q);
+                }
+            }
+            "auth_apikey_client" | "auth_apikey_clients" => {
+                if self.require_simple(stmt, 1, None) {
+                    let ak = props
+                        .auth_apikey
+                        .get_or_insert_with(AuthApiKeyConfig::default);
+                    if !flags.auth_apikey_clients {
+                        ak.clients.clear();
+                        flags.auth_apikey_clients = true;
+                    }
+                    for arg in &stmt.args {
+                        if arg.as_str().trim().is_empty() {
+                            self.diagnostics.push(Diagnostic::error(
+                                DiagnosticCode::E0103,
+                                "API key client token cannot be empty",
+                                Some(arg.span),
+                                None,
+                            ));
+                        } else {
+                            ak.clients.push(SecretString::new(arg.as_str()));
+                        }
+                    }
+                }
+            }
+            "auth_hmac" => {
+                if let Some(v) = self.parse_bool_directive(stmt) {
+                    props
+                        .auth_hmac
+                        .get_or_insert_with(AuthHmacConfig::default)
+                        .enabled = v;
+                }
+            }
+            "auth_hmac_header" => {
+                if let Some(hdr) = self.parse_nonempty_string(stmt, "auth_hmac_header") {
+                    props
+                        .auth_hmac
+                        .get_or_insert_with(AuthHmacConfig::default)
+                        .header = Some(hdr);
+                }
+            }
+            "auth_hmac_secret" => {
+                if let Some(sec) = self.parse_nonempty_string(stmt, "auth_hmac_secret") {
+                    props
+                        .auth_hmac
+                        .get_or_insert_with(AuthHmacConfig::default)
+                        .secret = Some(SecretString::new(sec));
+                }
+            }
+            "auth_hmac_alg" => {
+                if self.require_simple(stmt, 1, Some(1))
+                    && let Some(arg) = stmt.args.first()
+                {
+                    let lower = arg.as_str().to_ascii_lowercase();
+                    if matches!(
+                        lower.as_str(),
+                        "sha256"
+                            | "sha384"
+                            | "sha512"
+                            | "hmac-sha256"
+                            | "hmac-sha384"
+                            | "hmac-sha512"
+                    ) {
+                        props
+                            .auth_hmac
+                            .get_or_insert_with(AuthHmacConfig::default)
+                            .alg = Some(lower);
+                    } else {
+                        self.diagnostics.push(Diagnostic::error(
+                            DiagnosticCode::E0103,
+                            format!("invalid auth_hmac_alg '{}'", arg.as_str()),
+                            Some(arg.span),
+                            None,
+                        ));
+                    }
+                }
+            }
+            "wasm_filter" => {
+                if let Some(opt_wf) = self.parse_wasm_filter(stmt) {
+                    if !flags.wasm_filters {
+                        props.wasm_filters.clear();
+                        flags.wasm_filters = true;
+                    }
+                    match opt_wf {
+                        Some(wf) => props.wasm_filters.push(wf),
+                        None => props.wasm_filters.clear(),
+                    }
+                }
+            }
+            "paranoia_level" => {
+                if let Some(pl) = self.parse_paranoia_level(stmt) {
+                    props.waf_location.paranoia_level = pl;
+                }
+            }
+            "flood_threshold_rps" => {
+                if let Some(rps) = self.parse_positive_u32(stmt) {
+                    props.waf_location.flood_threshold_rps = Some(rps);
+                }
+            }
+            "geoip_country_db" => {
+                if let Some(path) = self.parse_nonempty_path(stmt, "geoip_country_db") {
+                    props.waf_location.geoip_country_db = Some(path);
+                }
+            }
+            "geoip_asn_db" => {
+                if let Some(path) = self.parse_nonempty_path(stmt, "geoip_asn_db") {
+                    props.waf_location.geoip_asn_db = Some(path);
+                }
+            }
+            "allow_country" | "allow_countries" => {
+                if let Some(list) = self.parse_country_list(stmt) {
+                    if !flags.allow_countries {
+                        props.waf_location.allow_countries.clear();
+                        flags.allow_countries = true;
+                    }
+                    props.waf_location.allow_countries.extend(list);
+                }
+            }
+            "deny_country" | "deny_countries" => {
+                if let Some(list) = self.parse_country_list(stmt) {
+                    if !flags.deny_countries {
+                        props.waf_location.deny_countries.clear();
+                        flags.deny_countries = true;
+                    }
+                    props.waf_location.deny_countries.extend(list);
+                }
+            }
+            "allow_asn" | "allow_asns" => {
+                if let Some(list) = self.parse_asn_list(stmt) {
+                    if !flags.allow_asns {
+                        props.waf_location.allow_asns.clear();
+                        flags.allow_asns = true;
+                    }
+                    props.waf_location.allow_asns.extend(list);
+                }
+            }
+            "deny_asn" | "deny_asns" => {
+                if let Some(list) = self.parse_asn_list(stmt) {
+                    if !flags.deny_asns {
+                        props.waf_location.deny_asns.clear();
+                        flags.deny_asns = true;
+                    }
+                    props.waf_location.deny_asns.extend(list);
                 }
             }
             "expires" => {
@@ -3998,11 +4891,6 @@ impl<'a> LoweringEngine<'a> {
                         .mirror_request_body = v;
                 }
             }
-            "grpc_set_header" => {
-                if let Some(h) = self.parse_proxy_set_header(stmt) {
-                    props.proxy_set_headers.push(h);
-                }
-            }
             _ => {}
         }
     }
@@ -4089,6 +4977,40 @@ impl<'a> LoweringEngine<'a> {
                 if let Some(v) = self.parse_bool_directive(stmt) {
                     ssl.reject_handshake = v;
                 }
+            }
+            _ => {}
+        }
+    }
+
+    fn apply_grpc_ssl_directive(&mut self, stmt: &Statement, gssl: &mut ProxySslConfig) {
+        match stmt.name() {
+            "grpc_ssl_verify" => {
+                if let Some(v) = self.parse_bool_directive(stmt) {
+                    gssl.verify = v;
+                }
+            }
+            "grpc_ssl_trusted_certificate" => {
+                if self.require_simple(stmt, 1, Some(1)) {
+                    gssl.trusted_certificate = stmt.args.first().map(|a| a.as_str().to_owned());
+                }
+            }
+            "grpc_ssl_server_name" => {
+                if let Some(v) = self.parse_bool_directive(stmt) {
+                    gssl.server_name = v;
+                }
+            }
+            "grpc_ssl_name" => {
+                if self.require_simple(stmt, 1, Some(1)) {
+                    gssl.name = stmt.args.first().map(|a| a.as_str().to_owned());
+                }
+            }
+            "grpc_ssl_certificate" => {
+                if self.require_simple(stmt, 1, Some(1)) {
+                    gssl.certificate = stmt.args.first().map(|a| a.as_str().to_owned());
+                }
+            }
+            "grpc_ssl_certificate_key" if self.require_simple(stmt, 1, Some(1)) => {
+                gssl.certificate_key = stmt.args.first().map(|a| SecretString::new(a.as_str()));
             }
             _ => {}
         }
@@ -4258,6 +5180,7 @@ impl<'a> LoweringEngine<'a> {
             match opt.as_str() {
                 "ssl" => cfg.ssl = true,
                 "http2" => cfg.http2 = true,
+                "quic" => cfg.quic = true,
                 "default_server" | "default" => cfg.default_server = true,
                 "proxy_protocol" => cfg.proxy_protocol = true,
                 "reuseport" => cfg.reuseport = true,
@@ -4274,7 +5197,63 @@ impl<'a> LoweringEngine<'a> {
                                     None,
                                 )),
                             },
-                            "ipv6only" | "so_keepalive" | "rcvbuf" | "sndbuf" | "fastopen" => {}
+                            "ipv6only" => match parse_on_off(v) {
+                                Ok(b) => cfg.ipv6only = Some(b),
+                                Err(msg) => self.diagnostics.push(Diagnostic::error(
+                                    DiagnosticCode::E0103,
+                                    msg,
+                                    Some(opt.span),
+                                    None,
+                                )),
+                            },
+                            "so_keepalive" => match validate_so_keepalive(v) {
+                                Ok(()) => cfg.so_keepalive = Some(v.to_owned()),
+                                Err(msg) => self.diagnostics.push(Diagnostic::error(
+                                    DiagnosticCode::E0103,
+                                    msg,
+                                    Some(opt.span),
+                                    None,
+                                )),
+                            },
+                            "rcvbuf" => match SizeBytes::parse(v) {
+                                Ok(sz) if sz.as_u64() > 0 => cfg.rcvbuf = Some(sz),
+                                Ok(_) => self.diagnostics.push(Diagnostic::error(
+                                    DiagnosticCode::E0103,
+                                    "listen rcvbuf must be > 0",
+                                    Some(opt.span),
+                                    None,
+                                )),
+                                Err(msg) => self.diagnostics.push(Diagnostic::error(
+                                    DiagnosticCode::E0103,
+                                    msg,
+                                    Some(opt.span),
+                                    None,
+                                )),
+                            },
+                            "sndbuf" => match SizeBytes::parse(v) {
+                                Ok(sz) if sz.as_u64() > 0 => cfg.sndbuf = Some(sz),
+                                Ok(_) => self.diagnostics.push(Diagnostic::error(
+                                    DiagnosticCode::E0103,
+                                    "listen sndbuf must be > 0",
+                                    Some(opt.span),
+                                    None,
+                                )),
+                                Err(msg) => self.diagnostics.push(Diagnostic::error(
+                                    DiagnosticCode::E0103,
+                                    msg,
+                                    Some(opt.span),
+                                    None,
+                                )),
+                            },
+                            "fastopen" => match v.parse::<u32>() {
+                                Ok(n) => cfg.fastopen = Some(n),
+                                Err(_) => self.diagnostics.push(Diagnostic::error(
+                                    DiagnosticCode::E0103,
+                                    format!("invalid listen fastopen '{v}': expected integer >= 0"),
+                                    Some(opt.span),
+                                    None,
+                                )),
+                            },
                             _ => self.diagnostics.push(Diagnostic::error(
                                 DiagnosticCode::E0103,
                                 format!("unknown listen parameter '{k}'"),
@@ -4966,15 +5945,21 @@ impl<'a> LoweringEngine<'a> {
         Some(out)
     }
 
-    fn parse_proxy_redirect(&mut self, stmt: &Statement) -> Option<Option<(String, String)>> {
+    fn parse_proxy_redirect(
+        &mut self,
+        stmt: &Statement,
+    ) -> Option<(Option<(String, String)>, ProxyRedirectRule)> {
         if !self.require_simple(stmt, 1, Some(2)) {
             return None;
         }
         let first = stmt.args.first()?;
         if stmt.args.len() == 1 {
             return match first.as_str() {
-                "off" => Some(None),
-                "default" => Some(Some(("default".to_owned(), "default".to_owned()))),
+                "off" => Some((None, ProxyRedirectRule::Off)),
+                "default" => Some((
+                    Some(("default".to_owned(), "default".to_owned())),
+                    ProxyRedirectRule::Default,
+                )),
                 other => {
                     self.diagnostics.push(Diagnostic::error(
                         DiagnosticCode::E0102,
@@ -4989,10 +5974,625 @@ impl<'a> LoweringEngine<'a> {
             };
         }
         let second = stmt.args.get(1)?;
-        Some(Some((
-            first.as_str().to_owned(),
-            second.as_str().to_owned(),
-        )))
+        let from_raw = first.as_str();
+        let to_raw = second.as_str();
+        let rule = if let Some(pat) = from_raw.strip_prefix("~*") {
+            ProxyRedirectRule::Regex {
+                pattern: pat.to_owned(),
+                case_insensitive: true,
+                replacement: to_raw.to_owned(),
+            }
+        } else if let Some(pat) = from_raw.strip_prefix('~') {
+            ProxyRedirectRule::Regex {
+                pattern: pat.to_owned(),
+                case_insensitive: false,
+                replacement: to_raw.to_owned(),
+            }
+        } else {
+            ProxyRedirectRule::Exact {
+                from: from_raw.to_owned(),
+                to: to_raw.to_owned(),
+            }
+        };
+        Some((Some((from_raw.to_owned(), to_raw.to_owned())), rule))
+    }
+
+    fn lower_stream_block(&mut self, children: &[Statement]) -> StreamConfig {
+        let mut stream = StreamConfig::default();
+        for child in children {
+            if !self.check_identifier_head(child, "stream") {
+                continue;
+            }
+            match child.name() {
+                "upstream" => {
+                    if let Some(uchildren) = self.require_block(child, 1, Some(1))
+                        && let Some(up) = self.lower_upstream_block(child, uchildren)
+                    {
+                        if stream.upstreams.contains_key(&up.name) {
+                            self.diagnostics.push(Diagnostic::error(
+                                DiagnosticCode::E0103,
+                                format!("duplicate stream upstream '{}'", up.name),
+                                Some(child.span),
+                                None,
+                            ));
+                        } else {
+                            stream.upstreams.insert(up.name.clone(), up);
+                        }
+                    }
+                }
+                "server" => {
+                    if let Some(schildren) = self.require_block(child, 0, Some(0)) {
+                        let srv = self.lower_stream_server_block(schildren);
+                        stream.servers.push(srv);
+                    }
+                }
+                _ => self.emit_unknown_or_misplaced(child, "stream"),
+            }
+        }
+        stream
+    }
+
+    fn lower_stream_server_block(&mut self, children: &[Statement]) -> StreamServerConfig {
+        let mut srv = StreamServerConfig::default();
+        for child in children {
+            if !self.check_identifier_head(child, "stream_server") {
+                continue;
+            }
+            match child.name() {
+                "listen" => {
+                    if let Some(l) = self.parse_stream_listen(child) {
+                        srv.listens.push(l);
+                    }
+                }
+                "proxy_pass" => {
+                    if self.require_simple(child, 1, Some(1))
+                        && let Some(arg) = child.args.first()
+                    {
+                        let target = arg.as_str().trim();
+                        if target.is_empty() {
+                            self.diagnostics.push(Diagnostic::error(
+                                DiagnosticCode::E0103,
+                                "stream proxy_pass target cannot be empty",
+                                Some(arg.span),
+                                None,
+                            ));
+                        } else {
+                            srv.proxy_pass = Some(target.to_owned());
+                        }
+                    }
+                }
+                "proxy_protocol" => {
+                    if let Some(v) = self.parse_bool_directive(child) {
+                        srv.proxy_protocol = v;
+                    }
+                }
+                "proxy_connect_timeout" => {
+                    if let Some(d) = self.parse_duration_directive(child) {
+                        srv.proxy_connect_timeout = Some(d);
+                    }
+                }
+                "proxy_timeout" => {
+                    if let Some(d) = self.parse_duration_directive(child) {
+                        srv.proxy_timeout = Some(d);
+                    }
+                }
+                "ssl_preread" => {
+                    if let Some(v) = self.parse_bool_directive(child) {
+                        srv.ssl_preread = v;
+                    }
+                }
+                "allow" | "deny" => {
+                    if let Some(rule) = self.parse_access_rule(child) {
+                        srv.access_rules.push(rule);
+                    }
+                }
+                _ if is_ssl_directive(child.name()) => {
+                    self.apply_ssl_directive(child, &mut srv.ssl);
+                }
+                _ => self.emit_unknown_or_misplaced(child, "stream_server"),
+            }
+        }
+        srv
+    }
+
+    fn parse_stream_listen(&mut self, stmt: &Statement) -> Option<StreamListenConfig> {
+        if !self.require_simple(stmt, 1, None) {
+            return None;
+        }
+        let addr_arg = stmt.args.first()?;
+        let addr = match normalize_listen_addr(addr_arg.as_str()) {
+            Ok(a) => a,
+            Err(msg) => {
+                self.diagnostics.push(Diagnostic::error(
+                    DiagnosticCode::E0103,
+                    msg,
+                    Some(addr_arg.span),
+                    None,
+                ));
+                return None;
+            }
+        };
+        let mut cfg = StreamListenConfig {
+            addr,
+            ..StreamListenConfig::default()
+        };
+        for arg in stmt.args.iter().skip(1) {
+            match arg.as_str() {
+                "udp" => cfg.udp = true,
+                "proxy_protocol" => cfg.proxy_protocol = true,
+                "ssl_preread" => cfg.ssl_preread = true,
+                "reuseport" => cfg.reuseport = true,
+                "ssl" => cfg.ssl = true,
+                other => {
+                    self.diagnostics.push(Diagnostic::error(
+                        DiagnosticCode::E0102,
+                        format!("unsupported stream listen option '{other}'"),
+                        Some(arg.span),
+                        None,
+                    ));
+                }
+            }
+        }
+        Some(cfg)
+    }
+
+    fn lower_cluster_block(&mut self, children: &[Statement]) -> ClusterConfig {
+        let mut cfg = ClusterConfig::default();
+        for child in children {
+            if !self.check_identifier_head(child, "cluster") {
+                continue;
+            }
+            match child.name() {
+                "node" => {
+                    if let Some(node) = self.parse_nonempty_string(child, "node") {
+                        if !node.starts_with("http://") && !node.starts_with("https://") {
+                            self.diagnostics.push(Diagnostic::error(
+                                DiagnosticCode::E0103,
+                                format!(
+                                    "invalid cluster node URL '{node}': expected 'http://' or 'https://'"
+                                ),
+                                child.args.first().map(|a| a.span),
+                                None,
+                            ));
+                        } else {
+                            cfg.nodes.push(node);
+                        }
+                    }
+                }
+                "secret" => {
+                    if let Some(secret) = self.parse_nonempty_string(child, "secret") {
+                        cfg.secret = Some(SecretString::new(secret));
+                    }
+                }
+                "sync_interval" => {
+                    if let Some(dur) = self.parse_duration_directive(child) {
+                        if dur.millis == 0 {
+                            self.diagnostics.push(Diagnostic::error(
+                                DiagnosticCode::E0103,
+                                "cluster sync_interval must be > 0",
+                                child.args.first().map(|a| a.span),
+                                None,
+                            ));
+                        } else {
+                            cfg.sync_interval = dur;
+                        }
+                    }
+                }
+                _ => self.emit_unknown_or_misplaced(child, "cluster"),
+            }
+        }
+        cfg
+    }
+
+    fn parse_stub_status(&mut self, stmt: &Statement) -> Option<bool> {
+        if !self.require_simple(stmt, 0, Some(1)) {
+            return None;
+        }
+        match stmt.args.first() {
+            None => Some(true),
+            Some(arg) => match parse_on_off(arg.as_str()) {
+                Ok(v) => Some(v),
+                Err(msg) => {
+                    self.diagnostics.push(Diagnostic::error(
+                        DiagnosticCode::E0103,
+                        msg,
+                        Some(arg.span),
+                        None,
+                    ));
+                    None
+                }
+            },
+        }
+    }
+
+    fn parse_proxy_cache_use_stale(&mut self, stmt: &Statement) -> Option<Vec<String>> {
+        if !self.require_simple(stmt, 1, None) {
+            return None;
+        }
+        if stmt.args.len() == 1 && stmt.args.first().is_some_and(|a| a.as_str() == "off") {
+            return Some(Vec::new());
+        }
+        let mut conds = Vec::with_capacity(stmt.args.len());
+        for arg in &stmt.args {
+            match arg.as_str() {
+                "error" | "timeout" | "invalid_header" | "updating" | "http_500" | "http_502"
+                | "http_503" | "http_504" | "http_403" | "http_404" | "http_429" => {
+                    conds.push(arg.as_str().to_owned())
+                }
+                "off" => {
+                    self.diagnostics.push(Diagnostic::error(
+                        DiagnosticCode::E0102,
+                        "'off' cannot be combined with other proxy_cache_use_stale flags",
+                        Some(arg.span),
+                        None,
+                    ));
+                    return None;
+                }
+                other => {
+                    self.diagnostics.push(Diagnostic::error(
+                        DiagnosticCode::E0102,
+                        format!("invalid proxy_cache_use_stale parameter '{other}'"),
+                        Some(arg.span),
+                        None,
+                    ));
+                    return None;
+                }
+            }
+        }
+        Some(conds)
+    }
+
+    fn parse_proxy_cache_methods(&mut self, stmt: &Statement) -> Option<Vec<String>> {
+        if !self.require_simple(stmt, 1, None) {
+            return None;
+        }
+        let mut methods = Vec::with_capacity(stmt.args.len());
+        for arg in &stmt.args {
+            let upper = arg.as_str().to_ascii_uppercase();
+            match upper.as_str() {
+                "GET" | "HEAD" | "POST" | "PUT" | "DELETE" | "PATCH" | "OPTIONS" => {
+                    if !methods.contains(&upper) {
+                        methods.push(upper);
+                    }
+                }
+                _ => {
+                    self.diagnostics.push(Diagnostic::error(
+                        DiagnosticCode::E0103,
+                        format!(
+                            "invalid HTTP method '{}' for proxy_cache_methods",
+                            arg.as_str()
+                        ),
+                        Some(arg.span),
+                        None,
+                    ));
+                    return None;
+                }
+            }
+        }
+        Some(methods)
+    }
+
+    fn parse_positive_u32(&mut self, stmt: &Statement) -> Option<u32> {
+        let n = self.parse_u32_directive(stmt)?;
+        if n == 0 {
+            self.diagnostics.push(Diagnostic::error(
+                DiagnosticCode::E0103,
+                format!("value for '{}' must be >= 1", stmt.name()),
+                stmt.args.first().map(|a| a.span),
+                None,
+            ));
+            return None;
+        }
+        Some(n)
+    }
+
+    fn parse_bounded_u32(&mut self, stmt: &Statement, min: u32, max: u32) -> Option<u32> {
+        let n = self.parse_u32_directive(stmt)?;
+        if !(min..=max).contains(&n) {
+            self.diagnostics.push(Diagnostic::error(
+                DiagnosticCode::E0103,
+                format!(
+                    "value {n} for '{}' must be between {min} and {max}",
+                    stmt.name()
+                ),
+                stmt.args.first().map(|a| a.span),
+                None,
+            ));
+            return None;
+        }
+        Some(n)
+    }
+
+    fn parse_proxy_cookie_rewrite(
+        &mut self,
+        stmt: &Statement,
+        directive: &str,
+    ) -> Option<Option<ProxyCookieRewriteRule>> {
+        if !self.require_simple(stmt, 1, Some(2)) {
+            return None;
+        }
+        let first = stmt.args.first()?;
+        if stmt.args.len() == 1 {
+            if first.as_str() == "off" {
+                return Some(None);
+            }
+            self.diagnostics.push(Diagnostic::error(
+                DiagnosticCode::E0102,
+                format!(
+                    "{directive} with 1 argument must be 'off', found '{}'",
+                    first.as_str()
+                ),
+                Some(first.span),
+                None,
+            ));
+            return None;
+        }
+        let second = stmt.args.get(1)?;
+        let raw_pat = first.as_str();
+        let (pattern, is_regex, case_insensitive) = if let Some(p) = raw_pat.strip_prefix("~*") {
+            (p.to_owned(), true, true)
+        } else if let Some(p) = raw_pat.strip_prefix('~') {
+            (p.to_owned(), true, false)
+        } else {
+            (raw_pat.to_owned(), false, false)
+        };
+        if pattern.is_empty() {
+            self.diagnostics.push(Diagnostic::error(
+                DiagnosticCode::E0103,
+                format!("{directive} pattern cannot be empty"),
+                Some(first.span),
+                None,
+            ));
+            return None;
+        }
+        Some(Some(ProxyCookieRewriteRule {
+            pattern,
+            replacement: second.as_str().to_owned(),
+            is_regex,
+            case_insensitive,
+        }))
+    }
+
+    fn parse_proxy_cookie_flags(
+        &mut self,
+        stmt: &Statement,
+    ) -> Option<Option<ProxyCookieFlagRule>> {
+        if !self.require_simple(stmt, 1, None) {
+            return None;
+        }
+        let first = stmt.args.first()?;
+        if stmt.args.len() == 1 {
+            if first.as_str() == "off" {
+                return Some(None);
+            }
+            self.diagnostics.push(Diagnostic::error(
+                DiagnosticCode::E0102,
+                "proxy_cookie_flags requires <cookie> <flag>... or 'off'",
+                Some(first.span),
+                None,
+            ));
+            return None;
+        }
+        let raw_cookie = first.as_str();
+        let (cookie, is_regex, case_insensitive) = if let Some(p) = raw_cookie.strip_prefix("~*") {
+            (p.to_owned(), true, true)
+        } else if let Some(p) = raw_cookie.strip_prefix('~') {
+            (p.to_owned(), true, false)
+        } else {
+            (raw_cookie.to_owned(), false, false)
+        };
+        if cookie.is_empty() {
+            self.diagnostics.push(Diagnostic::error(
+                DiagnosticCode::E0103,
+                "proxy_cookie_flags cookie pattern cannot be empty",
+                Some(first.span),
+                None,
+            ));
+            return None;
+        }
+        let mut flags = Vec::with_capacity(stmt.args.len().saturating_sub(1));
+        for arg in stmt.args.iter().skip(1) {
+            let lower = arg.as_str().to_ascii_lowercase();
+            match lower.as_str() {
+                "secure" | "nosecure" | "httponly" | "nohttponly" | "samesite=strict"
+                | "samesite=lax" | "samesite=none" | "nosamesite" => flags.push(lower),
+                other => {
+                    self.diagnostics.push(Diagnostic::error(
+                        DiagnosticCode::E0102,
+                        format!("invalid proxy_cookie_flags attribute '{other}'"),
+                        Some(arg.span),
+                        None,
+                    ));
+                    return None;
+                }
+            }
+        }
+        Some(Some(ProxyCookieFlagRule {
+            cookie,
+            is_regex,
+            case_insensitive,
+            flags,
+        }))
+    }
+
+    fn parse_static_compression_mode(&mut self, stmt: &Statement) -> Option<StaticCompressionMode> {
+        if !self.require_simple(stmt, 1, Some(1)) {
+            return None;
+        }
+        let arg = stmt.args.first()?;
+        match arg.as_str() {
+            "off" => Some(StaticCompressionMode::Off),
+            "on" => Some(StaticCompressionMode::On),
+            "always" => Some(StaticCompressionMode::Always),
+            other => {
+                self.diagnostics.push(Diagnostic::error(
+                    DiagnosticCode::E0103,
+                    format!(
+                        "invalid {} value '{other}'; expected 'off', 'on', or 'always'",
+                        stmt.name()
+                    ),
+                    Some(arg.span),
+                    None,
+                ));
+                None
+            }
+        }
+    }
+
+    fn parse_autoindex_format(&mut self, stmt: &Statement) -> Option<AutoindexFormat> {
+        if !self.require_simple(stmt, 1, Some(1)) {
+            return None;
+        }
+        let arg = stmt.args.first()?;
+        match arg.as_str() {
+            "html" => Some(AutoindexFormat::Html),
+            "json" => Some(AutoindexFormat::Json),
+            "xml" => Some(AutoindexFormat::Xml),
+            other => {
+                self.diagnostics.push(Diagnostic::error(
+                    DiagnosticCode::E0103,
+                    format!(
+                        "invalid autoindex_format '{other}'; expected 'html', 'json', or 'xml'"
+                    ),
+                    Some(arg.span),
+                    None,
+                ));
+                None
+            }
+        }
+    }
+
+    fn parse_nonempty_string(&mut self, stmt: &Statement, directive: &str) -> Option<String> {
+        if !self.require_simple(stmt, 1, Some(1)) {
+            return None;
+        }
+        let arg = stmt.args.first()?;
+        let val = arg.as_str().trim();
+        if val.is_empty() {
+            self.diagnostics.push(Diagnostic::error(
+                DiagnosticCode::E0103,
+                format!("{directive} value cannot be empty"),
+                Some(arg.span),
+                None,
+            ));
+            return None;
+        }
+        Some(val.to_owned())
+    }
+
+    fn parse_nonempty_path(&mut self, stmt: &Statement, directive: &str) -> Option<PathBuf> {
+        self.parse_nonempty_string(stmt, directive)
+            .map(PathBuf::from)
+    }
+
+    fn parse_wasm_filter(&mut self, stmt: &Statement) -> Option<Option<WasmFilterConfig>> {
+        if !self.require_simple(stmt, 1, Some(2)) {
+            return None;
+        }
+        let first = stmt.args.first()?;
+        if stmt.args.len() == 1 && first.as_str() == "off" {
+            return Some(None);
+        }
+        let path = first.as_str().trim();
+        if path.is_empty() {
+            self.diagnostics.push(Diagnostic::error(
+                DiagnosticCode::E0103,
+                "wasm_filter module path cannot be empty",
+                Some(first.span),
+                None,
+            ));
+            return None;
+        }
+        let config = if let Some(arg2) = stmt.args.get(1) {
+            if let Some(json) = arg2.as_str().strip_prefix("config=") {
+                if let Err(err) = serde_json::from_str::<serde_json::Value>(json) {
+                    self.diagnostics.push(Diagnostic::error(
+                        DiagnosticCode::E0103,
+                        format!("invalid JSON in wasm_filter config: {err}"),
+                        Some(arg2.span),
+                        None,
+                    ));
+                    return None;
+                }
+                Some(json.to_owned())
+            } else {
+                self.diagnostics.push(Diagnostic::error(
+                    DiagnosticCode::E0102,
+                    format!(
+                        "invalid wasm_filter second argument '{}'; expected config=\"<json>\"",
+                        arg2.as_str()
+                    ),
+                    Some(arg2.span),
+                    None,
+                ));
+                return None;
+            }
+        } else {
+            None
+        };
+        Some(Some(WasmFilterConfig {
+            path: path.to_owned(),
+            config,
+        }))
+    }
+
+    fn parse_paranoia_level(&mut self, stmt: &Statement) -> Option<u8> {
+        let level = self.parse_bounded_u32(stmt, 1, 4)?;
+        u8::try_from(level).ok()
+    }
+
+    fn parse_country_list(&mut self, stmt: &Statement) -> Option<Vec<String>> {
+        if !self.require_simple(stmt, 1, None) {
+            return None;
+        }
+        let mut codes = Vec::with_capacity(stmt.args.len());
+        for arg in &stmt.args {
+            let code = arg.as_str().trim().to_ascii_uppercase();
+            if code.len() != 2 || !code.bytes().all(|b| b.is_ascii_uppercase()) {
+                self.diagnostics.push(Diagnostic::error(
+                    DiagnosticCode::E0103,
+                    format!(
+                        "invalid ISO 3166-1 alpha-2 country code '{}' for {}",
+                        arg.as_str(),
+                        stmt.name()
+                    ),
+                    Some(arg.span),
+                    None,
+                ));
+                return None;
+            }
+            codes.push(code);
+        }
+        Some(codes)
+    }
+
+    fn parse_asn_list(&mut self, stmt: &Statement) -> Option<Vec<u32>> {
+        if !self.require_simple(stmt, 1, None) {
+            return None;
+        }
+        let mut asns = Vec::with_capacity(stmt.args.len());
+        for arg in &stmt.args {
+            let raw = arg.as_str().trim();
+            let digits = raw
+                .strip_prefix("AS")
+                .or_else(|| raw.strip_prefix("as"))
+                .or_else(|| raw.strip_prefix("As"))
+                .or_else(|| raw.strip_prefix("aS"))
+                .unwrap_or(raw);
+            match digits.parse::<u32>() {
+                Ok(n) if n > 0 => asns.push(n),
+                _ => {
+                    self.diagnostics.push(Diagnostic::error(
+                        DiagnosticCode::E0103,
+                        format!("invalid ASN '{}' for {}", arg.as_str(), stmt.name()),
+                        Some(arg.span),
+                        None,
+                    ));
+                    return None;
+                }
+            }
+        }
+        Some(asns)
     }
 
     fn parse_proxy_cache_valid(&mut self, stmt: &Statement) -> Option<(Vec<u16>, DurationSpec)> {
@@ -5344,8 +6944,22 @@ fn is_proxy_ssl_directive(name: &str) -> bool {
 }
 
 #[must_use]
+fn is_grpc_ssl_directive(name: &str) -> bool {
+    matches!(
+        name,
+        "grpc_ssl_verify"
+            | "grpc_ssl_trusted_certificate"
+            | "grpc_ssl_server_name"
+            | "grpc_ssl_name"
+            | "grpc_ssl_certificate"
+            | "grpc_ssl_certificate_key"
+    )
+}
+
+#[must_use]
 fn is_inheritable_location_directive(name: &str) -> bool {
     is_proxy_ssl_directive(name)
+        || is_grpc_ssl_directive(name)
         || matches!(
             name,
             "proxy_http_version"
@@ -5354,6 +6968,13 @@ fn is_inheritable_location_directive(name: &str) -> bool {
                 | "proxy_send_timeout"
                 | "proxy_buffering"
                 | "proxy_intercept_errors"
+                | "proxy_pass_request_body"
+                | "proxy_pass_request_headers"
+                | "absolute_redirect"
+                | "port_in_redirect"
+                | "server_name_in_redirect"
+                | "fastcgi_intercept_errors"
+                | "proxy_protocol"
                 | "proxy_next_upstream"
                 | "proxy_next_upstream_tries"
                 | "proxy_next_upstream_timeout"
@@ -5365,14 +6986,70 @@ fn is_inheritable_location_directive(name: &str) -> bool {
                 | "proxy_cache_valid"
                 | "proxy_cache_bypass"
                 | "proxy_no_cache"
-                | "grpc_set_header"
+                | "proxy_cache_lock"
+                | "proxy_cache_use_stale"
+                | "proxy_cache_methods"
+                | "proxy_cache_min_uses"
+                | "proxy_cookie_domain"
+                | "proxy_cookie_path"
+                | "proxy_cookie_flags"
+                | "sub_filter"
+                | "sub_filter_once"
+                | "sub_filter_types"
+                | "gzip_static"
+                | "brotli_static"
+                | "zstd_static"
+                | "brotli_comp_level"
+                | "zstd_comp_level"
+                | "autoindex_format"
+                | "autoindex_exact_size"
+                | "autoindex_localtime"
+                | "grpc_connect_timeout"
                 | "grpc_read_timeout"
                 | "grpc_send_timeout"
+                | "grpc_next_upstream"
+                | "grpc_set_header"
                 | "fastcgi_param"
                 | "fastcgi_index"
                 | "fastcgi_read_timeout"
                 | "fastcgi_send_timeout"
                 | "fastcgi_keep_conn"
+                | "fastcgi_next_upstream"
+                | "fastcgi_cache"
+                | "fastcgi_cache_key"
+                | "fastcgi_cache_valid"
+                | "fastcgi_buffering"
+                | "auth_basic"
+                | "auth_basic_user_file"
+                | "auth_jwt"
+                | "auth_jwt_key_file"
+                | "auth_jwt_secret"
+                | "auth_jwt_jwks_uri"
+                | "auth_jwt_alg"
+                | "auth_jwt_iss"
+                | "auth_jwt_aud"
+                | "auth_apikey"
+                | "auth_apikey_header"
+                | "auth_apikey_query"
+                | "auth_apikey_client"
+                | "auth_apikey_clients"
+                | "auth_hmac"
+                | "auth_hmac_header"
+                | "auth_hmac_secret"
+                | "auth_hmac_alg"
+                | "wasm_filter"
+                | "paranoia_level"
+                | "flood_threshold_rps"
+                | "geoip_country_db"
+                | "geoip_asn_db"
+                | "allow_country"
+                | "allow_countries"
+                | "deny_country"
+                | "deny_countries"
+                | "allow_asn"
+                | "allow_asns"
+                | "deny_asn"
+                | "deny_asns"
                 | "expires"
                 | "root"
                 | "index"
@@ -5416,10 +7093,6 @@ fn is_http_tier3_directive(name: &str) -> bool {
             | "proxy_headers_hash_max_size"
             | "proxy_headers_hash_bucket_size"
             | "proxy_ignore_client_abort"
-            | "proxy_pass_request_body"
-            | "proxy_pass_request_headers"
-            | "proxy_cache_lock"
-            | "proxy_cache_use_stale"
             | "open_file_cache"
             | "open_file_cache_valid"
             | "open_file_cache_min_uses"
@@ -5437,9 +7110,6 @@ fn is_http_tier3_directive(name: &str) -> bool {
             | "client_header_buffer_size"
             | "client_body_buffer_size"
             | "client_body_temp_path"
-            | "absolute_redirect"
-            | "port_in_redirect"
-            | "server_name_in_redirect"
             | "gzip_proxied"
             | "gzip_http_version"
             | "gzip_buffers"
@@ -5455,24 +7125,19 @@ fn is_http_tier3_directive(name: &str) -> bool {
             | "fastcgi_buffers"
             | "fastcgi_buffer_size"
             | "fastcgi_busy_buffers_size"
-            | "fastcgi_intercept_errors"
     )
 }
 
 #[must_use]
 fn unsupported_directive_hint(name: &str) -> Option<&'static str> {
     match name {
-        "auth_basic" | "auth_basic_user_file" => Some(
-            "HTTP Basic authentication ('auth_basic') is not natively enforced in v1.0; use 'auth_request /_auth;' to delegate authentication or reject access explicitly rather than leaving routes unauthenticated",
-        ),
         "load_module" => Some(
-            "binary C '.so' modules are unsupported for memory safety; use native Nginora blocks (waf {}, acme {}, metrics {}, tracing {}, fastcgi_pass)",
+            "binary C '.so' modules are unsupported for memory safety; use native Nginora blocks (waf {}, acme {}, metrics {}, tracing {}, fastcgi_pass) or 'wasm_filter'",
         ),
         "uwsgi_pass" | "scgi_pass" => Some(
             "uWSGI/SCGI legacy protocols are deferred post-v1.0; run your application over HTTP/1.1 or HTTP/2 and use 'proxy_pass'",
         ),
         "mail" => Some("'mail {}' proxy is out of scope for Nginora v1.0"),
-        "stream" => Some("Phase-4 L4 'stream {}' proxying is not yet enabled in v1.0 IR"),
         "content_by_lua_block"
         | "access_by_lua_block"
         | "rewrite_by_lua_block"
@@ -5481,7 +7146,7 @@ fn unsupported_directive_hint(name: &str) -> Option<&'static str> {
         | "access_by_lua_file"
         | "rewrite_by_lua_file"
         | "lua_package_path" => Some(
-            "embedded LuaJIT/OpenResty is unsupported in v1.0; use native 'waf {}', 'map', 'auth_request', or safe 'if'",
+            "embedded LuaJIT/OpenResty is unsupported in v1.0; use native 'waf {}', 'map', 'auth_request', 'wasm_filter', or safe 'if'",
         ),
         "perl" | "perl_modules" | "perl_set" => {
             Some("embedded Perl is unsupported; use native 'map' or 'auth_request'")
@@ -5508,7 +7173,9 @@ fn known_directive_contexts(name: &str) -> Option<&'static str> {
         | "admin_api"
         | "metrics"
         | "tracing"
-        | "http" => Some("main"),
+        | "http"
+        | "stream"
+        | "cluster" => Some("main"),
         "worker_connections" | "use" | "multi_accept" | "accept_mutex" => Some("events"),
         "types"
         | "map"
@@ -5542,13 +7209,14 @@ fn known_directive_contexts(name: &str) -> Option<&'static str> {
         | "brotli"
         | "zstd" => Some("http"),
         "keepalive_timeout" | "keepalive_requests" => Some("http or upstream"),
-        "server" => Some("http or upstream"),
+        "server" => Some("http, stream, or upstream"),
         "server_name" => Some("server"),
-        "listen" => Some("server, admin_api, or metrics"),
+        "listen" => Some("server, stream server, admin_api, or metrics"),
         "acme" => Some("main (block) or server ('acme on;')"),
         "location" | "try_files" => Some("server or location"),
-        "proxy_pass"
-        | "grpc_pass"
+        "stub_status" => Some("server or location"),
+        "proxy_pass" => Some("location or stream server"),
+        "grpc_pass"
         | "fastcgi_pass"
         | "fastcgi_split_path_info"
         | "alias"
@@ -5559,6 +7227,8 @@ fn known_directive_contexts(name: &str) -> Option<&'static str> {
             Some("upstream")
         }
         "http2"
+        | "http3"
+        | "quic_retry"
         | "server_tokens"
         | "merge_slashes"
         | "underscores_in_headers"
@@ -5580,7 +7250,7 @@ fn known_directive_contexts(name: &str) -> Option<&'static str> {
         | "error_page"
         | "limit_req"
         | "limit_conn" => Some("http, server, or location"),
-        _ if is_ssl_directive(name) => Some("http or server"),
+        _ if is_ssl_directive(name) => Some("http, server, or stream server"),
         _ if is_inheritable_location_directive(name) => Some("http, server, or location"),
         _ => None,
     }
