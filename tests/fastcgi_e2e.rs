@@ -665,6 +665,7 @@ async fn keep_conn_cross_thread_pooling_and_no_keep_conn_isolation() -> TestResu
         idle_timeout: Duration::from_secs(30),
         connect_timeout: Duration::from_secs(5),
         max_requests_per_conn: 100,
+        ..FastCgiPoolConfig::default()
     });
     let client = Arc::new(FastCgiClient::new(pool));
     let tcp_ep = tcp_server.endpoint()?;
@@ -1097,5 +1098,177 @@ async fn status_parsing_location_implicit_302_and_stderr_error_propagation() -> 
     }
 
     assert_eq!(client.pool().stats().active_connections, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn security_hardening_httpoxy_header_smuggling_traversal_and_pool_cap() -> TestResult {
+    let handler: MockHandler = Arc::new(|req: CapturedRequest| {
+        let mode = req.param("TEST_MODE").unwrap_or("echo_proxy");
+        match mode {
+            "conflicting_cl" => MockAction::Respond {
+                stdout_chunks: vec![
+                    b"Content-Type: text/plain\r\nContent-Length: 5\r\nContent-Length: 10\r\n\r\nhello"
+                        .to_vec(),
+                ],
+                stderr_chunks: Vec::new(),
+                app_status: 0,
+                protocol_status: ProtocolStatus::RequestComplete,
+                close_after: true,
+            },
+            "hop_by_hop" => MockAction::Respond {
+                stdout_chunks: vec![
+                    b"Content-Type: text/plain\r\nTransfer-Encoding: chunked\r\nConnection: X-Secret-Hop\r\nX-Secret-Hop: dropme\r\nX-Safe: keep\r\n\r\nok"
+                        .to_vec(),
+                ],
+                stderr_chunks: Vec::new(),
+                app_status: 0,
+                protocol_status: ProtocolStatus::RequestComplete,
+                close_after: false,
+            },
+            "slow" => MockAction::DelayMidStream {
+                head_chunk: b"Content-Type: text/plain\r\n\r\npart1".to_vec(),
+                delay: Duration::from_millis(250),
+                tail_chunk: b"-part2".to_vec(),
+            },
+            _ => {
+                let has_http_proxy = req.param("HTTP_PROXY").is_some();
+                MockAction::ok_text(format!("HTTP_PROXY_PRESENT={has_http_proxy}").into_bytes())
+            }
+        }
+    });
+
+    let server = MockPhpFpmTcp::start(handler, None).await?;
+    let endpoint = server.endpoint()?;
+    let cfg = CompiledFastCgiConfig::compile(&FastCgiConfig {
+        pass: server.pass_addr(),
+        params: vec![(
+            "SCRIPT_FILENAME".to_owned(),
+            "$document_root$fastcgi_script_name".to_owned(),
+        )],
+        index: Some("index.php".to_owned()),
+        split_path_info: None,
+        read_timeout: Some(DurationSpec::from_secs(5)),
+        send_timeout: Some(DurationSpec::from_secs(5)),
+        keep_conn: true,
+    })?;
+
+    let client = FastCgiClient::default();
+
+    // 1. NGN-SEC-013 (httpoxy): client `Proxy` header must be stripped unconditionally.
+    let meta_httpoxy = FastCgiRequestMeta {
+        method: "GET".to_owned(),
+        uri: "/index.php".to_owned(),
+        request_uri: "/index.php".to_owned(),
+        document_root: "/var/www/html".to_owned(),
+        headers: vec![(
+            "Proxy".to_owned(),
+            "http://attacker.invalid:8080".to_owned(),
+        )],
+        ..FastCgiRequestMeta::default()
+    };
+    let resp_proxy = client.execute(&cfg, &meta_httpoxy, None, b"").await?;
+    assert_eq!(resp_proxy.status, 200);
+    assert_eq!(resp_proxy.body.as_ref(), b"HTTP_PROXY_PRESENT=false");
+
+    // 2. NGN-SEC-045: NUL byte and `..` path traversal rejected before contacting backend.
+    let meta_traversal = FastCgiRequestMeta {
+        method: "GET".to_owned(),
+        uri: "/app/../etc/passwd".to_owned(),
+        request_uri: "/app/../etc/passwd".to_owned(),
+        document_root: "/var/www/html".to_owned(),
+        ..FastCgiRequestMeta::default()
+    };
+    match client.execute(&cfg, &meta_traversal, None, b"").await {
+        Err(ref e @ FastCgiError::InvalidParam(_)) => assert_eq!(e.to_http_status(), 400),
+        other => return Err(format!("expected InvalidParam for traversal, got {other:?}").into()),
+    }
+
+    let meta_nul = FastCgiRequestMeta {
+        method: "GET".to_owned(),
+        uri: "/index.php\0.jpg".to_owned(),
+        request_uri: "/index.php\0.jpg".to_owned(),
+        document_root: "/var/www/html".to_owned(),
+        ..FastCgiRequestMeta::default()
+    };
+    match client.execute(&cfg, &meta_nul, None, b"").await {
+        Err(ref e @ FastCgiError::InvalidParam(_)) => assert_eq!(e.to_http_status(), 400),
+        other => return Err(format!("expected InvalidParam for NUL byte, got {other:?}").into()),
+    }
+
+    // 3. NGN-SEC-022: conflicting Content-Length rejected with 502; hop-by-hop headers stripped.
+    let opts = FastCgiRequestOptions {
+        keep_conn: true,
+        read_timeout: Duration::from_secs(2),
+        ..FastCgiRequestOptions::default()
+    };
+    match client
+        .execute_with_params(
+            &endpoint,
+            &[("TEST_MODE".to_owned(), "conflicting_cl".to_owned())],
+            b"",
+            opts,
+        )
+        .await
+    {
+        Err(ref e @ FastCgiError::HeaderParse(_)) => assert_eq!(e.to_http_status(), 502),
+        other => {
+            return Err(format!("expected HeaderParse for conflicting CL, got {other:?}").into());
+        }
+    }
+
+    let resp_hop = client
+        .execute_with_params(
+            &endpoint,
+            &[("TEST_MODE".to_owned(), "hop_by_hop".to_owned())],
+            b"",
+            opts,
+        )
+        .await?;
+    assert_eq!(resp_hop.status, 200);
+    assert!(
+        !resp_hop.headers.iter().any(|(k, _)| {
+            k.eq_ignore_ascii_case("transfer-encoding")
+                || k.eq_ignore_ascii_case("connection")
+                || k.eq_ignore_ascii_case("x-secret-hop")
+        }),
+        "hop-by-hop and Connection-nominated headers must be stripped: {:?}",
+        resp_hop.headers
+    );
+    assert!(
+        resp_hop
+            .headers
+            .iter()
+            .any(|(k, v)| k == "X-Safe" && v == "keep")
+    );
+
+    // 4. NGN-SEC-068: per-endpoint `max_active_per_endpoint` semaphore cap fails fast with 503.
+    let capped_pool =
+        FastCgiPool::new(FastCgiPoolConfig::default().with_max_active_per_endpoint(Some(1)));
+    let capped_client = FastCgiClient::new(capped_pool);
+    let mut active_stream = capped_client
+        .execute_streaming_with_params(
+            &endpoint,
+            &[("TEST_MODE".to_owned(), "slow".to_owned())],
+            b"",
+            opts,
+        )
+        .await?;
+    match capped_client
+        .execute_with_params(&endpoint, &[], b"", opts)
+        .await
+    {
+        Err(ref e @ FastCgiError::PoolOverloaded { limit: 1 }) => {
+            assert_eq!(e.to_http_status(), 503);
+        }
+        other => return Err(format!("expected PoolOverloaded(1), got {other:?}").into()),
+    }
+    // Drain and release permit; subsequent request must succeed.
+    while active_stream.next_body_chunk().await?.is_some() {}
+    let after_release = capped_client
+        .execute_with_params(&endpoint, &[], b"", opts)
+        .await?;
+    assert_eq!(after_release.status, 200);
+
     Ok(())
 }
