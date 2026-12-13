@@ -7,11 +7,12 @@ use nginora_config::{
     ServerConfig, SplitClientsConfig, WafMode,
 };
 use nginora_router::{
-    HeaderTemplate, HostMatchTier, HttpRouter, LazyVarBag, LocationId, LocationMatchTier,
-    LocationRouter, ProxyPassRewriter, ProxyScheme, RequestVarContext, RouterError, ServerId,
+    CompiledReturn, CompiledRewriteRule, HeaderTemplate, HostMatchTier, HttpRouter, LazyVarBag,
+    LocationId, LocationMatchTier, LocationRouter, MAX_VAR_RENDER_BYTES, ProxyPassRewriter,
+    ProxyScheme, RequestVarContext, ResolvedHeaderValue, RewriteOutcome, RouterError, ServerId,
     TemplateString, UriNormalizeError, VarEngine, VarTables, VirtualHostEntry, VirtualHostRouter,
-    compile_header_templates, normalize_host, normalize_path, normalize_request_uri,
-    resolve_inherited_headers,
+    compile_header_templates, is_valid_host, normalize_host, normalize_path, normalize_request_uri,
+    resolve_inherited_headers, sanitize_redirect_location, validate_and_normalize_host,
 };
 use proptest::prelude::*;
 
@@ -347,7 +348,7 @@ fn run_proxy_pass_case(
         false
     };
     let mut engine = VarEngine::new(&tables, &ctx, &mut bag);
-    let resolved = ProxyPassRewriter::rewrite(&compiled, raw_request_uri, &mut engine, was_break);
+    let resolved = ProxyPassRewriter::rewrite(&compiled, raw_request_uri, &mut engine, was_break)?;
     let uri_str = String::from_utf8_lossy(&resolved.upstream_uri).into_owned();
     Ok((resolved.authority, uri_str, resolved.is_dynamic_host))
 }
@@ -630,14 +631,18 @@ fn header_template_static_vs_dynamic_and_inheritance() -> TestResult {
     let mut engine = VarEngine::new(&tables, &ctx, &mut bag);
     let mut scratch = BytesMut::with_capacity(64);
 
-    let v_static = static_hdr
-        .resolve_value(&mut scratch, |var, out| engine.resolve_into(var, out))
-        .ok_or("expected static header value")?;
+    let ResolvedHeaderValue::Value(v_static) =
+        static_hdr.resolve_value(&mut scratch, |var, out| engine.resolve_into(var, out))
+    else {
+        return Err("expected static header value".into());
+    };
     assert_eq!(v_static.to_str()?, "nosniff");
 
-    let v_dyn = dynamic_hdr
-        .resolve_value(&mut scratch, |var, out| engine.resolve_into(var, out))
-        .ok_or("expected dynamic header value")?;
+    let ResolvedHeaderValue::Value(v_dyn) =
+        dynamic_hdr.resolve_value(&mut scratch, |var, out| engine.resolve_into(var, out))
+    else {
+        return Err("expected dynamic header value".into());
+    };
     assert_eq!(v_dyn.to_str()?, "HIT");
 
     Ok(())
@@ -970,4 +975,521 @@ proptest! {
             prop_assert_eq!(actual, expected);
         }
     }
+}
+
+// ============================================================================
+// 8. Wave-2 Whitebox Security Remediation Regression Suites
+//    (`NGN-SEC-011`, `024`, `025`, `046`, `047`, `049`, `056`, `057`)
+// ============================================================================
+
+#[test]
+fn sec_011_dynamic_proxy_pass_encodes_variables_and_rejects_invalid_uri() -> TestResult {
+    // Case 15 with static `?fixed=1` and malicious `$1` containing spaces, `?`, `#`, CR/LF, and UTF-8.
+    let compiled = ProxyPassRewriter::compile(
+        "http://up/v1/$1?fixed=1&q=$arg_q",
+        LocationModifier::RegexCaseSensitive,
+        r"^/api/(.*)$",
+    )?;
+    let tables = VarTables::default();
+    let ctx = RequestVarContext {
+        method: "GET",
+        scheme: "http",
+        host: "example.com",
+        uri: "/api/a b?evil=1#frag\r\nX-Bad: 1/café",
+        request_uri: "/api/a%20b%3Fevil=1%23frag%0D%0AX-Bad:%201/caf%C3%A9?q=x%26y",
+        args: "q=x&injected=1",
+        ..RequestVarContext::default()
+    };
+    let mut bag = LazyVarBag::new();
+    bag.set_captures(smallvec::smallvec![
+        "a b?evil=1#frag\r\nX-Bad: 1/café".into()
+    ]);
+    let mut engine = VarEngine::new(&tables, &ctx, &mut bag);
+
+    let resolved = ProxyPassRewriter::rewrite(&compiled, ctx.request_uri, &mut engine, false)?;
+    let uri_str = std::str::from_utf8(&resolved.upstream_uri)?;
+
+    // Resulting URI MUST be valid `http::Uri` with no raw spaces/CR/LF/UTF-8 and `?`/`#` encoded in path.
+    assert!(http::Uri::try_from(resolved.upstream_uri.as_ref()).is_ok());
+    assert!(
+        uri_str.starts_with("/v1/a%20b%3Fevil=1%23frag%0D%0AX-Bad:%201/caf%C3%A9?fixed=1&q=x"),
+        "unexpected encoded dynamic URI: {uri_str}"
+    );
+    // Static `?` must be the ONLY `?` delimiter in the emitted URI.
+    assert_eq!(uri_str.matches('?').count(), 1);
+    assert!(!uri_str.contains('#'));
+    assert!(!uri_str.contains('\r'));
+    assert!(!uri_str.contains('\n'));
+
+    // Explicitly returns `Err(InvalidUpstreamUri)` when static `proxy_pass` has raw CR/LF request_uri.
+    let static_pp = ProxyPassRewriter::compile("http://up", LocationModifier::Prefix, "/api/")?;
+    let err = ProxyPassRewriter::rewrite(&static_pp, "/api/bad\r\nuri", &mut engine, false);
+    assert!(matches!(err, Err(RouterError::InvalidUpstreamUri { .. })));
+
+    Ok(())
+}
+
+#[test]
+fn sec_024_post_rewrite_path_normalization_prevents_acl_bypass_and_traversal() -> TestResult {
+    let mut http = HttpConfig::default();
+    http.servers.push(ServerConfig {
+        listens: vec![ListenConfig {
+            addr: "0.0.0.0:80".to_owned(),
+            default_server: true,
+            ..ListenConfig::default()
+        }],
+        server_names: vec!["app.example.com".to_owned()],
+        locations: vec![
+            LocationConfig {
+                modifier: LocationModifier::Prefix,
+                pattern: "/entry".to_owned(),
+                rewrites: vec![RewriteRule {
+                    pattern: "^/entry$".to_owned(),
+                    replacement: "/public/../admin".to_owned(),
+                    flag: RewriteFlag::Last,
+                }],
+                ..LocationConfig::default()
+            },
+            LocationConfig {
+                modifier: LocationModifier::Prefix,
+                pattern: "/public/".to_owned(),
+                return_directive: Some(ReturnDirective {
+                    status: 200,
+                    body_or_url: Some("public".to_owned()),
+                }),
+                ..LocationConfig::default()
+            },
+            LocationConfig {
+                modifier: LocationModifier::Prefix,
+                pattern: "/admin".to_owned(),
+                return_directive: Some(ReturnDirective {
+                    status: 403,
+                    body_or_url: Some("admin-denied".to_owned()),
+                }),
+                ..LocationConfig::default()
+            },
+            LocationConfig {
+                modifier: LocationModifier::Prefix,
+                pattern: "/escape".to_owned(),
+                rewrites: vec![RewriteRule {
+                    pattern: "^/escape$".to_owned(),
+                    replacement: "/a/../../etc/passwd".to_owned(),
+                    flag: RewriteFlag::Last,
+                }],
+                ..LocationConfig::default()
+            },
+        ],
+        ..ServerConfig::default()
+    });
+
+    let router = HttpRouter::compile(&http)?;
+
+    // `rewrite ^/entry$ /public/../admin last;` MUST normalize to `/admin` and hit `/admin` 403 ACL!
+    let ex_admin = router.explain_route("0.0.0.0:80", "app.example.com", "/entry", "GET")?;
+    assert_eq!(ex_admin.normalized_uri, "/admin");
+    assert_eq!(ex_admin.matched_location_pattern.as_deref(), Some("/admin"));
+    assert_eq!(ex_admin.short_circuit_status, Some(403));
+
+    // Traversal above root after rewrite MUST fail with 400!
+    let ex_escape = router.explain_route("0.0.0.0:80", "app.example.com", "/escape", "GET")?;
+    assert_eq!(ex_escape.short_circuit_status, Some(400));
+
+    // Direct `CompiledRewriteRule::evaluate` returns `RewriteOutcome::InvalidUri` on missing `/` or NUL.
+    let tables = VarTables::default();
+    let ctx = RequestVarContext {
+        uri: "/x",
+        args: "t=relative/no-slash",
+        ..RequestVarContext::default()
+    };
+    let mut bag = LazyVarBag::new();
+    let mut eng = VarEngine::new(&tables, &ctx, &mut bag);
+
+    let rule_rel = CompiledRewriteRule::compile(&RewriteRule {
+        pattern: "^/x$".to_owned(),
+        replacement: "$arg_t".to_owned(),
+        flag: RewriteFlag::Break,
+    })?;
+    assert_eq!(
+        rule_rel.evaluate(&mut eng),
+        Some(RewriteOutcome::InvalidUri(UriNormalizeError::InvalidStart))
+    );
+
+    let rule_nul = CompiledRewriteRule::compile(&RewriteRule {
+        pattern: "^/x$".to_owned(),
+        replacement: "/bad%00path".to_owned(),
+        flag: RewriteFlag::Break,
+    })?;
+    assert_eq!(
+        rule_nul.evaluate(&mut eng),
+        Some(RewriteOutcome::InvalidUri(UriNormalizeError::EmbeddedNul))
+    );
+
+    Ok(())
+}
+
+#[test]
+fn sec_025_geo_canonicalizes_ipv4_mapped_ipv6_in_lookup_and_cidr() -> TestResult {
+    let geos = vec![GeoConfig {
+        source: None,
+        target: "geo_zone".to_owned(),
+        default_value: Some("public".to_owned()),
+        entries: vec![
+            ("10.0.0.0/8".to_owned(), "internal-v4".to_owned()),
+            (
+                "::ffff:192.168.1.0/120".to_owned(),
+                "mapped-cidr".to_owned(),
+            ),
+            ("::ffff:172.16.5.9".to_owned(), "mapped-single".to_owned()),
+            ("2001:db8::/32".to_owned(), "real-v6".to_owned()),
+        ],
+    }];
+    let tables = VarTables::compile(&[], &geos, &[])?;
+
+    // IPv4-mapped IPv6 client matches IPv4 `10.0.0.0/8` rule.
+    for (ip, expected) in [
+        ("::ffff:10.0.0.5", "internal-v4"),
+        ("10.0.0.5", "internal-v4"),
+        ("192.168.1.42", "mapped-cidr"),
+        ("::ffff:192.168.1.42", "mapped-cidr"),
+        ("172.16.5.9", "mapped-single"),
+        ("::ffff:172.16.5.9", "mapped-single"),
+        ("2001:db8::1", "real-v6"),
+        ("203.0.113.9", "public"),
+    ] {
+        let ctx = RequestVarContext {
+            remote_addr: ip,
+            ..RequestVarContext::default()
+        };
+        let mut bag = LazyVarBag::new();
+        let mut eng = VarEngine::new(&tables, &ctx, &mut bag);
+        assert_eq!(eng.get("$geo_zone"), expected, "mismatch for IP {ip}");
+    }
+
+    Ok(())
+}
+
+#[test]
+fn sec_046_merge_slashes_off_preserves_trailing_slash_and_handles_empty_segments() -> TestResult {
+    assert_eq!(normalize_path("/a/b/..", false)?, "/a/");
+    assert_eq!(normalize_path("/a/b/.", false)?, "/a/b/");
+    assert_eq!(normalize_path("/a//..", false)?, "/");
+    assert_eq!(normalize_path("/a//b", false)?, "/a//b");
+    assert_eq!(normalize_path("/a//b/", false)?, "/a//b/");
+    assert_eq!(normalize_path("/a//", false)?, "/a//");
+    assert_eq!(normalize_path("//", false)?, "//");
+    assert_eq!(
+        normalize_path("//..", false),
+        Err(UriNormalizeError::PathTraversal)
+    );
+    Ok(())
+}
+
+#[test]
+fn sec_047_duplicate_headers_join_and_binary_remote_addr_is_lossless() -> TestResult {
+    // 1. Duplicate request headers join with ", " in `$http_*` and `$proxy_add_x_forwarded_for`.
+    let headers = vec![
+        ("x-role".to_owned(), "user".to_owned()),
+        ("x-role".to_owned(), "admin".to_owned()),
+        ("x-forwarded-for".to_owned(), "198.51.100.1".to_owned()),
+        ("x-forwarded-for".to_owned(), "198.51.100.2".to_owned()),
+        ("cookie".to_owned(), "a=1".to_owned()),
+        ("cookie".to_owned(), "sid=xyz".to_owned()),
+    ];
+    let ctx = RequestVarContext {
+        remote_addr: "192.168.1.1",
+        request_headers: &headers,
+        ..RequestVarContext::default()
+    };
+    assert_eq!(
+        ctx.get_request_header("x-role").as_deref(),
+        Some("user, admin")
+    );
+    assert_eq!(ctx.get_cookie("sid"), Some("xyz"));
+
+    let tables_empty = VarTables::default();
+    let mut bag = LazyVarBag::new();
+    let mut eng = VarEngine::new(&tables_empty, &ctx, &mut bag);
+    assert_eq!(eng.get("$http_x_role"), "user, admin");
+    assert_eq!(
+        eng.get("$proxy_add_x_forwarded_for"),
+        "198.51.100.1, 198.51.100.2, 192.168.1.1"
+    );
+
+    // 2. `$binary_remote_addr` raw octets >= 0x80 remain distinct in `map` and `get_bytes`!
+    let bin1 = eng.get_bytes("$binary_remote_addr");
+    assert_eq!(bin1.as_ref(), &[192, 168, 1, 1]);
+
+    // Two IPs whose first two octets are both >= 0x80 (would collide as U+FFFD under lossy UTF-8!).
+    // Use `map` regex on raw bytes (`(?-u)` matches raw non-UTF-8 bytes in `regex::bytes`).
+    let maps = vec![MapConfig {
+        source: "$binary_remote_addr".to_owned(),
+        target: "ip_class".to_owned(),
+        default_value: Some("other".to_owned()),
+        hostnames: false,
+        entries: vec![
+            (
+                r"~(?-u)^\xC0\xA8\x01\x01$".to_owned(),
+                "ip-192-168-1-1".to_owned(),
+            ),
+            (
+                r"~(?-u)^\xC1\xA9\x01\x01$".to_owned(),
+                "ip-193-169-1-1".to_owned(),
+            ),
+        ],
+    }];
+    let tables = VarTables::compile(&maps, &[], &[])?;
+
+    let ctx_a = RequestVarContext {
+        remote_addr: "192.168.1.1",
+        ..RequestVarContext::default()
+    };
+    let mut bag_a = LazyVarBag::new();
+    let mut eng_a = VarEngine::new(&tables, &ctx_a, &mut bag_a);
+    assert_eq!(eng_a.get("$ip_class"), "ip-192-168-1-1");
+
+    let ctx_b = RequestVarContext {
+        remote_addr: "193.169.1.1",
+        ..RequestVarContext::default()
+    };
+    let mut bag_b = LazyVarBag::new();
+    let mut eng_b = VarEngine::new(&tables, &ctx_b, &mut bag_b);
+    assert_eq!(eng_b.get("$ip_class"), "ip-193-169-1-1");
+
+    Ok(())
+}
+
+#[test]
+fn sec_049_open_redirect_backslash_double_slash_host_validation_and_braced_scheme() -> TestResult {
+    // 1. `/%5cevil.com` decoded to `/\evil.com` in `$uri` MUST encode `\` as `%5C` in `Location`.
+    let tables = VarTables::default();
+    let norm = normalize_request_uri("/%5cevil.com", true)?;
+    assert_eq!(norm.uri, r"/\evil.com");
+    let ctx = RequestVarContext {
+        scheme: "https",
+        host: "good.example.com",
+        uri: &norm.uri,
+        request_uri: "/%5cevil.com",
+        ..RequestVarContext::default()
+    };
+    let mut bag = LazyVarBag::new();
+    let mut eng = VarEngine::new(&tables, &ctx, &mut bag);
+
+    let ret = CompiledReturn::compile(&ReturnDirective {
+        status: 302,
+        body_or_url: Some("$uri".to_owned()),
+    });
+    let action = ret.evaluate(&mut eng);
+    assert_eq!(action.location.as_deref(), Some("/%5Cevil.com"));
+
+    // Leading `//` on relative redirect collapses to single `/`.
+    assert_eq!(
+        sanitize_redirect_location("//evil.com/path"),
+        "/evil.com/path"
+    );
+    assert_eq!(
+        sanitize_redirect_location("///evil.com\\x"),
+        "/evil.com%5Cx"
+    );
+
+    // 2. `${scheme}://...` triggers `auto_redirect` (`302`).
+    let rule_braced = CompiledRewriteRule::compile(&RewriteRule {
+        pattern: "^/(.*)$".to_owned(),
+        replacement: "${scheme}://canonical.example.com/$1".to_owned(),
+        flag: RewriteFlag::None,
+    })?;
+    let ctx2 = RequestVarContext {
+        scheme: "https",
+        uri: "/home",
+        ..RequestVarContext::default()
+    };
+    let mut bag2 = LazyVarBag::new();
+    let mut eng2 = VarEngine::new(&tables, &ctx2, &mut bag2);
+    let outcome = rule_braced.evaluate(&mut eng2);
+    assert!(matches!(
+        outcome,
+        Some(RewriteOutcome::Return(ref a))
+            if a.status == 302 && a.location.as_deref() == Some("https://canonical.example.com/home")
+    ));
+
+    // 3. RFC 9110 `Host` validation rejects `@`, `/`, `?`, `#`, `\`, spaces, CTLs, bad ports.
+    assert!(is_valid_host("api.example.com:8443"));
+    assert!(is_valid_host("[::1]:8080"));
+    assert!(is_valid_host("example.com."));
+    assert_eq!(
+        validate_and_normalize_host("API.Example.COM:443")?,
+        "api.example.com"
+    );
+
+    for bad_host in [
+        "evil.com@good.example.com",
+        "evil.com/path",
+        "evil.com?q=1",
+        "evil.com#frag",
+        "evil.com\\path",
+        "evil.com:99999",
+        "evil.com:abc",
+        "bad host",
+        "evil.com\r\nX-Injected: 1",
+        "[::1",
+    ] {
+        assert!(
+            !is_valid_host(bad_host),
+            "expected invalid host: {bad_host}"
+        );
+        assert!(matches!(
+            validate_and_normalize_host(bad_host),
+            Err(RouterError::InvalidHost { .. })
+        ));
+    }
+
+    Ok(())
+}
+
+#[test]
+fn sec_056_header_template_distinguishes_empty_from_invalid_bytes_and_no_crlf_in_return()
+-> TestResult {
+    let tpl = HeaderTemplate::compile(&HeaderDirective {
+        name: "X-Custom".to_owned(),
+        value: "$uri".to_owned(),
+        always: true,
+        inherit: false,
+    })?;
+
+    let tables = VarTables::default();
+    let mut scratch = BytesMut::with_capacity(64);
+
+    // 1. Empty evaluates to `ResolvedHeaderValue::Empty`.
+    let ctx_empty = RequestVarContext {
+        uri: "",
+        ..RequestVarContext::default()
+    };
+    let mut bag_empty = LazyVarBag::new();
+    let mut eng_empty = VarEngine::new(&tables, &ctx_empty, &mut bag_empty);
+    assert_eq!(
+        tpl.resolve_value(&mut scratch, |var, out| eng_empty.resolve_into(var, out)),
+        ResolvedHeaderValue::Empty
+    );
+
+    // 2. CR/LF control bytes evaluate to `ResolvedHeaderValue::InvalidBytes` (NOT `Empty`!).
+    let ctx_crlf = RequestVarContext {
+        uri: "/ok\r\nSet-Cookie: evil=1",
+        ..RequestVarContext::default()
+    };
+    let mut bag_crlf = LazyVarBag::new();
+    let mut eng_crlf = VarEngine::new(&tables, &ctx_crlf, &mut bag_crlf);
+    assert_eq!(
+        tpl.resolve_value(&mut scratch, |var, out| eng_crlf.resolve_into(var, out)),
+        ResolvedHeaderValue::InvalidBytes
+    );
+
+    // 3. `CompiledReturn` never emits raw CR/LF in `Location`.
+    let ret = CompiledReturn::compile(&ReturnDirective {
+        status: 302,
+        body_or_url: Some("https://example.com$uri".to_owned()),
+    });
+    let action = ret.evaluate(&mut eng_crlf);
+    let loc_val = action.location.ok_or("expected location")?;
+    assert!(!loc_val.contains('\r'));
+    assert!(!loc_val.contains('\n'));
+    assert!(loc_val.contains("%0D%0A"));
+
+    Ok(())
+}
+
+#[test]
+fn sec_057_bounded_var_expansion_no_memo_poisoning_and_duplicate_target_rejection() -> TestResult {
+    // 1. Exponential DAG ("Billion Laughs") expansion stops cleanly at `MAX_VAR_RENDER_BYTES` (64 KiB).
+    let base_chunk = "A".repeat(1024);
+    let amp_maps = vec![
+        MapConfig {
+            source: "$uri".to_owned(),
+            target: "v0".to_owned(),
+            default_value: Some(base_chunk),
+            hostnames: false,
+            entries: Vec::new(),
+        },
+        MapConfig {
+            source: "$uri".to_owned(),
+            target: "v1".to_owned(),
+            default_value: Some("$v0$v0$v0$v0$v0$v0$v0$v0".to_owned()),
+            hostnames: false,
+            entries: Vec::new(),
+        },
+        MapConfig {
+            source: "$uri".to_owned(),
+            target: "v2".to_owned(),
+            default_value: Some("$v1$v1$v1$v1$v1$v1$v1$v1".to_owned()),
+            hostnames: false,
+            entries: Vec::new(),
+        },
+        MapConfig {
+            source: "$uri".to_owned(),
+            target: "v3".to_owned(),
+            default_value: Some("$v2$v2$v2$v2$v2$v2$v2$v2".to_owned()),
+            hostnames: false,
+            entries: Vec::new(),
+        },
+    ];
+    let amp_tables = VarTables::compile(&amp_maps, &[], &[])?;
+    let ctx = RequestVarContext {
+        uri: "/test",
+        ..RequestVarContext::default()
+    };
+    let mut bag = LazyVarBag::new();
+    let mut eng = VarEngine::new(&amp_tables, &ctx, &mut bag);
+    let rendered = eng.get("$v3");
+    assert_eq!(rendered.len(), MAX_VAR_RENDER_BYTES);
+
+    // 2. Depth-8 truncation MUST NOT poison `bag.memo` for subsequent shallower lookups!
+    // Chain: m0 -> m1 -> m2 -> m3 -> m4 -> m5 -> m6 -> m7 -> m8 ("leaf").
+    let mut chain_maps = Vec::new();
+    for i in 0..8usize {
+        chain_maps.push(MapConfig {
+            source: "$uri".to_owned(),
+            target: format!("m{i}"),
+            default_value: Some(format!("$m{}", i + 1)),
+            hostnames: false,
+            entries: Vec::new(),
+        });
+    }
+    chain_maps.push(MapConfig {
+        source: "$uri".to_owned(),
+        target: "m8".to_owned(),
+        default_value: Some("leaf".to_owned()),
+        hostnames: false,
+        entries: Vec::new(),
+    });
+    let chain_tables = VarTables::compile(&chain_maps, &[], &[])?;
+    let mut chain_bag = LazyVarBag::new();
+    let mut chain_eng = VarEngine::new(&chain_tables, &ctx, &mut chain_bag);
+
+    // Reading `$m0` hits `MAX_VAR_EVAL_DEPTH` (8) at `$m8` -> returns `""` (truncated).
+    assert_eq!(chain_eng.get("$m0"), "");
+    // Subsequent lookup of `$m5` (depth 0..3 < 8) and `$m8` (depth 0) MUST return `"leaf"`, NOT poisoned `""`!
+    assert_eq!(chain_eng.get("$m5"), "leaf");
+    assert_eq!(chain_eng.get("$m8"), "leaf");
+
+    // 3. Duplicate targets across `map`/`geo`/`split_clients` are rejected at compile time.
+    let dup_err = VarTables::compile(
+        &[MapConfig {
+            source: "$uri".to_owned(),
+            target: "dup_var".to_owned(),
+            default_value: Some("a".to_owned()),
+            hostnames: false,
+            entries: Vec::new(),
+        }],
+        &[GeoConfig {
+            source: None,
+            target: "dup_var".to_owned(),
+            default_value: Some("b".to_owned()),
+            entries: Vec::new(),
+        }],
+        &[],
+    );
+    assert!(matches!(
+        dup_err,
+        Err(RouterError::DuplicateVariableTarget { ref target }) if target == "dup_var"
+    ));
+
+    Ok(())
 }

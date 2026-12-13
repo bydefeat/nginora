@@ -33,22 +33,28 @@ pub use location::{
     CompiledLocationMeta, FastLocationMatch, LocationMatch, LocationMatchTier, LocationRouter,
 };
 pub use path::{
-    NormalizedUri, SplitRequestTarget, UriNormalizeError, encode_uri_path_into, is_already_clean,
-    normalize_path, normalize_request_uri, split_request_target,
+    NormalizedUri, SplitRequestTarget, UriNormalizeError, encode_uri_path_bytes_into,
+    encode_uri_path_into, encode_uri_query_param_bytes_into, is_already_clean, normalize_path,
+    normalize_request_uri, sanitize_uri_query_bytes_into, split_request_target,
 };
-pub use proxy_pass::{CompiledProxyPass, ProxyPassRewriter, ProxyScheme, ResolvedProxyPass};
+pub use proxy_pass::{
+    CompiledDynamicUri, CompiledProxyPass, ProxyPassRewriter, ProxyScheme, ResolvedProxyPass,
+};
 pub use rewrite::{
     CompiledIfBlock, CompiledIfCondition, CompiledReturn, CompiledRewritePhase,
     CompiledRewriteRule, MAX_INTERNAL_REDIRECTS, ReturnAction, RewriteOutcome, RewritePhaseResult,
-    is_nginx_truthy,
+    is_nginx_truthy, sanitize_redirect_location,
 };
 pub use template::{
-    HeaderTemplate, TemplatePart, TemplateString, VarId, VarRef, compile_header_templates,
+    HeaderTemplate, ResolvedHeaderValue, TemplatePart, TemplateString, VarId, VarRef,
+    compile_header_templates,
 };
-pub use vars::{LazyVarBag, RequestVarContext, VarEngine, VarTables, murmur3_x86_32};
+pub use vars::{
+    LazyVarBag, MAX_VAR_RENDER_BYTES, RequestVarContext, VarEngine, VarTables, murmur3_x86_32,
+};
 pub use vhost::{
-    FastHostMatch, HostMatch, HostMatchTier, VirtualHostEntry, VirtualHostRouter, normalize_host,
-    strip_host_port_and_trailing_dot,
+    FastHostMatch, HostMatch, HostMatchTier, VirtualHostEntry, VirtualHostRouter, is_valid_host,
+    normalize_host, strip_host_port_and_trailing_dot, validate_and_normalize_host,
 };
 
 /// Dense server identifier indexing into compiled router tables (`Box<[CompiledServer]>`).
@@ -143,6 +149,26 @@ pub enum RouterError {
         target: String,
         /// Enclosing named location pattern.
         location: String,
+    },
+    /// Malformed HTTP `Host` header rejected per RFC 9110 (`400 Bad Request`, `NGN-SEC-049`).
+    #[error("invalid HTTP Host header '{host}'")]
+    InvalidHost {
+        /// Offending raw `Host` header value.
+        host: String,
+    },
+    /// Rendered upstream URI failed HTTP URI validation (`400 Bad Request`, `NGN-SEC-011`).
+    #[error("invalid upstream URI '{uri}': {reason}")]
+    InvalidUpstreamUri {
+        /// Offending rendered upstream URI.
+        uri: String,
+        /// Validation failure reason.
+        reason: String,
+    },
+    /// Duplicate target variable across `map`, `geo`, or `split_clients` (`NGN-SEC-057`).
+    #[error("duplicate variable target '${target}' across map/geo/split_clients blocks")]
+    DuplicateVariableTarget {
+        /// Duplicate variable name without leading `$`.
+        target: String,
     },
     /// URI normalization failed during route lookup (`400 Bad Request`).
     #[error(transparent)]
@@ -270,14 +296,16 @@ impl HttpRouter {
                 &srv_cfg.locations,
                 &effective_srv_add,
                 &effective_srv_proxy,
+                http.merge_slashes,
                 &mut compiled_locations,
             )?;
 
-            let srv_rewrite_phase = CompiledRewritePhase::compile(
+            let srv_rewrite_phase = CompiledRewritePhase::compile_with_options(
                 &srv_cfg.set_vars,
                 &srv_cfg.rewrites,
                 &srv_cfg.if_blocks,
                 srv_cfg.return_directive.as_ref(),
+                http.merge_slashes,
             )?;
 
             servers.push(CompiledServer {
@@ -388,7 +416,7 @@ impl HttpRouter {
         method: &str,
     ) -> Result<RouteExplanation, RouterError> {
         let mut steps = Vec::new();
-        let norm_host = normalize_host(raw_host);
+        let norm_host = validate_and_normalize_host(raw_host)?;
         let normalized = normalize_request_uri(raw_request_uri, self.merge_slashes)?;
 
         steps.push(format!(
@@ -471,6 +499,29 @@ impl HttpRouter {
 
         // Execute server-level rewrite/if/return phase.
         let srv_phase = server.rewrite_phase.execute(&mut vars);
+        if let Some(ref err) = srv_phase.invalid_uri {
+            steps.push(format!(
+                "server-level rewrite produced invalid URI: {err} -> 400"
+            ));
+            return Ok(RouteExplanation {
+                listener: listener.to_owned(),
+                normalized_host: norm_host,
+                normalized_uri: vars.current_uri().to_owned(),
+                args: vars.current_args().to_owned(),
+                server_id: Some(host_match.server_id),
+                host_tier: Some(host_match.tier),
+                matched_server_name: Some(host_match.matched_pattern.to_string()),
+                location_id: None,
+                location_tier: None,
+                matched_location_pattern: None,
+                internal_redirects: 0,
+                short_circuit_status: Some(400),
+                redirect_location: None,
+                upstream_authority: None,
+                upstream_uri: None,
+                steps,
+            });
+        }
         if let Some(ret) = srv_phase.return_action {
             steps.push(format!("server-level short-circuit status={}", ret.status));
             return Ok(RouteExplanation {
@@ -541,6 +592,29 @@ impl HttpRouter {
             };
 
             let loc_phase = compiled_loc.rewrite_phase.execute(&mut vars);
+            if let Some(ref err) = loc_phase.invalid_uri {
+                steps.push(format!(
+                    "location rewrite produced invalid URI: {err} -> 400"
+                ));
+                return Ok(RouteExplanation {
+                    listener: listener.to_owned(),
+                    normalized_host: norm_host,
+                    normalized_uri: vars.current_uri().to_owned(),
+                    args: vars.current_args().to_owned(),
+                    server_id: Some(host_match.server_id),
+                    host_tier: Some(host_match.tier),
+                    matched_server_name: Some(host_match.matched_pattern.to_string()),
+                    location_id: Some(loc_match.location_id),
+                    location_tier: Some(loc_match.tier),
+                    matched_location_pattern: Some(loc_match.pattern.to_string()),
+                    internal_redirects: redirects,
+                    short_circuit_status: Some(400),
+                    redirect_location: None,
+                    upstream_authority: None,
+                    upstream_uri: None,
+                    steps,
+                });
+            }
             if let Some(ret) = loc_phase.return_action {
                 steps.push(format!("location short-circuit status={}", ret.status));
                 return Ok(RouteExplanation {
@@ -603,7 +677,7 @@ impl HttpRouter {
                     raw_request_uri,
                     &mut vars,
                     uri_rewritten_by_break,
-                );
+                )?;
                 let uri_str = String::from_utf8_lossy(&resolved.upstream_uri).into_owned();
                 steps.push(format!(
                     "proxy_pass -> {}://{}{}",
@@ -692,6 +766,7 @@ fn compile_locations_flat(
     configs: &[LocationConfig],
     parent_add_headers: &[HeaderDirective],
     parent_proxy_headers: &[HeaderDirective],
+    merge_slashes: bool,
     out: &mut Vec<CompiledLocation>,
 ) -> Result<(), RouterError> {
     for cfg in configs {
@@ -716,11 +791,12 @@ fn compile_locations_flat(
             None => None,
         };
 
-        let rewrite_phase = CompiledRewritePhase::compile(
+        let rewrite_phase = CompiledRewritePhase::compile_with_options(
             &cfg.set_vars,
             &cfg.rewrites,
             &cfg.if_blocks,
             cfg.return_directive.as_ref(),
+            merge_slashes,
         )?;
 
         out.push(CompiledLocation {
@@ -736,7 +812,13 @@ fn compile_locations_flat(
         });
 
         if !cfg.nested_locations.is_empty() {
-            compile_locations_flat(&cfg.nested_locations, &eff_add, &eff_proxy, out)?;
+            compile_locations_flat(
+                &cfg.nested_locations,
+                &eff_add,
+                &eff_proxy,
+                merge_slashes,
+                out,
+            )?;
         }
     }
     Ok(())

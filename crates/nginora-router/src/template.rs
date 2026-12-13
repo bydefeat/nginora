@@ -493,6 +493,21 @@ pub enum HeaderTemplate {
     },
 }
 
+/// Outcome of evaluating a [`HeaderTemplate`] against request variables.
+///
+/// Explicitly distinguishes empty values (suppressed per Nginx semantics) from invalid
+/// HTTP header bytes (e.g., `\r`, `\n`, `\0`, CTLs) so callers fail closed (`400 Bad Request`)
+/// instead of silently skipping header overwrites (`NGN-SEC-056`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResolvedHeaderValue {
+    /// Valid non-empty HTTP header value ready to attach.
+    Value(HeaderValue),
+    /// Evaluated to an empty string (Nginx semantics: omit/suppress the header).
+    Empty,
+    /// Evaluated to bytes invalid in an HTTP header value (e.g., `\r`, `\n`, `\0`, CTLs).
+    InvalidBytes,
+}
+
 impl HeaderTemplate {
     /// Compiles a [`HeaderDirective`] into a pre-classified [`HeaderTemplate`].
     pub fn compile(directive: &HeaderDirective) -> Result<Self, RouterError> {
@@ -555,31 +570,33 @@ impl HeaderTemplate {
         }
     }
 
-    /// Resolves this header into a [`HeaderValue`]:
+    /// Resolves this header into a [`ResolvedHeaderValue`]:
     /// - For [`HeaderTemplate::Static`], clones the `Bytes`-backed `HeaderValue` in O(1) with **0 heap allocations**.
-    /// - For [`HeaderTemplate::Dynamic`], renders into `scratch` (clearing it first) and freezes into a `HeaderValue`.
-    ///
-    /// Returns `None` if the evaluated value is empty (matching Nginx's rule that empty `add_header` /
-    /// `proxy_set_header` suppresses/clears the header) or contains invalid HTTP header bytes.
-    pub fn resolve_value<F>(&self, scratch: &mut BytesMut, resolve: F) -> Option<HeaderValue>
+    /// - For [`HeaderTemplate::Dynamic`], renders into `scratch` (clearing it first) and validates
+    ///   as an HTTP header value, returning [`ResolvedHeaderValue::InvalidBytes`] on `\r`/`\n`/CTL bytes
+    ///   distinct from [`ResolvedHeaderValue::Empty`].
+    pub fn resolve_value<F>(&self, scratch: &mut BytesMut, resolve: F) -> ResolvedHeaderValue
     where
         F: FnMut(&VarRef, &mut BytesMut),
     {
         match self {
             Self::Static { value, .. } => {
                 if value.is_empty() {
-                    None
+                    ResolvedHeaderValue::Empty
                 } else {
-                    Some(value.clone())
+                    ResolvedHeaderValue::Value(value.clone())
                 }
             }
             Self::Dynamic { template, .. } => {
                 scratch.clear();
                 template.render_with_into(scratch, resolve);
                 if scratch.is_empty() {
-                    return None;
+                    return ResolvedHeaderValue::Empty;
                 }
-                HeaderValue::from_maybe_shared(scratch.split().freeze()).ok()
+                match HeaderValue::from_maybe_shared(scratch.split().freeze()) {
+                    Ok(val) => ResolvedHeaderValue::Value(val),
+                    Err(_) => ResolvedHeaderValue::InvalidBytes,
+                }
             }
         }
     }

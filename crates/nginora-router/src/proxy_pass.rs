@@ -9,13 +9,20 @@
 //!   URI component is ignored and the rewritten URI is forwarded.
 //! - Cases 13–16: Variable-based `proxy_pass` (no URI forwards raw `$request_uri`; with URI
 //!   replaces ENTIRE URI with evaluated template; allowed in regex locations; dynamic host flag).
+//! - `NGN-SEC-011`: Splits `CompiledProxyPass::Dynamic` URI template at static `?` (and tracks
+//!   dynamic `$is_args` transitions), percent-encodes interpolated path variables (`?`, `#`, `\`,
+//!   spaces, CR/LF, control chars, non-ASCII), sanitizes query components, and validates the final
+//!   URI with `http::Uri::try_from`, returning `Err(RouterError::InvalidUpstreamUri)` on invalid URI.
 
 use bytes::{BufMut, Bytes, BytesMut};
 use nginora_config::LocationModifier;
 
 use crate::RouterError;
-use crate::path::encode_uri_path_into;
-use crate::template::TemplateString;
+use crate::path::{
+    encode_uri_path_bytes_into, encode_uri_path_into, encode_uri_query_param_bytes_into,
+    sanitize_uri_query_bytes_into,
+};
+use crate::template::{TemplatePart, TemplateString, VarId, VarRef};
 use crate::vars::VarEngine;
 
 /// Upstream transport protocol parsed from a `proxy_pass` or `grpc_pass` directive.
@@ -57,11 +64,114 @@ pub struct ResolvedProxyPass {
     pub scheme: ProxyScheme,
     /// Upstream cluster name or `host[:port]` (or `unix:/path`).
     pub authority: String,
-    /// Final upstream HTTP request-target URI (path + optional `?query`) ready to send upstream.
+    /// Final validated upstream HTTP request-target URI (path + optional `?query`).
     pub upstream_uri: Bytes,
     /// `true` when `authority` came from a variable template (Case 16: check `upstreams` map first,
     /// otherwise resolve dynamically via `dns_resolver` with `upstream_deny_cidrs` SSRF guard).
     pub is_dynamic_host: bool,
+}
+
+/// Pre-split dynamic URI template for [`CompiledProxyPass::Dynamic`] (`NGN-SEC-011`).
+///
+/// Splits at the static `?` boundary at compile time so variable interpolations in the path
+/// portion are percent-encoded as path segments while query interpolations are sanitized safely.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompiledDynamicUri {
+    /// Path portion template (before any static `?`).
+    pub path: TemplateString,
+    /// Optional static-query portion template (after static `?`).
+    pub query: Option<TemplateString>,
+}
+
+impl CompiledDynamicUri {
+    /// Compiles a raw dynamic URI template, splitting at the first static `?`.
+    #[must_use]
+    pub fn compile(raw_uri: &str) -> Self {
+        match raw_uri.split_once('?') {
+            Some((path_part, query_part)) => Self {
+                path: TemplateString::compile(path_part),
+                query: Some(TemplateString::compile(query_part)),
+            },
+            None => Self {
+                path: TemplateString::compile(raw_uri),
+                query: None,
+            },
+        }
+    }
+
+    /// Renders the dynamic URI safely into `Bytes` with RFC 3986 path/query encoding.
+    #[must_use]
+    pub fn render_encoded(&self, vars: &mut VarEngine<'_>) -> Bytes {
+        let mut out = BytesMut::with_capacity(64);
+        let mut scratch = BytesMut::with_capacity(64);
+        let mut in_dynamic_query = false;
+
+        // 1. Render path portion (handling dynamic `$is_args` transition for Case 15:
+        //    `proxy_pass http://$backend/$1$is_args$args;`).
+        for part in self.path.parts() {
+            match part {
+                TemplatePart::Literal(lit) => {
+                    if in_dynamic_query {
+                        sanitize_uri_query_bytes_into(lit.as_bytes(), &mut out);
+                    } else {
+                        out.put_slice(lit.as_bytes());
+                    }
+                }
+                TemplatePart::Var(VarRef::Builtin(VarId::IsArgs)) => {
+                    if !in_dynamic_query && !vars.current_args().is_empty() {
+                        out.put_u8(b'?');
+                        in_dynamic_query = true;
+                    }
+                }
+                TemplatePart::Var(var @ VarRef::Builtin(VarId::Args | VarId::QueryString)) => {
+                    scratch.clear();
+                    vars.resolve_into(var, &mut scratch);
+                    if in_dynamic_query {
+                        sanitize_uri_query_bytes_into(&scratch, &mut out);
+                    } else {
+                        encode_uri_path_bytes_into(&scratch, &mut out);
+                    }
+                }
+                TemplatePart::Var(var) => {
+                    scratch.clear();
+                    vars.resolve_into(var, &mut scratch);
+                    if in_dynamic_query {
+                        encode_uri_query_param_bytes_into(&scratch, &mut out);
+                    } else {
+                        encode_uri_path_bytes_into(&scratch, &mut out);
+                    }
+                }
+            }
+        }
+
+        if out.is_empty() {
+            out.put_u8(b'/');
+        }
+
+        // 2. Render static query portion (after static `?`).
+        if let Some(ref query_tpl) = self.query {
+            out.put_u8(if in_dynamic_query { b'&' } else { b'?' });
+            for part in query_tpl.parts() {
+                match part {
+                    TemplatePart::Literal(lit) => {
+                        sanitize_uri_query_bytes_into(lit.as_bytes(), &mut out);
+                    }
+                    TemplatePart::Var(var @ VarRef::Builtin(VarId::Args | VarId::QueryString)) => {
+                        scratch.clear();
+                        vars.resolve_into(var, &mut scratch);
+                        sanitize_uri_query_bytes_into(&scratch, &mut out);
+                    }
+                    TemplatePart::Var(var) => {
+                        scratch.clear();
+                        vars.resolve_into(var, &mut scratch);
+                        encode_uri_query_param_bytes_into(&scratch, &mut out);
+                    }
+                }
+            }
+        }
+
+        out.freeze()
+    }
 }
 
 /// Compiled `proxy_pass` target rule attached to a compiled location.
@@ -82,14 +192,14 @@ pub enum CompiledProxyPass {
     },
     /// Variable `proxy_pass` containing one or more `$var` references (Cases 13–16).
     Dynamic {
-        /// Static scheme or dynamic scheme template (usually static `http://`/`https://`).
+        /// Static scheme (`http://`, `https://`, `grpc://`, `grpcs://`).
         scheme: ProxyScheme,
         /// Authority template (e.g. `"$backend"` or `"$host_var:8080"`).
         authority: TemplateString,
-        /// Optional URI template (e.g. `"/fixed"`, `"/$1$is_args$args"`).
+        /// Optional pre-split URI template (`path` + optional static `query`).
         /// When `Some`, replaces the **ENTIRE** request URI (Cases 14–15).
-        /// When `None`, forwards untouched raw `$request_uri` verbatim (Case 13 & 16).
-        uri_template: Option<TemplateString>,
+        /// When `None`, forwards untouched raw `$request_uri` verbatim (Cases 13 & 16).
+        uri_template: Option<CompiledDynamicUri>,
     },
 }
 
@@ -162,7 +272,7 @@ impl ProxyPassRewriter {
         } else {
             // Variable-based proxy_pass (Cases 13–16): allowed even in regex locations!
             let authority_tpl = TemplateString::compile(authority_str);
-            let uri_tpl = uri_opt.map(TemplateString::compile);
+            let uri_tpl = uri_opt.map(CompiledDynamicUri::compile);
             Ok(CompiledProxyPass::Dynamic {
                 scheme,
                 authority: authority_tpl,
@@ -171,22 +281,18 @@ impl ProxyPassRewriter {
         }
     }
 
-    /// Computes the upstream authority and URI for a single request.
+    /// Computes and validates the upstream authority and URI for a single request.
     ///
-    /// Parameters:
-    /// - `compiled`: The compiled [`CompiledProxyPass`] rule for the matched location.
-    /// - `raw_request_uri`: The untouched raw `$request_uri` (path + optional `?query`).
-    /// - `vars`: The active [`VarEngine`] (providing current `$uri`, `$args`, captures, and variables).
-    /// - `uri_rewritten_by_break`: `true` if `rewrite ... break;` (or another internal rewrite)
-    ///   modified `$uri` inside the location (triggers Case 12!).
-    #[must_use]
+    /// Returns `Err(RouterError::InvalidUpstreamUri)` if the resulting upstream URI fails
+    /// `http::Uri` validation or contains unsafe control/authority bytes (`NGN-SEC-011`),
+    /// preventing callers from silently forwarding an un-rewritten downstream URI.
     pub fn rewrite(
         compiled: &CompiledProxyPass,
         raw_request_uri: &str,
         vars: &mut VarEngine<'_>,
         uri_rewritten_by_break: bool,
-    ) -> ResolvedProxyPass {
-        match compiled {
+    ) -> Result<ResolvedProxyPass, RouterError> {
+        let resolved = match compiled {
             CompiledProxyPass::Static {
                 scheme,
                 authority,
@@ -229,13 +335,8 @@ impl ProxyPassRewriter {
                     }
                     Some(tpl) => {
                         // Cases 14 & 15: Variable host WITH URI -> replaces ENTIRE request URI
-                        // with the evaluated template (NOT prefix substitution!).
-                        let mut buf = BytesMut::with_capacity(64);
-                        vars.render_into(tpl, &mut buf);
-                        if buf.is_empty() {
-                            buf.put_u8(b'/');
-                        }
-                        buf.freeze()
+                        // with RFC 3986 path/query-encoded template output (`NGN-SEC-011`).
+                        tpl.render_encoded(vars)
                     }
                 };
                 ResolvedProxyPass {
@@ -245,8 +346,46 @@ impl ProxyPassRewriter {
                     is_dynamic_host,
                 }
             }
-        }
+        };
+
+        validate_upstream_uri(&resolved.upstream_uri)?;
+        Ok(resolved)
     }
+}
+
+/// Validates that an emitted upstream request-target is a well-formed origin-form (or `*`)
+/// `http::Uri` without CR/LF, NUL, whitespace, control bytes, or scheme/authority injection.
+fn validate_upstream_uri(uri_bytes: &[u8]) -> Result<(), RouterError> {
+    if uri_bytes.is_empty() {
+        return Err(RouterError::InvalidUpstreamUri {
+            uri: String::new(),
+            reason: "upstream URI is empty".to_owned(),
+        });
+    }
+    if uri_bytes != b"*" && uri_bytes.first() != Some(&b'/') {
+        return Err(RouterError::InvalidUpstreamUri {
+            uri: String::from_utf8_lossy(uri_bytes).into_owned(),
+            reason: "upstream URI must start with '/' or be '*'".to_owned(),
+        });
+    }
+    if uri_bytes.iter().any(|&b| b <= 0x20 || b >= 0x7F) {
+        return Err(RouterError::InvalidUpstreamUri {
+            uri: String::from_utf8_lossy(uri_bytes).into_owned(),
+            reason: "upstream URI contains unencoded control, whitespace, or non-ASCII bytes"
+                .to_owned(),
+        });
+    }
+    let parsed = http::Uri::try_from(uri_bytes).map_err(|err| RouterError::InvalidUpstreamUri {
+        uri: String::from_utf8_lossy(uri_bytes).into_owned(),
+        reason: err.to_string(),
+    })?;
+    if parsed.scheme().is_some() || parsed.authority().is_some() {
+        return Err(RouterError::InvalidUpstreamUri {
+            uri: String::from_utf8_lossy(uri_bytes).into_owned(),
+            reason: "upstream URI must not contain a scheme or authority".to_owned(),
+        });
+    }
+    Ok(())
 }
 
 fn rewrite_static_uri(
@@ -298,7 +437,7 @@ fn rewrite_static_uri(
 
     if !args.is_empty() {
         buf.put_u8(b'?');
-        buf.put_slice(args.as_bytes());
+        sanitize_uri_query_bytes_into(args.as_bytes(), &mut buf);
     }
 
     buf.freeze()
@@ -309,7 +448,7 @@ fn build_encoded_uri_with_args(uri: &str, args: &str) -> Bytes {
     encode_uri_path_into(uri, &mut buf);
     if !args.is_empty() {
         buf.put_u8(b'?');
-        buf.put_slice(args.as_bytes());
+        sanitize_uri_query_bytes_into(args.as_bytes(), &mut buf);
     }
     buf.freeze()
 }

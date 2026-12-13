@@ -541,6 +541,87 @@ pub fn normalize_host(raw_host: &str) -> String {
     strip_host_port_and_trailing_dot(raw_host).to_ascii_lowercase()
 }
 
+/// Validates a raw HTTP `Host` header against RFC 9110 `Host = uri-host [ ":" port ]` syntax
+/// (rejecting `@`, `/`, `?`, `#`, `\`, whitespace, control bytes, non-ASCII, malformed IPv6,
+/// and invalid ports) and returns the normalized lowercase hostname (port & trailing dot stripped).
+///
+/// Empty `""` is permitted for HTTP/1.0 requests lacking a `Host` header; callers enforcing
+/// HTTP/1.1 mandatory `Host` should check `.is_empty()` separately.
+pub fn validate_and_normalize_host(raw_host: &str) -> Result<String, RouterError> {
+    if raw_host.is_empty() {
+        return Ok(String::new());
+    }
+    if !is_valid_host(raw_host) {
+        return Err(RouterError::InvalidHost {
+            host: raw_host.to_owned(),
+        });
+    }
+    Ok(normalize_host(raw_host))
+}
+
+/// Returns `true` iff `raw_host` conforms to safe RFC 9110 `Host` syntax (no `@`, `/`, `?`,
+/// `#`, `\`, whitespace, control bytes, non-ASCII, or malformed port/IPv6 literal).
+#[must_use]
+pub fn is_valid_host(raw_host: &str) -> bool {
+    if raw_host.is_empty() {
+        return true;
+    }
+    // Reject any whitespace, control bytes, non-ASCII, or URI authority/path/query/fragment delimiters.
+    if raw_host.bytes().any(|b| {
+        b <= 0x20
+            || b >= 0x7F
+            || matches!(b, b'@' | b'/' | b'?' | b'#' | b'\\' | b'<' | b'>' | b'"')
+    }) {
+        return false;
+    }
+
+    if let Some(rest) = raw_host.strip_prefix('[') {
+        let Some((ipv6_inner, after_bracket)) = rest.split_once(']') else {
+            return false;
+        };
+        if ipv6_inner.parse::<std::net::Ipv6Addr>().is_err() {
+            return false;
+        }
+        if after_bracket.is_empty() {
+            return true;
+        }
+        let Some(port_str) = after_bracket.strip_prefix(':') else {
+            return false;
+        };
+        return is_valid_port(port_str);
+    }
+
+    if raw_host.contains('[') || raw_host.contains(']') {
+        return false;
+    }
+
+    let host_part = match raw_host.rsplit_once(':') {
+        Some((h, port_str)) => {
+            if !is_valid_port(port_str) || h.contains(':') {
+                return false;
+            }
+            h
+        }
+        None => raw_host,
+    };
+
+    let host_no_dot = host_part.strip_suffix('.').unwrap_or(host_part);
+    if host_no_dot.is_empty() || host_no_dot.starts_with('.') || host_no_dot.contains("..") {
+        return false;
+    }
+
+    host_no_dot
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+}
+
+fn is_valid_port(port_str: &str) -> bool {
+    !port_str.is_empty()
+        && port_str.len() <= 5
+        && port_str.bytes().all(|b| b.is_ascii_digit())
+        && port_str.parse::<u16>().is_ok()
+}
+
 fn ascii_lowercase_into<'a>(input: &str, buf: &'a mut [u8]) -> Option<&'a str> {
     let dest = buf.get_mut(..input.len())?;
     for (slot, &b) in dest.iter_mut().zip(input.as_bytes()) {

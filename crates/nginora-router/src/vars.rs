@@ -4,14 +4,22 @@
 //! - Per-request `LazyVarBag` allocates zero heap memory until a dynamic variable, capture, or
 //!   `map`/`geo`/`split_clients` variable is actually accessed.
 //! - `map`, `geo`, and `split_clients` evaluate lazily on first read and memoize the result for
-//!   the rest of the request, with cycle protection.
+//!   the rest of the request, with depth (`MAX_VAR_EVAL_DEPTH`) and byte-budget
+//!   (`MAX_VAR_RENDER_BYTES`) caps that skip memoization on truncation (`NGN-SEC-057`).
+//! - `map` and `split_clients` operate on raw `&[u8]` so binary variables such as
+//!   `$binary_remote_addr` never suffer UTF-8 lossy collisions (`NGN-SEC-047`).
+//! - `geo` canonicalizes IPv4-mapped IPv6 addresses (`::ffff:a.b.c.d`) in both CIDR parsing and
+//!   lookup (`NGN-SEC-025`).
 
+use std::borrow::Cow;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use ahash::AHashMap;
-use bytes::{BufMut, BytesMut};
+use bytes::{BufMut, Bytes, BytesMut};
 use nginora_config::{GeoConfig, MapConfig, SplitClientsConfig};
-use regex::{Regex, RegexBuilder, RegexSet};
+use regex::bytes::{
+    Regex as BytesRegex, RegexBuilder as BytesRegexBuilder, RegexSet as BytesRegexSet,
+};
 use smallvec::SmallVec;
 
 use crate::RouterError;
@@ -19,6 +27,53 @@ use crate::template::{TemplateString, VarId, VarRef};
 
 /// Maximum recursion depth when resolving nested `map`/`geo`/`split_clients` variables.
 const MAX_VAR_EVAL_DEPTH: u8 = 8;
+
+/// Maximum rendered output bytes per variable/template evaluation (`64 KiB`, `NGN-SEC-057`).
+pub const MAX_VAR_RENDER_BYTES: usize = 64 * 1024;
+
+/// Bounded per-evaluation render state preventing exponential variable amplification and
+/// depth-limit memoization poisoning (`NGN-SEC-057`).
+#[derive(Debug, Clone, Copy)]
+struct RenderState {
+    remaining_bytes: usize,
+    truncated: bool,
+}
+
+impl RenderState {
+    const fn new(budget: usize) -> Self {
+        Self {
+            remaining_bytes: budget,
+            truncated: false,
+        }
+    }
+
+    fn push_bytes(&mut self, out: &mut BytesMut, data: &[u8]) {
+        if data.is_empty() {
+            return;
+        }
+        if data.len() <= self.remaining_bytes {
+            out.put_slice(data);
+            self.remaining_bytes -= data.len();
+        } else {
+            if self.remaining_bytes > 0 {
+                if let Some(prefix) = data.get(..self.remaining_bytes) {
+                    out.put_slice(prefix);
+                }
+                self.remaining_bytes = 0;
+            }
+            self.truncated = true;
+        }
+    }
+
+    fn push_u8(&mut self, out: &mut BytesMut, b: u8) {
+        if self.remaining_bytes > 0 {
+            out.put_u8(b);
+            self.remaining_bytes -= 1;
+        } else {
+            self.truncated = true;
+        }
+    }
+}
 
 /// Immutable compiled `map`, `geo`, and `split_clients` lookup tables.
 #[derive(Debug, Clone, Default)]
@@ -38,6 +93,9 @@ enum LazyTableRef {
 
 impl VarTables {
     /// Compiles all `map`, `geo`, and `split_clients` definitions from `http {}`.
+    ///
+    /// Rejects duplicate target variable names across `map`/`geo`/`split_clients` with
+    /// [`RouterError::DuplicateVariableTarget`] (`NGN-SEC-057`).
     pub fn compile(
         maps: &[MapConfig],
         geos: &[GeoConfig],
@@ -49,25 +107,40 @@ impl VarTables {
         let mut index = AHashMap::with_capacity(maps.len() + geos.len() + split_clients.len());
 
         for map_cfg in maps {
+            let target = strip_dollar(&map_cfg.target);
+            if index.contains_key(target) {
+                return Err(RouterError::DuplicateVariableTarget {
+                    target: target.to_owned(),
+                });
+            }
             let compiled = CompiledMap::compile(map_cfg)?;
             let slot = compiled_maps.len();
-            let target = strip_dollar(&map_cfg.target);
             index.insert(target.into(), LazyTableRef::Map(slot));
             compiled_maps.push(compiled);
         }
 
         for geo_cfg in geos {
+            let target = strip_dollar(&geo_cfg.target);
+            if index.contains_key(target) {
+                return Err(RouterError::DuplicateVariableTarget {
+                    target: target.to_owned(),
+                });
+            }
             let compiled = CompiledGeo::compile(geo_cfg)?;
             let slot = compiled_geos.len();
-            let target = strip_dollar(&geo_cfg.target);
             index.insert(target.into(), LazyTableRef::Geo(slot));
             compiled_geos.push(compiled);
         }
 
         for split_cfg in split_clients {
+            let target = strip_dollar(&split_cfg.target);
+            if index.contains_key(target) {
+                return Err(RouterError::DuplicateVariableTarget {
+                    target: target.to_owned(),
+                });
+            }
             let compiled = CompiledSplitClients::compile(split_cfg)?;
             let slot = compiled_splits.len();
-            let target = strip_dollar(&split_cfg.target);
             index.insert(target.into(), LazyTableRef::SplitClients(slot));
             compiled_splits.push(compiled);
         }
@@ -91,13 +164,21 @@ fn strip_dollar(name: &str) -> &str {
     name.strip_prefix('$').unwrap_or(name)
 }
 
+fn ascii_lowercase_bytes(input: &[u8]) -> SmallVec<[u8; 64]> {
+    let mut out = SmallVec::with_capacity(input.len());
+    for &b in input {
+        out.push(b.to_ascii_lowercase());
+    }
+    out
+}
+
 // ============================================================================
-// Compiled `map` Block
+// Compiled `map` Block (Raw Byte-Safe Exact + Wildcard + Linear `regex::bytes`)
 // ============================================================================
 
 #[derive(Debug, Clone)]
 struct CompiledMapRegex {
-    regex: Regex,
+    regex: BytesRegex,
     value: TemplateString,
     has_captures: bool,
 }
@@ -107,14 +188,16 @@ struct CompiledMap {
     source: TemplateString,
     default_value: TemplateString,
     hostnames: bool,
-    exact: AHashMap<Box<str>, TemplateString>,
-    /// Leading wildcards (`*.example.com`) stored by lowercase suffix (e.g. `".example.com"`),
+    /// Exact keys stored as ASCII-lowercased raw bytes so binary values like `$binary_remote_addr`
+    /// never collide through lossy UTF-8 decoding (`NGN-SEC-047`).
+    exact: AHashMap<Box<[u8]>, TemplateString>,
+    /// Leading wildcards (`*.example.com`) stored by lowercase suffix (e.g. `b".example.com"`),
     /// sorted longest-first so first match is longest wildcard.
-    leading_wildcards: Box<[(Box<str>, TemplateString)]>,
-    /// Trailing wildcards (`www.example.*`) stored by lowercase prefix (e.g. `"www.example."`),
+    leading_wildcards: Box<[(Box<[u8]>, TemplateString)]>,
+    /// Trailing wildcards (`www.example.*`) stored by lowercase prefix (e.g. `b"www.example."`),
     /// sorted longest-first.
-    trailing_wildcards: Box<[(Box<str>, TemplateString)]>,
-    regex_set: Option<RegexSet>,
+    trailing_wildcards: Box<[(Box<[u8]>, TemplateString)]>,
+    regex_set: Option<BytesRegexSet>,
     regex_entries: Box<[CompiledMapRegex]>,
 }
 
@@ -127,9 +210,9 @@ impl CompiledMap {
             .map(TemplateString::compile)
             .unwrap_or_else(|| TemplateString::literal(""));
 
-        let mut exact: AHashMap<Box<str>, TemplateString> = AHashMap::new();
-        let mut leading: Vec<(Box<str>, TemplateString)> = Vec::new();
-        let mut trailing: Vec<(Box<str>, TemplateString)> = Vec::new();
+        let mut exact: AHashMap<Box<[u8]>, TemplateString> = AHashMap::new();
+        let mut leading: Vec<(Box<[u8]>, TemplateString)> = Vec::new();
+        let mut trailing: Vec<(Box<[u8]>, TemplateString)> = Vec::new();
         let mut regex_patterns: Vec<String> = Vec::new();
         let mut regex_entries: Vec<CompiledMapRegex> = Vec::new();
 
@@ -137,7 +220,7 @@ impl CompiledMap {
             let val = TemplateString::compile(raw_val);
 
             if let Some(pat) = raw_pat.strip_prefix("~*") {
-                let re = RegexBuilder::new(pat)
+                let re = BytesRegexBuilder::new(pat)
                     .case_insensitive(true)
                     .build()
                     .map_err(|err| RouterError::InvalidRegex {
@@ -152,7 +235,7 @@ impl CompiledMap {
                     has_captures,
                 });
             } else if let Some(pat) = raw_pat.strip_prefix('~') {
-                let re = Regex::new(pat).map_err(|err| RouterError::InvalidRegex {
+                let re = BytesRegex::new(pat).map_err(|err| RouterError::InvalidRegex {
                     pattern: raw_pat.clone(),
                     reason: err.to_string(),
                 })?;
@@ -166,20 +249,18 @@ impl CompiledMap {
             } else if cfg.hostnames {
                 let lower = raw_pat.to_ascii_lowercase();
                 if let Some(suffix) = lower.strip_prefix("*.") {
-                    leading.push((format!(".{suffix}").into_boxed_str(), val));
+                    leading.push((format!(".{suffix}").into_bytes().into_boxed_slice(), val));
                 } else if let Some(domain) = lower.strip_prefix('.') {
-                    exact.insert(domain.into(), val.clone());
-                    leading.push((format!(".{domain}").into_boxed_str(), val));
+                    exact.insert(domain.as_bytes().into(), val.clone());
+                    leading.push((format!(".{domain}").into_bytes().into_boxed_slice(), val));
                 } else if let Some(prefix) = lower.strip_suffix(".*") {
-                    trailing.push((format!("{prefix}.").into_boxed_str(), val));
+                    trailing.push((format!("{prefix}.").into_bytes().into_boxed_slice(), val));
                 } else {
-                    exact.insert(lower.into_boxed_str(), val);
+                    exact.insert(lower.into_bytes().into_boxed_slice(), val);
                 }
             } else {
-                // Nginx `map` exact strings are case-insensitive unless matched via regex,
-                // wait: in Nginx `map`, string keys are case-insensitive (`volatile` notwithstanding).
-                // Wait: exact match checks lowercase in Nginx `map`! Let's store lowercase for lookup.
-                exact.insert(raw_pat.to_ascii_lowercase().into_boxed_str(), val);
+                let lower_bytes = ascii_lowercase_bytes(raw_pat.as_bytes());
+                exact.insert(lower_bytes.into_vec().into_boxed_slice(), val);
             }
         }
 
@@ -191,7 +272,7 @@ impl CompiledMap {
             None
         } else {
             Some(
-                RegexSet::new(&regex_patterns).map_err(|err| RouterError::InvalidRegex {
+                BytesRegexSet::new(&regex_patterns).map_err(|err| RouterError::InvalidRegex {
                     pattern: format!("map {}", cfg.target),
                     reason: err.to_string(),
                 })?,
@@ -210,12 +291,15 @@ impl CompiledMap {
         })
     }
 
-    fn lookup<'a>(&'a self, input: &str) -> (&'a TemplateString, Option<SmallVec<[Box<str>; 4]>>) {
-        let lower = input.to_ascii_lowercase();
-        let key = if self.hostnames {
-            lower.strip_suffix('.').unwrap_or(&lower)
+    fn lookup_bytes<'a>(
+        &'a self,
+        input: &[u8],
+    ) -> (&'a TemplateString, Option<SmallVec<[Box<str>; 4]>>) {
+        let lower = ascii_lowercase_bytes(input);
+        let key: &[u8] = if self.hostnames {
+            lower.strip_suffix(b".").unwrap_or(&lower)
         } else {
-            lower.as_str()
+            &lower
         };
 
         if let Some(val) = self.exact.get(key) {
@@ -242,8 +326,10 @@ impl CompiledMap {
                         if let Some(caps) = entry.regex.captures(input) {
                             let mut extracted = SmallVec::new();
                             for group in 1..caps.len() {
-                                let text = caps.get(group).map_or("", |m| m.as_str());
-                                extracted.push(text.into());
+                                let text = caps.get(group).map_or(Cow::Borrowed(""), |m| {
+                                    String::from_utf8_lossy(m.as_bytes())
+                                });
+                                extracted.push(text.into_owned().into_boxed_str());
                             }
                             return (&entry.value, Some(extracted));
                         }
@@ -258,7 +344,7 @@ impl CompiledMap {
 }
 
 // ============================================================================
-// Compiled `geo` Block (IPv4/IPv6 CIDR Longest-Prefix Match)
+// Compiled `geo` Block (IPv4/IPv6 CIDR Longest-Prefix Match + IPv4-Mapped Canon)
 // ============================================================================
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -284,6 +370,18 @@ struct Ipv6Cidr {
 impl Ipv6Cidr {
     fn contains(self, addr: Ipv6Addr) -> bool {
         (u128::from(addr) & self.mask) == self.network
+    }
+}
+
+/// Canonicalizes IPv4-mapped IPv6 addresses (`::ffff:a.b.c.d`) into IPv4 (`NGN-SEC-025`).
+#[must_use]
+const fn canonicalize_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V4(v4) => IpAddr::V4(v4),
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => IpAddr::V4(v4),
+            None => IpAddr::V6(v6),
+        },
     }
 }
 
@@ -327,7 +425,7 @@ impl CompiledGeo {
         let Ok(ip) = ip_str.trim().parse::<IpAddr>() else {
             return &self.default_value;
         };
-        match ip {
+        match canonicalize_ip(ip) {
             IpAddr::V4(v4) => {
                 for (cidr, val) in &self.v4_entries {
                     if cidr.contains(v4) {
@@ -385,6 +483,22 @@ fn parse_cidr(raw: &str) -> Result<ParsedCidr, RouterError> {
                         cidr: raw.to_owned(),
                     });
                 }
+                // Canonicalize IPv4-mapped IPv6 CIDRs (`::ffff:a.b.c.d/96..=128`) into IPv4 CIDRs (`NGN-SEC-025`).
+                if prefix_len >= 96 {
+                    if let Some(v4) = v6.to_ipv4_mapped() {
+                        let v4_prefix = prefix_len - 96;
+                        let mask = if v4_prefix == 0 {
+                            0u32
+                        } else {
+                            !0u32 << (32 - v4_prefix)
+                        };
+                        return Ok(ParsedCidr::V4(Ipv4Cidr {
+                            network: u32::from(v4) & mask,
+                            mask,
+                            prefix_len: v4_prefix,
+                        }));
+                    }
+                }
                 let mask = if prefix_len == 0 {
                     0u128
                 } else {
@@ -401,7 +515,7 @@ fn parse_cidr(raw: &str) -> Result<ParsedCidr, RouterError> {
         let ip: IpAddr = trimmed.parse().map_err(|_| RouterError::InvalidCidr {
             cidr: raw.to_owned(),
         })?;
-        match ip {
+        match canonicalize_ip(ip) {
             IpAddr::V4(v4) => Ok(ParsedCidr::V4(Ipv4Cidr {
                 network: u32::from(v4),
                 mask: !0u32,
@@ -417,7 +531,7 @@ fn parse_cidr(raw: &str) -> Result<ParsedCidr, RouterError> {
 }
 
 // ============================================================================
-// Compiled `split_clients` Block (Deterministic MurmurHash3_x86_32)
+// Compiled `split_clients` Block (Deterministic MurmurHash3_x86_32 on raw &[u8])
 // ============================================================================
 
 #[derive(Debug, Clone)]
@@ -643,74 +757,107 @@ pub struct RequestVarContext<'a> {
 }
 
 impl<'a> RequestVarContext<'a> {
-    /// Looks up a request header case-insensitively.
+    /// Looks up a request header case-insensitively, joining duplicate headers with `", "`
+    /// to match Nginx `$http_*` and `$proxy_add_x_forwarded_for` semantics (`NGN-SEC-047`).
+    ///
+    /// Zero allocation (`Cow::Borrowed`) when only a single matching header exists.
     #[must_use]
-    pub fn get_request_header(&self, lower_name: &str) -> Option<&'a str> {
-        self.request_headers
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case(lower_name))
-            .map(|(_, v)| v.as_str())
+    pub fn get_request_header(&self, lower_name: &str) -> Option<Cow<'a, str>> {
+        join_headers(self.request_headers, lower_name)
     }
 
-    /// Looks up a sent response header case-insensitively.
+    /// Looks up a sent response header case-insensitively, joining duplicates with `", "`.
     #[must_use]
-    pub fn get_sent_header(&self, lower_name: &str) -> Option<&'a str> {
-        self.sent_headers
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case(lower_name))
-            .map(|(_, v)| v.as_str())
+    pub fn get_sent_header(&self, lower_name: &str) -> Option<Cow<'a, str>> {
+        join_headers(self.sent_headers, lower_name)
     }
 
-    /// Looks up an upstream response header case-insensitively.
+    /// Looks up an upstream response header case-insensitively, joining duplicates with `", "`.
     #[must_use]
-    pub fn get_upstream_header(&self, lower_name: &str) -> Option<&'a str> {
-        self.upstream_headers
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case(lower_name))
-            .map(|(_, v)| v.as_str())
+    pub fn get_upstream_header(&self, lower_name: &str) -> Option<Cow<'a, str>> {
+        join_headers(self.upstream_headers, lower_name)
     }
 
     /// Extracts `$arg_<name>` from `self.args` without allocating.
     #[must_use]
     pub fn get_arg(&self, name: &str) -> Option<&'a str> {
-        if self.args.is_empty() || name.is_empty() {
-            return None;
-        }
-        for pair in self.args.split('&') {
-            if let Some((k, v)) = pair.split_once('=') {
-                if k == name {
-                    return Some(v);
+        find_query_arg(self.args, name)
+    }
+
+    /// Extracts `$cookie_<name>` across ALL `Cookie` request headers (RFC 9113 HTTP/2 multi-header
+    /// cookie support) without allocating.
+    #[must_use]
+    pub fn get_cookie(&self, name: &str) -> Option<&'a str> {
+        for (k, v) in self.request_headers {
+            if !k.eq_ignore_ascii_case("cookie") {
+                continue;
+            }
+            for pair in v.split(';') {
+                let trimmed = pair.trim();
+                if let Some((ck, cv)) = trimmed.split_once('=') {
+                    if ck.trim() == name {
+                        return Some(cv.trim());
+                    }
                 }
-            } else if pair == name {
-                return Some("");
             }
         }
         None
     }
 
-    /// Extracts `$cookie_<name>` from the `Cookie` request header without allocating.
-    #[must_use]
-    pub fn get_cookie(&self, name: &str) -> Option<&'a str> {
-        let cookie_hdr = self.get_request_header("cookie")?;
-        for pair in cookie_hdr.split(';') {
-            let trimmed = pair.trim();
-            if let Some((k, v)) = trimmed.split_once('=') {
-                if k.trim() == name {
-                    return Some(v.trim());
+    fn write_headers_bounded(
+        headers: &[(String, String)],
+        lower_name: &str,
+        out: &mut BytesMut,
+        state: &mut RenderState,
+    ) -> bool {
+        let mut found = false;
+        for (k, v) in headers {
+            if k.eq_ignore_ascii_case(lower_name) {
+                if found {
+                    state.push_bytes(out, b", ");
                 }
+                state.push_bytes(out, v.as_bytes());
+                found = true;
             }
         }
-        None
+        found
+    }
+}
+
+fn join_headers<'a>(headers: &'a [(String, String)], lower_name: &str) -> Option<Cow<'a, str>> {
+    let mut first: Option<&'a str> = None;
+    let mut owned: Option<String> = None;
+    for (k, v) in headers {
+        if !k.eq_ignore_ascii_case(lower_name) {
+            continue;
+        }
+        if let Some(ref mut buf) = owned {
+            buf.push_str(", ");
+            buf.push_str(v);
+        } else if let Some(prev) = first {
+            let mut buf = String::with_capacity(prev.len() + 2 + v.len());
+            buf.push_str(prev);
+            buf.push_str(", ");
+            buf.push_str(v);
+            owned = Some(buf);
+        } else {
+            first = Some(v.as_str());
+        }
+    }
+    if let Some(buf) = owned {
+        Some(Cow::Owned(buf))
+    } else {
+        first.map(Cow::Borrowed)
     }
 }
 
 /// Per-request mutable variable state (zero heap allocation until first dynamic variable use).
 #[derive(Debug, Clone, Default)]
 pub struct LazyVarBag {
-    /// Explicit `set $var value;` assignments (take priority over lazy tables).
-    set_vars: AHashMap<Box<str>, Box<str>>,
-    /// Memoized results of `map` / `geo` / `split_clients` evaluations.
-    memo: AHashMap<Box<str>, Box<str>>,
+    /// Explicit `set $var value;` assignments (raw bytes; take priority over lazy tables).
+    set_vars: AHashMap<Box<str>, Box<[u8]>>,
+    /// Memoized results of `map` / `geo` / `split_clients` evaluations (raw bytes).
+    memo: AHashMap<Box<str>, Box<[u8]>>,
     /// Numbered regex captures (`$1`..`$9`).
     captures: SmallVec<[Box<str>; 4]>,
     /// Named regex captures (`(?<name>...)`).
@@ -734,6 +881,13 @@ impl LazyVarBag {
 
     /// Stores a `set $name value;` variable assignment.
     pub fn set_var(&mut self, name: &str, value: impl Into<Box<str>>) {
+        let key = strip_dollar(name);
+        let boxed: Box<str> = value.into();
+        self.set_vars.insert(key.into(), boxed.into_boxed_bytes());
+    }
+
+    /// Stores a raw binary variable assignment (`set`).
+    pub fn set_var_bytes(&mut self, name: &str, value: impl Into<Box<[u8]>>) {
         let key = strip_dollar(name);
         self.set_vars.insert(key.into(), value.into());
     }
@@ -828,81 +982,126 @@ impl<'a> VarEngine<'a> {
         self.bag.args_override.as_deref().unwrap_or(self.ctx.args)
     }
 
-    /// Evaluates a [`VarRef`] and appends its bytes into `out`.
+    /// Evaluates a [`VarRef`] and appends its bytes into `out` (capped at [`MAX_VAR_RENDER_BYTES`]).
     pub fn resolve_into(&mut self, var: &VarRef, out: &mut BytesMut) {
-        self.resolve_into_depth(var, out, 0);
+        let mut state = RenderState::new(MAX_VAR_RENDER_BYTES);
+        self.resolve_into_depth(var, out, 0, &mut state);
+    }
+
+    /// Evaluates a variable name (`"$host"` or `"host"`) into raw [`Bytes`] without lossy UTF-8 conversion.
+    #[must_use]
+    pub fn get_bytes(&mut self, name: &str) -> Bytes {
+        let var = VarRef::parse(name);
+        let mut buf = BytesMut::with_capacity(32);
+        self.resolve_into(&var, &mut buf);
+        buf.freeze()
     }
 
     /// Evaluates a variable name (`"$host"` or `"host"`) into a `String`.
     #[must_use]
     pub fn get(&mut self, name: &str) -> String {
-        let var = VarRef::parse(name);
-        let mut buf = BytesMut::with_capacity(32);
-        self.resolve_into(&var, &mut buf);
-        String::from_utf8_lossy(&buf).into_owned()
+        let raw = self.get_bytes(name);
+        String::from_utf8_lossy(&raw).into_owned()
     }
 
-    /// Renders a [`TemplateString`] into `out`.
+    /// Renders a [`TemplateString`] into `out` (capped at [`MAX_VAR_RENDER_BYTES`]).
     pub fn render_into(&mut self, template: &TemplateString, out: &mut BytesMut) {
-        self.render_into_depth(template, out, 0);
+        let mut state = RenderState::new(MAX_VAR_RENDER_BYTES);
+        self.render_into_depth(template, out, 0, &mut state);
     }
 
-    /// Renders a [`TemplateString`] into a `String`.
+    /// Renders a [`TemplateString`] into a `String` (capped at [`MAX_VAR_RENDER_BYTES`]).
     #[must_use]
     pub fn render_string(&mut self, template: &TemplateString) -> String {
         if let Some(s) = template.as_static() {
-            return s.to_owned();
+            if s.len() <= MAX_VAR_RENDER_BYTES {
+                return s.to_owned();
+            }
+            let mut end = MAX_VAR_RENDER_BYTES;
+            while end > 0 && !s.is_char_boundary(end) {
+                end -= 1;
+            }
+            return s.get(..end).unwrap_or_default().to_owned();
         }
         let mut buf = BytesMut::with_capacity(64);
         self.render_into(template, &mut buf);
         String::from_utf8_lossy(&buf).into_owned()
     }
 
-    fn render_into_depth(&mut self, template: &TemplateString, out: &mut BytesMut, depth: u8) {
+    fn render_into_depth(
+        &mut self,
+        template: &TemplateString,
+        out: &mut BytesMut,
+        depth: u8,
+        state: &mut RenderState,
+    ) {
         for part in template.parts() {
+            if state.remaining_bytes == 0 {
+                state.truncated = true;
+                return;
+            }
             match part {
-                crate::template::TemplatePart::Literal(s) => out.put_slice(s.as_bytes()),
-                crate::template::TemplatePart::Var(var) => self.resolve_into_depth(var, out, depth),
+                crate::template::TemplatePart::Literal(s) => {
+                    state.push_bytes(out, s.as_bytes());
+                }
+                crate::template::TemplatePart::Var(var) => {
+                    self.resolve_into_depth(var, out, depth, state);
+                }
             }
         }
     }
 
-    fn resolve_into_depth(&mut self, var: &VarRef, out: &mut BytesMut, depth: u8) {
+    fn resolve_into_depth(
+        &mut self,
+        var: &VarRef,
+        out: &mut BytesMut,
+        depth: u8,
+        state: &mut RenderState,
+    ) {
         if depth >= MAX_VAR_EVAL_DEPTH {
+            state.truncated = true;
+            return;
+        }
+        if state.remaining_bytes == 0 {
+            state.truncated = true;
             return;
         }
         match var {
-            VarRef::Builtin(id) => self.resolve_builtin(*id, out),
+            VarRef::Builtin(id) => self.resolve_builtin(*id, out, state),
             VarRef::HttpHeader(name) => {
-                if let Some(val) = self.ctx.get_request_header(name) {
-                    out.put_slice(val.as_bytes());
-                }
+                RequestVarContext::write_headers_bounded(
+                    self.ctx.request_headers,
+                    name,
+                    out,
+                    state,
+                );
             }
             VarRef::SentHttpHeader(name) => {
-                if let Some(val) = self.ctx.get_sent_header(name) {
-                    out.put_slice(val.as_bytes());
-                }
+                RequestVarContext::write_headers_bounded(self.ctx.sent_headers, name, out, state);
             }
             VarRef::UpstreamHttpHeader(name) => {
-                if let Some(val) = self.ctx.get_upstream_header(name) {
-                    out.put_slice(val.as_bytes());
-                }
+                RequestVarContext::write_headers_bounded(
+                    self.ctx.upstream_headers,
+                    name,
+                    out,
+                    state,
+                );
             }
             VarRef::Arg(name) => {
                 let args = self.current_args();
                 if let Some(val) = find_query_arg(args, name) {
-                    out.put_slice(val.as_bytes());
+                    state.push_bytes(out, val.as_bytes());
                 }
             }
             VarRef::Cookie(name) => {
                 if let Some(val) = self.ctx.get_cookie(name) {
-                    out.put_slice(val.as_bytes());
+                    state.push_bytes(out, val.as_bytes());
                 }
             }
             VarRef::Capture(n) => {
                 let idx = usize::from(n.saturating_sub(1));
                 if let Some(val) = self.bag.captures.get(idx) {
-                    out.put_slice(val.as_bytes());
+                    state.push_bytes(out, val.as_bytes());
                 }
             }
             VarRef::RouteParam(name) => {
@@ -912,146 +1111,182 @@ impl<'a> VarEngine<'a> {
                     .iter()
                     .find(|(k, _)| k.as_ref() == name.as_ref())
                 {
-                    out.put_slice(val.as_bytes());
+                    state.push_bytes(out, val.as_bytes());
                 }
             }
             VarRef::Custom(name) => {
-                self.resolve_custom(name, out, depth);
+                self.resolve_custom(name, out, depth, state);
             }
         }
     }
 
-    fn resolve_builtin(&self, id: VarId, out: &mut BytesMut) {
+    fn resolve_builtin(&self, id: VarId, out: &mut BytesMut, state: &mut RenderState) {
         match id {
             VarId::Request => {
-                out.put_slice(self.ctx.method.as_bytes());
-                out.put_u8(b' ');
-                out.put_slice(self.ctx.request_uri.as_bytes());
-                out.put_u8(b' ');
-                out.put_slice(self.ctx.server_protocol.as_bytes());
+                state.push_bytes(out, self.ctx.method.as_bytes());
+                state.push_u8(out, b' ');
+                state.push_bytes(out, self.ctx.request_uri.as_bytes());
+                state.push_u8(out, b' ');
+                state.push_bytes(out, self.ctx.server_protocol.as_bytes());
             }
-            VarId::RequestMethod => out.put_slice(self.ctx.method.as_bytes()),
-            VarId::Scheme => out.put_slice(self.ctx.scheme.as_bytes()),
-            VarId::Host => out.put_slice(self.ctx.host.as_bytes()),
-            VarId::HttpHost => out.put_slice(self.ctx.http_host.as_bytes()),
-            VarId::Uri => out.put_slice(self.current_uri().as_bytes()),
-            VarId::RequestUri => out.put_slice(self.ctx.request_uri.as_bytes()),
-            VarId::Args | VarId::QueryString => out.put_slice(self.current_args().as_bytes()),
+            VarId::RequestMethod => state.push_bytes(out, self.ctx.method.as_bytes()),
+            VarId::Scheme => state.push_bytes(out, self.ctx.scheme.as_bytes()),
+            VarId::Host => state.push_bytes(out, self.ctx.host.as_bytes()),
+            VarId::HttpHost => state.push_bytes(out, self.ctx.http_host.as_bytes()),
+            VarId::Uri => state.push_bytes(out, self.current_uri().as_bytes()),
+            VarId::RequestUri => state.push_bytes(out, self.ctx.request_uri.as_bytes()),
+            VarId::Args | VarId::QueryString => {
+                state.push_bytes(out, self.current_args().as_bytes());
+            }
             VarId::IsArgs => {
                 if !self.current_args().is_empty() {
-                    out.put_u8(b'?');
+                    state.push_u8(out, b'?');
                 }
             }
-            VarId::ServerProtocol => out.put_slice(self.ctx.server_protocol.as_bytes()),
-            VarId::ContentType => out.put_slice(self.ctx.content_type.as_bytes()),
-            VarId::ContentLength => out.put_slice(self.ctx.content_length.as_bytes()),
-            VarId::RequestLength => out.put_slice(self.ctx.request_length.as_bytes()),
-            VarId::RequestTime => out.put_slice(self.ctx.request_time.as_bytes()),
-            VarId::TimeLocal => out.put_slice(self.ctx.time_local.as_bytes()),
-            VarId::TimeIso8601 => out.put_slice(self.ctx.time_iso8601.as_bytes()),
-            VarId::RemoteUser => out.put_slice(self.ctx.remote_user.as_bytes()),
-            VarId::RequestId => out.put_slice(self.ctx.request_id.as_bytes()),
-            VarId::RemoteAddr => out.put_slice(self.ctx.remote_addr.as_bytes()),
+            VarId::ServerProtocol => state.push_bytes(out, self.ctx.server_protocol.as_bytes()),
+            VarId::ContentType => state.push_bytes(out, self.ctx.content_type.as_bytes()),
+            VarId::ContentLength => state.push_bytes(out, self.ctx.content_length.as_bytes()),
+            VarId::RequestLength => state.push_bytes(out, self.ctx.request_length.as_bytes()),
+            VarId::RequestTime => state.push_bytes(out, self.ctx.request_time.as_bytes()),
+            VarId::TimeLocal => state.push_bytes(out, self.ctx.time_local.as_bytes()),
+            VarId::TimeIso8601 => state.push_bytes(out, self.ctx.time_iso8601.as_bytes()),
+            VarId::RemoteUser => state.push_bytes(out, self.ctx.remote_user.as_bytes()),
+            VarId::RequestId => state.push_bytes(out, self.ctx.request_id.as_bytes()),
+            VarId::RemoteAddr => state.push_bytes(out, self.ctx.remote_addr.as_bytes()),
             VarId::BinaryRemoteAddr => {
                 if let Ok(ip) = self.ctx.remote_addr.parse::<IpAddr>() {
                     match ip {
-                        IpAddr::V4(v4) => out.put_slice(&v4.octets()),
-                        IpAddr::V6(v6) => out.put_slice(&v6.octets()),
+                        IpAddr::V4(v4) => state.push_bytes(out, &v4.octets()),
+                        IpAddr::V6(v6) => state.push_bytes(out, &v6.octets()),
                     }
                 } else {
-                    out.put_slice(self.ctx.remote_addr.as_bytes());
+                    state.push_bytes(out, self.ctx.remote_addr.as_bytes());
                 }
             }
-            VarId::RemotePort => out.put_slice(self.ctx.remote_port.as_bytes()),
-            VarId::RealipRemoteAddr => out.put_slice(self.ctx.realip_remote_addr.as_bytes()),
-            VarId::ServerAddr => out.put_slice(self.ctx.server_addr.as_bytes()),
-            VarId::ServerPort => out.put_slice(self.ctx.server_port.as_bytes()),
-            VarId::ServerName => out.put_slice(self.ctx.server_name.as_bytes()),
+            VarId::RemotePort => state.push_bytes(out, self.ctx.remote_port.as_bytes()),
+            VarId::RealipRemoteAddr => {
+                state.push_bytes(out, self.ctx.realip_remote_addr.as_bytes());
+            }
+            VarId::ServerAddr => state.push_bytes(out, self.ctx.server_addr.as_bytes()),
+            VarId::ServerPort => state.push_bytes(out, self.ctx.server_port.as_bytes()),
+            VarId::ServerName => state.push_bytes(out, self.ctx.server_name.as_bytes()),
             VarId::ProxyAddXForwardedFor => {
-                if let Some(existing) = self.ctx.get_request_header("x-forwarded-for") {
-                    if !existing.is_empty() {
-                        out.put_slice(existing.as_bytes());
-                        out.put_slice(b", ");
+                let mut wrote_any = false;
+                for (k, v) in self.ctx.request_headers {
+                    if k.eq_ignore_ascii_case("x-forwarded-for") && !v.is_empty() {
+                        if wrote_any {
+                            state.push_bytes(out, b", ");
+                        }
+                        state.push_bytes(out, v.as_bytes());
+                        wrote_any = true;
                     }
                 }
-                out.put_slice(self.ctx.remote_addr.as_bytes());
+                if wrote_any {
+                    state.push_bytes(out, b", ");
+                }
+                state.push_bytes(out, self.ctx.remote_addr.as_bytes());
             }
-            VarId::ProxyProtocolAddr => out.put_slice(self.ctx.proxy_protocol_addr.as_bytes()),
-            VarId::ProxyProtocolPort => out.put_slice(self.ctx.proxy_protocol_port.as_bytes()),
-            VarId::GeoipCountryCode => out.put_slice(self.ctx.geoip_country_code.as_bytes()),
-            VarId::GeoipAsn => out.put_slice(self.ctx.geoip_asn.as_bytes()),
-            VarId::SslProtocol => out.put_slice(self.ctx.ssl_protocol.as_bytes()),
-            VarId::SslCipher => out.put_slice(self.ctx.ssl_cipher.as_bytes()),
-            VarId::SslServerName => out.put_slice(self.ctx.ssl_server_name.as_bytes()),
-            VarId::SslSessionReused => out.put_slice(self.ctx.ssl_session_reused.as_bytes()),
-            VarId::SslClientVerify => out.put_slice(self.ctx.ssl_client_verify.as_bytes()),
-            VarId::SslClientSDn => out.put_slice(self.ctx.ssl_client_s_dn.as_bytes()),
-            VarId::SslClientIDn => out.put_slice(self.ctx.ssl_client_i_dn.as_bytes()),
-            VarId::SslClientSerial => out.put_slice(self.ctx.ssl_client_serial.as_bytes()),
-            VarId::UpstreamAddr => out.put_slice(self.ctx.upstream_addr.as_bytes()),
-            VarId::UpstreamStatus => out.put_slice(self.ctx.upstream_status.as_bytes()),
+            VarId::ProxyProtocolAddr => {
+                state.push_bytes(out, self.ctx.proxy_protocol_addr.as_bytes());
+            }
+            VarId::ProxyProtocolPort => {
+                state.push_bytes(out, self.ctx.proxy_protocol_port.as_bytes());
+            }
+            VarId::GeoipCountryCode => {
+                state.push_bytes(out, self.ctx.geoip_country_code.as_bytes());
+            }
+            VarId::GeoipAsn => state.push_bytes(out, self.ctx.geoip_asn.as_bytes()),
+            VarId::SslProtocol => state.push_bytes(out, self.ctx.ssl_protocol.as_bytes()),
+            VarId::SslCipher => state.push_bytes(out, self.ctx.ssl_cipher.as_bytes()),
+            VarId::SslServerName => state.push_bytes(out, self.ctx.ssl_server_name.as_bytes()),
+            VarId::SslSessionReused => {
+                state.push_bytes(out, self.ctx.ssl_session_reused.as_bytes());
+            }
+            VarId::SslClientVerify => state.push_bytes(out, self.ctx.ssl_client_verify.as_bytes()),
+            VarId::SslClientSDn => state.push_bytes(out, self.ctx.ssl_client_s_dn.as_bytes()),
+            VarId::SslClientIDn => state.push_bytes(out, self.ctx.ssl_client_i_dn.as_bytes()),
+            VarId::SslClientSerial => state.push_bytes(out, self.ctx.ssl_client_serial.as_bytes()),
+            VarId::UpstreamAddr => state.push_bytes(out, self.ctx.upstream_addr.as_bytes()),
+            VarId::UpstreamStatus => state.push_bytes(out, self.ctx.upstream_status.as_bytes()),
             VarId::UpstreamResponseTime => {
-                out.put_slice(self.ctx.upstream_response_time.as_bytes())
+                state.push_bytes(out, self.ctx.upstream_response_time.as_bytes());
             }
-            VarId::UpstreamConnectTime => out.put_slice(self.ctx.upstream_connect_time.as_bytes()),
-            VarId::UpstreamHeaderTime => out.put_slice(self.ctx.upstream_header_time.as_bytes()),
-            VarId::UpstreamCacheStatus => out.put_slice(self.ctx.upstream_cache_status.as_bytes()),
-            VarId::Status => out.put_slice(self.ctx.status.as_bytes()),
-            VarId::BodyBytesSent => out.put_slice(self.ctx.body_bytes_sent.as_bytes()),
-            VarId::BytesSent => out.put_slice(self.ctx.bytes_sent.as_bytes()),
-            VarId::DocumentRoot => out.put_slice(self.ctx.document_root.as_bytes()),
-            VarId::RealpathRoot => out.put_slice(self.ctx.realpath_root.as_bytes()),
-            VarId::FastcgiScriptName => out.put_slice(self.ctx.fastcgi_script_name.as_bytes()),
-            VarId::FastcgiPathInfo => out.put_slice(self.ctx.fastcgi_path_info.as_bytes()),
-            VarId::NginoraWafAction => out.put_slice(self.ctx.waf_action.as_bytes()),
-            VarId::NginoraWafScore => out.put_slice(self.ctx.waf_score.as_bytes()),
+            VarId::UpstreamConnectTime => {
+                state.push_bytes(out, self.ctx.upstream_connect_time.as_bytes());
+            }
+            VarId::UpstreamHeaderTime => {
+                state.push_bytes(out, self.ctx.upstream_header_time.as_bytes());
+            }
+            VarId::UpstreamCacheStatus => {
+                state.push_bytes(out, self.ctx.upstream_cache_status.as_bytes());
+            }
+            VarId::Status => state.push_bytes(out, self.ctx.status.as_bytes()),
+            VarId::BodyBytesSent => state.push_bytes(out, self.ctx.body_bytes_sent.as_bytes()),
+            VarId::BytesSent => state.push_bytes(out, self.ctx.bytes_sent.as_bytes()),
+            VarId::DocumentRoot => state.push_bytes(out, self.ctx.document_root.as_bytes()),
+            VarId::RealpathRoot => state.push_bytes(out, self.ctx.realpath_root.as_bytes()),
+            VarId::FastcgiScriptName => {
+                state.push_bytes(out, self.ctx.fastcgi_script_name.as_bytes());
+            }
+            VarId::FastcgiPathInfo => state.push_bytes(out, self.ctx.fastcgi_path_info.as_bytes()),
+            VarId::NginoraWafAction => state.push_bytes(out, self.ctx.waf_action.as_bytes()),
+            VarId::NginoraWafScore => state.push_bytes(out, self.ctx.waf_score.as_bytes()),
         }
     }
 
-    fn resolve_custom(&mut self, name: &str, out: &mut BytesMut, depth: u8) {
+    fn resolve_custom(
+        &mut self,
+        name: &str,
+        out: &mut BytesMut,
+        depth: u8,
+        state: &mut RenderState,
+    ) {
         // 1. Explicit `set` variables take precedence.
         if let Some(val) = self.bag.set_vars.get(name) {
-            out.put_slice(val.as_bytes());
+            state.push_bytes(out, val);
             return;
         }
         // 2. Named regex captures (`(?<subdomain>...)`).
         if let Some(val) = self.bag.named_captures.get(name) {
-            out.put_slice(val.as_bytes());
+            state.push_bytes(out, val.as_bytes());
             return;
         }
         // 3. Previously memoized lazy table result.
         if let Some(val) = self.bag.memo.get(name) {
-            out.put_slice(val.as_bytes());
+            state.push_bytes(out, val);
             return;
         }
-        // 4. Lazy evaluation of `map` / `geo` / `split_clients` + memoization.
+        // 4. Lazy evaluation of `map` / `geo` / `split_clients` + memoization (skipped on truncation!).
         let Some(&table_ref) = self.tables.index.get(name) else {
             return;
         };
 
-        let evaluated: Box<str> = match table_ref {
+        let mut sub_state = RenderState::new(state.remaining_bytes);
+
+        let evaluated: Box<[u8]> = match table_ref {
             LazyTableRef::Map(slot) => {
                 let Some(map) = self.tables.maps.get(slot) else {
                     return;
                 };
                 let mut src_buf = BytesMut::with_capacity(32);
-                self.render_into_depth(&map.source, &mut src_buf, depth + 1);
-                let src_str = String::from_utf8_lossy(&src_buf);
-                let (val_tpl, maybe_caps) = map.lookup(&src_str);
+                let mut src_state = RenderState::new(MAX_VAR_RENDER_BYTES);
+                self.render_into_depth(&map.source, &mut src_buf, depth + 1, &mut src_state);
+                if src_state.truncated {
+                    sub_state.truncated = true;
+                }
+                let (val_tpl, maybe_caps) = map.lookup_bytes(&src_buf);
 
                 // If the map regex extracted captures, render with those captures temporarily
                 // without clobbering outer location captures.
                 let mut val_buf = BytesMut::with_capacity(32);
                 if let Some(caps) = maybe_caps {
                     let prev_caps = std::mem::replace(&mut self.bag.captures, caps);
-                    self.render_into_depth(val_tpl, &mut val_buf, depth + 1);
+                    self.render_into_depth(val_tpl, &mut val_buf, depth + 1, &mut sub_state);
                     self.bag.captures = prev_caps;
                 } else {
-                    self.render_into_depth(val_tpl, &mut val_buf, depth + 1);
+                    self.render_into_depth(val_tpl, &mut val_buf, depth + 1, &mut sub_state);
                 }
-                String::from_utf8_lossy(&val_buf)
-                    .into_owned()
-                    .into_boxed_str()
+                val_buf.to_vec().into_boxed_slice()
             }
             LazyTableRef::Geo(slot) => {
                 let Some(geo) = self.tables.geos.get(slot) else {
@@ -1059,11 +1294,15 @@ impl<'a> VarEngine<'a> {
                 };
                 if let Some(ref src_tpl) = geo.source {
                     let mut src_buf = BytesMut::with_capacity(48);
-                    self.render_into_depth(src_tpl, &mut src_buf, depth + 1);
+                    let mut src_state = RenderState::new(MAX_VAR_RENDER_BYTES);
+                    self.render_into_depth(src_tpl, &mut src_buf, depth + 1, &mut src_state);
+                    if src_state.truncated {
+                        sub_state.truncated = true;
+                    }
                     let ip_str = String::from_utf8_lossy(&src_buf);
-                    geo.lookup(&ip_str).into()
+                    geo.lookup(&ip_str).as_bytes().into()
                 } else {
-                    geo.lookup(self.ctx.remote_addr).into()
+                    geo.lookup(self.ctx.remote_addr).as_bytes().into()
                 }
             }
             LazyTableRef::SplitClients(slot) => {
@@ -1071,14 +1310,23 @@ impl<'a> VarEngine<'a> {
                     return;
                 };
                 let mut key_buf = BytesMut::with_capacity(64);
-                self.render_into_depth(&split.key, &mut key_buf, depth + 1);
-                split.lookup(&key_buf).into()
+                let mut key_state = RenderState::new(MAX_VAR_RENDER_BYTES);
+                self.render_into_depth(&split.key, &mut key_buf, depth + 1, &mut key_state);
+                if key_state.truncated {
+                    sub_state.truncated = true;
+                }
+                split.lookup(&key_buf).as_bytes().into()
             }
         };
 
         self.bag.lazy_eval_count = self.bag.lazy_eval_count.saturating_add(1);
-        out.put_slice(evaluated.as_bytes());
-        self.bag.memo.insert(name.into(), evaluated);
+        state.push_bytes(out, &evaluated);
+        if sub_state.truncated {
+            state.truncated = true;
+            // `NGN-SEC-057`: Never poison `bag.memo` with a depth- or byte-truncated value!
+        } else {
+            self.bag.memo.insert(name.into(), evaluated);
+        }
     }
 }
 

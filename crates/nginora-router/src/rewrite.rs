@@ -4,10 +4,16 @@
 //! - Safe `if` executes strictly as an ordered guard predicate without creating a pseudo-location.
 //! - Nginx truthiness: empty string `""` and `"0"` are falsy; all other values are truthy.
 //! - `rewrite` preserves Nginx query string handling (`?` suffix suppresses appending original `$args`)
-//!   and automatic `302` redirect when replacement starts with `http://`, `https://`, or `$scheme`.
+//!   and automatic `302` redirect when replacement starts with `http://`, `https://`, `$scheme`,
+//!   or `${scheme}` (`NGN-SEC-049`).
+//! - `NGN-SEC-024`: Re-runs `path::normalize_path` whenever `rewrite` updates `$uri` (`Last`,
+//!   `Break`, `None`), returning [`RewriteOutcome::InvalidUri`] on NUL/traversal/missing `/`.
+//! - `NGN-SEC-049` / `NGN-SEC-056`: Sanitizes `Location` redirect headers (percent-encoding `\`,
+//!   `\r`, `\n`, `\0`, control chars, spaces, non-ASCII, and collapsing leading `//` on relative
+//!   targets to prevent open redirects and CRLF injection).
 //! - Enforces `MAX_INTERNAL_REDIRECTS = 10` to prevent infinite `rewrite ... last;` loops.
 
-use bytes::BytesMut;
+use bytes::{BufMut, BytesMut};
 use nginora_config::{
     IfBlockConfig, IfCondition, ReturnDirective, RewriteFlag, RewriteRule, WafMode,
 };
@@ -15,11 +21,71 @@ use regex::{Regex, RegexBuilder};
 use smallvec::SmallVec;
 
 use crate::RouterError;
+use crate::path::{UriNormalizeError, normalize_path, push_percent_encoded};
 use crate::template::{HeaderTemplate, TemplateString, compile_header_templates};
 use crate::vars::VarEngine;
 
 /// Maximum number of internal redirects (`rewrite ... last;`) permitted per request (matches Nginx).
 pub const MAX_INTERNAL_REDIRECTS: u8 = 10;
+
+/// Sanitizes an HTTP `Location` redirect target to prevent open redirects (`//evil.com`,
+/// `/\evil.com`) and CRLF/control-byte header injection (`NGN-SEC-049`, `NGN-SEC-056`).
+///
+/// - For relative targets (not starting with `http://` or `https://`): collapses repeated
+///   leading `/` (e.g. `//evil.com` -> `/evil.com`) and percent-encodes `\` (`%5C`),
+///   control bytes (`\r`, `\n`, `\0`, `<= 0x20`, `>= 0x7F`), quotes, `<`, `>`.
+/// - For absolute `http://` or `https://` targets: preserves `scheme://authority` while
+///   percent-encoding `\`, control bytes, spaces, and non-ASCII bytes so raw CR/LF/NUL can
+///   never appear in `ReturnAction::location`.
+#[must_use]
+pub fn sanitize_redirect_location(raw: &str) -> String {
+    let is_absolute = starts_with_http_scheme(raw);
+    let mut out = BytesMut::with_capacity(raw.len() + 8);
+
+    if is_absolute {
+        for &b in raw.as_bytes() {
+            if is_safe_location_byte(b) {
+                out.put_u8(b);
+            } else {
+                push_percent_encoded(b, &mut out);
+            }
+        }
+    } else {
+        // Relative target: collapse repeated leading `/` (`//evil.com` -> `/evil.com`)
+        // while percent-encoding `\` (`/%5Cevil.com`) so browsers never treat it as
+        // a scheme-relative cross-origin URL.
+        let bytes = raw.as_bytes();
+        let mut idx = 0usize;
+        if bytes.first() == Some(&b'/') {
+            out.put_u8(b'/');
+            idx = 1;
+            while bytes.get(idx) == Some(&b'/') {
+                idx += 1;
+            }
+        }
+        while let Some(&b) = bytes.get(idx) {
+            if is_safe_location_byte(b) {
+                out.put_u8(b);
+            } else {
+                push_percent_encoded(b, &mut out);
+            }
+            idx += 1;
+        }
+    }
+
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn starts_with_http_scheme(s: &str) -> bool {
+    s.get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+        || s.get(..8)
+            .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+}
+
+const fn is_safe_location_byte(b: u8) -> bool {
+    b > 0x20 && b < 0x7F && !matches!(b, b'\\' | b'"' | b'<' | b'>')
+}
 
 /// Compiled `return <code> [body_or_url];` directive.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -41,13 +107,19 @@ impl CompiledReturn {
     }
 
     /// Evaluates the `return` directive against the current request variables.
+    ///
+    /// Sanitizes 3xx `Location` targets via [`sanitize_redirect_location`] (`NGN-SEC-049`, `NGN-SEC-056`).
     #[must_use]
     pub fn evaluate(&self, vars: &mut VarEngine<'_>) -> ReturnAction {
         let value = self.body_or_url.as_ref().map(|tpl| vars.render_string(tpl));
         let is_redirect = matches!(self.status, 301 | 302 | 303 | 307 | 308);
         ReturnAction {
             status: self.status,
-            location: if is_redirect { value.clone() } else { None },
+            location: if is_redirect {
+                value.as_deref().map(sanitize_redirect_location)
+            } else {
+                None
+            },
             body: if is_redirect { None } else { value },
         }
     }
@@ -58,7 +130,7 @@ impl CompiledReturn {
 pub struct ReturnAction {
     /// HTTP status code.
     pub status: u16,
-    /// `Location` header value for 3xx redirects.
+    /// Sanitized `Location` header value for 3xx redirects.
     pub location: Option<String>,
     /// Response body text for non-3xx responses.
     pub body: Option<String>,
@@ -73,11 +145,20 @@ pub struct CompiledRewriteRule {
     has_captures: bool,
     drop_original_args: bool,
     auto_redirect: bool,
+    merge_slashes: bool,
 }
 
 impl CompiledRewriteRule {
-    /// Compiles a [`RewriteRule`] using linear-time Rust `regex`.
+    /// Compiles a [`RewriteRule`] using linear-time Rust `regex` (default `merge_slashes = true`).
     pub fn compile(rule: &RewriteRule) -> Result<Self, RouterError> {
+        Self::compile_with_options(rule, true)
+    }
+
+    /// Compiles a [`RewriteRule`] with explicit `merge_slashes` normalization setting.
+    pub fn compile_with_options(
+        rule: &RewriteRule,
+        merge_slashes: bool,
+    ) -> Result<Self, RouterError> {
         let regex = Regex::new(&rule.pattern).map_err(|err| RouterError::InvalidRegex {
             pattern: rule.pattern.clone(),
             reason: err.to_string(),
@@ -85,7 +166,8 @@ impl CompiledRewriteRule {
         let has_captures = regex.captures_len() > 1;
         let auto_redirect = rule.replacement.starts_with("http://")
             || rule.replacement.starts_with("https://")
-            || rule.replacement.starts_with("$scheme");
+            || rule.replacement.starts_with("$scheme")
+            || rule.replacement.starts_with("${scheme}");
 
         let (clean_replacement, drop_original_args) =
             if let Some(stripped) = rule.replacement.strip_suffix('?') {
@@ -101,12 +183,15 @@ impl CompiledRewriteRule {
             has_captures,
             drop_original_args,
             auto_redirect,
+            merge_slashes,
         })
     }
 
     /// Evaluates this rewrite rule against `vars.current_uri()`.
     ///
-    /// Returns `None` if the regex did not match.
+    /// Returns `None` if the regex did not match. For internal rewrites (`Last`/`Break`/`None`),
+    /// re-normalizes `new_uri` via `path::normalize_path` and returns [`RewriteOutcome::InvalidUri`]
+    /// on NUL, path traversal, or missing leading `/` (`NGN-SEC-024`).
     pub fn evaluate(&self, vars: &mut VarEngine<'_>) -> Option<RewriteOutcome> {
         let uri_owned = vars.current_uri().to_owned();
         if self.has_captures {
@@ -138,38 +223,45 @@ impl CompiledRewriteRule {
 
         match effective_flag {
             RewriteFlag::Redirect => {
-                let url = format_uri_with_args(&new_uri, &new_args);
+                let raw_url = format_uri_with_args(&new_uri, &new_args);
                 Some(RewriteOutcome::Return(ReturnAction {
                     status: 302,
-                    location: Some(url),
+                    location: Some(sanitize_redirect_location(&raw_url)),
                     body: None,
                 }))
             }
             RewriteFlag::Permanent => {
-                let url = format_uri_with_args(&new_uri, &new_args);
+                let raw_url = format_uri_with_args(&new_uri, &new_args);
                 Some(RewriteOutcome::Return(ReturnAction {
                     status: 301,
-                    location: Some(url),
+                    location: Some(sanitize_redirect_location(&raw_url)),
                     body: None,
                 }))
             }
-            RewriteFlag::Last => {
-                vars.bag_mut().set_uri(new_uri.clone());
+            RewriteFlag::Last | RewriteFlag::Break | RewriteFlag::None => {
+                // `NGN-SEC-024`: Always re-normalize post-rewrite `$uri` before updating `$uri`
+                // or re-matching `LocationRouter`!
+                let normalized_uri = match normalize_path(&new_uri, self.merge_slashes) {
+                    Ok(u) if u.starts_with('/') => u,
+                    Ok(_) => {
+                        return Some(RewriteOutcome::InvalidUri(UriNormalizeError::InvalidStart));
+                    }
+                    Err(err) => return Some(RewriteOutcome::InvalidUri(err)),
+                };
+                vars.bag_mut().set_uri(normalized_uri.clone());
                 vars.bag_mut().set_args(new_args);
                 vars.bag_mut().invalidate_memo();
-                Some(RewriteOutcome::Last { new_uri })
-            }
-            RewriteFlag::Break => {
-                vars.bag_mut().set_uri(new_uri.clone());
-                vars.bag_mut().set_args(new_args);
-                vars.bag_mut().invalidate_memo();
-                Some(RewriteOutcome::Break { new_uri })
-            }
-            RewriteFlag::None => {
-                vars.bag_mut().set_uri(new_uri.clone());
-                vars.bag_mut().set_args(new_args);
-                vars.bag_mut().invalidate_memo();
-                Some(RewriteOutcome::Continue { new_uri })
+                match effective_flag {
+                    RewriteFlag::Last => Some(RewriteOutcome::Last {
+                        new_uri: normalized_uri,
+                    }),
+                    RewriteFlag::Break => Some(RewriteOutcome::Break {
+                        new_uri: normalized_uri,
+                    }),
+                    _ => Some(RewriteOutcome::Continue {
+                        new_uri: normalized_uri,
+                    }),
+                }
             }
         }
     }
@@ -178,23 +270,25 @@ impl CompiledRewriteRule {
 /// Outcome of evaluating a single `rewrite` rule or sequence of rewrite/if/return directives.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RewriteOutcome {
-    /// URI was rewritten and processing should continue to subsequent rules.
+    /// URI was rewritten (and re-normalized) and processing should continue to subsequent rules.
     Continue {
-        /// Updated `$uri`.
+        /// Updated normalized `$uri`.
         new_uri: String,
     },
-    /// Stop rewrite phase and restart `location` matching with `new_uri` (`last`).
+    /// Stop rewrite phase and restart `location` matching with normalized `new_uri` (`last`).
     Last {
-        /// Updated `$uri` for the next location lookup.
+        /// Updated normalized `$uri` for the next location lookup.
         new_uri: String,
     },
     /// Stop rewrite phase and stay in the current `location` (`break`).
     Break {
-        /// Updated `$uri` (suppresses static `proxy_pass` URI replacement — Case 12).
+        /// Updated normalized `$uri` (suppresses static `proxy_pass` URI replacement — Case 12).
         new_uri: String,
     },
     /// Immediately emit an HTTP response or 3xx redirect (`return`, `redirect`, `permanent`).
     Return(ReturnAction),
+    /// Rewritten URI failed post-rewrite path normalization (NUL, traversal, missing leading `/`).
+    InvalidUri(UriNormalizeError),
 }
 
 /// Compiled safe `if` condition.
@@ -324,8 +418,16 @@ pub struct CompiledIfBlock {
 }
 
 impl CompiledIfBlock {
-    /// Compiles an [`IfBlockConfig`].
+    /// Compiles an [`IfBlockConfig`] (default `merge_slashes = true`).
     pub fn compile(cfg: &IfBlockConfig) -> Result<Self, RouterError> {
+        Self::compile_with_options(cfg, true)
+    }
+
+    /// Compiles an [`IfBlockConfig`] with explicit `merge_slashes` setting.
+    pub fn compile_with_options(
+        cfg: &IfBlockConfig,
+        merge_slashes: bool,
+    ) -> Result<Self, RouterError> {
         let condition = CompiledIfCondition::compile(&cfg.condition)?;
         let set_vars = cfg
             .set_vars
@@ -335,7 +437,10 @@ impl CompiledIfBlock {
             .into_boxed_slice();
         let mut rewrites = Vec::with_capacity(cfg.rewrites.len());
         for rule in &cfg.rewrites {
-            rewrites.push(CompiledRewriteRule::compile(rule)?);
+            rewrites.push(CompiledRewriteRule::compile_with_options(
+                rule,
+                merge_slashes,
+            )?);
         }
         let return_directive = cfg.return_directive.as_ref().map(CompiledReturn::compile);
         let add_headers = compile_header_templates(&cfg.add_headers)?;
@@ -370,6 +475,8 @@ pub struct CompiledRewritePhase {
 pub struct RewritePhaseResult {
     /// Immediate short-circuit response (`return` or `rewrite ... redirect/permanent`).
     pub return_action: Option<ReturnAction>,
+    /// Post-rewrite URI normalization error (`400 Bad Request`, `NGN-SEC-024`).
+    pub invalid_uri: Option<UriNormalizeError>,
     /// `true` if `rewrite ... last;` requested restarting `location` matching.
     pub restart_location_match: bool,
     /// `true` if `rewrite ... break;` (or any rewrite) modified the URI inside the location.
@@ -383,12 +490,23 @@ pub struct RewritePhaseResult {
 }
 
 impl CompiledRewritePhase {
-    /// Compiles `set`, `rewrite`, `if`, and `return` directives for a scope.
+    /// Compiles `set`, `rewrite`, `if`, and `return` directives for a scope (default `merge_slashes = true`).
     pub fn compile(
         set_vars: &[(String, String)],
         rewrites: &[RewriteRule],
         if_blocks: &[IfBlockConfig],
         return_directive: Option<&ReturnDirective>,
+    ) -> Result<Self, RouterError> {
+        Self::compile_with_options(set_vars, rewrites, if_blocks, return_directive, true)
+    }
+
+    /// Compiles `set`, `rewrite`, `if`, and `return` directives with explicit `merge_slashes`.
+    pub fn compile_with_options(
+        set_vars: &[(String, String)],
+        rewrites: &[RewriteRule],
+        if_blocks: &[IfBlockConfig],
+        return_directive: Option<&ReturnDirective>,
+        merge_slashes: bool,
     ) -> Result<Self, RouterError> {
         let compiled_sets = set_vars
             .iter()
@@ -398,12 +516,15 @@ impl CompiledRewritePhase {
 
         let mut compiled_rewrites = Vec::with_capacity(rewrites.len());
         for rule in rewrites {
-            compiled_rewrites.push(CompiledRewriteRule::compile(rule)?);
+            compiled_rewrites.push(CompiledRewriteRule::compile_with_options(
+                rule,
+                merge_slashes,
+            )?);
         }
 
         let mut compiled_ifs = Vec::with_capacity(if_blocks.len());
         for block in if_blocks {
-            compiled_ifs.push(CompiledIfBlock::compile(block)?);
+            compiled_ifs.push(CompiledIfBlock::compile_with_options(block, merge_slashes)?);
         }
 
         Ok(Self {
@@ -450,6 +571,10 @@ impl CompiledRewritePhase {
                             result.return_action = Some(action);
                             return result;
                         }
+                        RewriteOutcome::InvalidUri(err) => {
+                            result.invalid_uri = Some(err);
+                            return result;
+                        }
                         RewriteOutcome::Last { .. } => {
                             result.restart_location_match = true;
                             return result;
@@ -476,6 +601,10 @@ impl CompiledRewritePhase {
                 match outcome {
                     RewriteOutcome::Return(action) => {
                         result.return_action = Some(action);
+                        return result;
+                    }
+                    RewriteOutcome::InvalidUri(err) => {
+                        result.invalid_uri = Some(err);
                         return result;
                     }
                     RewriteOutcome::Last { .. } => {
