@@ -57,7 +57,7 @@ data:
 
             location = /v1/health {
                 access_log off;
-                add_header Content-Type "application/json" always;
+                add_header Content-Type "application/json" always inherit;
                 return 200 '{"status":"ok"}';
             }
         }
