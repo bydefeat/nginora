@@ -31,7 +31,7 @@ pub use units::default_upstream_deny_cidrs;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use ipnet::IpNet;
@@ -529,6 +529,12 @@ pub struct NginoraConfig {
     pub tracing: Option<TracingConfig>,
     /// `http {}` proxy, routing, upstream, and WAF configuration.
     pub http: HttpConfig,
+    /// Optional top-level L4 TCP/UDP `stream {}` configuration.
+    #[serde(default)]
+    pub stream: Option<StreamConfig>,
+    /// Optional multi-node `cluster {}` state synchronization configuration.
+    #[serde(default)]
+    pub cluster: Option<ClusterConfig>,
 }
 
 impl Default for NginoraConfig {
@@ -542,6 +548,8 @@ impl Default for NginoraConfig {
             metrics: None,
             tracing: None,
             http: HttpConfig::default(),
+            stream: None,
+            cluster: None,
         }
     }
 }
@@ -699,10 +707,22 @@ pub struct AcmeConfig {
     pub challenge: AcmeChallenge,
     /// Renewal lead time before certificate expiry (default 30 days).
     pub renew_before: DurationSpec,
-    /// Key type (`ecdsa-p256`, `ecdsa-p384`, `rsa-2048`).
+    /// Key type (`ecdsa-p256`, `ecdsa-p384`, `rsa-2048`, `rsa-4096`).
     pub key_type: String,
     /// Optional DNS-01 API token (redacted).
     pub dns_token: Option<SecretString>,
+    /// Optional External Account Binding Key ID (`eab_kid`).
+    #[serde(default)]
+    pub eab_kid: Option<String>,
+    /// Optional External Account Binding base64url HMAC key (`eab_hmac_key`, redacted).
+    #[serde(default)]
+    pub eab_hmac_key: Option<SecretString>,
+    /// Optional DNS-01 hosted zone ID (`dns_zone_id`).
+    #[serde(default)]
+    pub dns_zone_id: Option<String>,
+    /// Optional DNS-01 webhook endpoint URL (`dns_webhook_url`).
+    #[serde(default)]
+    pub dns_webhook_url: Option<String>,
 }
 
 impl Default for AcmeConfig {
@@ -715,6 +735,10 @@ impl Default for AcmeConfig {
             renew_before: DurationSpec::from_secs(30 * 86_400),
             key_type: "ecdsa-p256".to_owned(),
             dns_token: None,
+            eab_kid: None,
+            eab_hmac_key: None,
+            dns_zone_id: None,
+            dns_webhook_url: None,
         }
     }
 }
@@ -942,6 +966,425 @@ const fn default_http2_max_concurrent_streams() -> u32 {
     128
 }
 
+const fn default_true() -> bool {
+    true
+}
+
+const fn default_one_u32() -> u32 {
+    1
+}
+
+const fn default_waf_paranoia_level() -> u8 {
+    2
+}
+
+const fn default_brotli_comp_level() -> u32 {
+    6
+}
+
+const fn default_zstd_comp_level() -> u32 {
+    3
+}
+
+const fn default_cluster_sync_interval() -> DurationSpec {
+    DurationSpec::from_secs(5)
+}
+
+fn default_proxy_cache_methods() -> Vec<String> {
+    vec!["GET".to_owned(), "HEAD".to_owned()]
+}
+
+fn default_sub_filter_types() -> Vec<String> {
+    vec!["text/html".to_owned()]
+}
+
+/// Typed `proxy_redirect` rewrite rule.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProxyRedirectRule {
+    /// Disable `Location`/`Refresh` rewriting (`proxy_redirect off;`).
+    Off,
+    /// Rewrite using the default `proxy_pass` and `location` prefix (`proxy_redirect default;`).
+    Default,
+    /// Exact/prefix replacement (`proxy_redirect <from> <to>;`).
+    Exact {
+        /// Prefix matched at the start of `Location` / `Refresh`.
+        from: String,
+        /// Replacement prefix (supports variables).
+        to: String,
+    },
+    /// Regular expression replacement (`proxy_redirect ~<pattern> <replacement>;`).
+    Regex {
+        /// Regular expression pattern without leading `~` or `~*`.
+        pattern: String,
+        /// Case-insensitive (`~*`) flag.
+        #[serde(default)]
+        case_insensitive: bool,
+        /// Replacement template (supports `$1`..`$9` and variables).
+        replacement: String,
+    },
+}
+
+/// Pre-compressed static file lookup mode (`gzip_static`, `brotli_static`, `zstd_static`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StaticCompressionMode {
+    /// Disabled (`off`, default).
+    #[default]
+    Off,
+    /// Serve pre-compressed sibling file when client accepts encoding (`on`).
+    On,
+    /// Always serve pre-compressed sibling file regardless of `Accept-Encoding` (`always`).
+    Always,
+}
+
+/// Extended compression settings (`gzip_static`, `brotli_static`, `zstd_static`, `brotli_comp_level`, `zstd_comp_level`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CompressionExtConfig {
+    /// Pre-compressed `.gz` lookup (`gzip_static`).
+    pub gzip_static: StaticCompressionMode,
+    /// Pre-compressed `.br` lookup (`brotli_static`).
+    pub brotli_static: StaticCompressionMode,
+    /// Pre-compressed `.zst` lookup (`zstd_static`).
+    pub zstd_static: StaticCompressionMode,
+    /// Brotli compression quality (`1..=11`, default `6`).
+    #[serde(default = "default_brotli_comp_level")]
+    pub brotli_comp_level: u32,
+    /// Zstd compression level (`1..=21`, default `3`).
+    #[serde(default = "default_zstd_comp_level")]
+    pub zstd_comp_level: u32,
+}
+
+impl Default for CompressionExtConfig {
+    fn default() -> Self {
+        Self {
+            gzip_static: StaticCompressionMode::Off,
+            brotli_static: StaticCompressionMode::Off,
+            zstd_static: StaticCompressionMode::Off,
+            brotli_comp_level: default_brotli_comp_level(),
+            zstd_comp_level: default_zstd_comp_level(),
+        }
+    }
+}
+
+/// Directory listing output format (`autoindex_format html|json|xml`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AutoindexFormat {
+    /// Classic HTML directory listing (`html`, default).
+    #[default]
+    Html,
+    /// JSON directory listing (`json`).
+    Json,
+    /// XML directory listing (`xml`).
+    Xml,
+}
+
+/// Extended directory listing options (`autoindex_format`, `autoindex_exact_size`, `autoindex_localtime`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AutoindexOptions {
+    /// Directory listing output format (`autoindex_format`).
+    pub format: AutoindexFormat,
+    /// Show exact file sizes in bytes (`on`, default) or rounded units (`off`).
+    #[serde(default = "default_true")]
+    pub exact_size: bool,
+    /// Format timestamps in local timezone (`on`) or UTC (`off`, default).
+    pub localtime: bool,
+}
+
+impl Default for AutoindexOptions {
+    fn default() -> Self {
+        Self {
+            format: AutoindexFormat::Html,
+            exact_size: true,
+            localtime: false,
+        }
+    }
+}
+
+/// `proxy_cookie_domain` / `proxy_cookie_path` rewrite rule.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ProxyCookieRewriteRule {
+    /// Match pattern (literal or regex body without `~`/`~*`).
+    pub pattern: String,
+    /// Replacement string (supports `$1`..`$9` and variables).
+    pub replacement: String,
+    /// Whether `pattern` is a regular expression (`~` or `~*`).
+    pub is_regex: bool,
+    /// Whether regex matching is case-insensitive (`~*`).
+    pub case_insensitive: bool,
+}
+
+/// `proxy_cookie_flags` rule modifying `Set-Cookie` attributes.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ProxyCookieFlagRule {
+    /// Cookie name or regex pattern (without leading `~`/`~*`).
+    pub cookie: String,
+    /// Whether `cookie` is a regular expression (`~` or `~*`).
+    pub is_regex: bool,
+    /// Whether regex matching is case-insensitive (`~*`).
+    pub case_insensitive: bool,
+    /// Cookie flags (`secure`, `nosecure`, `httponly`, `nohttponly`, `samesite=strict|lax|none`, `nosamesite`).
+    pub flags: Vec<String>,
+}
+
+/// `sub_filter <pattern> <replacement>;` response body substitution rule.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SubFilterRule {
+    /// Case-insensitive substring pattern to match.
+    pub pattern: String,
+    /// Replacement string (supports variables).
+    pub replacement: String,
+}
+
+/// HTTP Basic authentication configuration (`auth_basic`, `auth_basic_user_file`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AuthBasicConfig {
+    /// Authentication realm (`None` when `auth_basic off;`).
+    pub realm: Option<String>,
+    /// Path to htpasswd file (`auth_basic_user_file`).
+    pub user_file: Option<String>,
+}
+
+/// JWT bearer authentication configuration (`auth_jwt*`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AuthJwtConfig {
+    /// Authentication realm (`auth_jwt "<realm>" | off;`).
+    pub realm: Option<String>,
+    /// Path to PEM/JWK verification key file (`auth_jwt_key_file`).
+    pub key_file: Option<String>,
+    /// Inline HMAC shared secret (`auth_jwt_secret`, redacted).
+    pub secret: Option<SecretString>,
+    /// Remote JWKS endpoint URL (`auth_jwt_jwks_uri`).
+    pub jwks_uri: Option<String>,
+    /// Required JWT signature algorithm (`auth_jwt_alg`).
+    pub alg: Option<String>,
+    /// Expected `iss` claim (`auth_jwt_iss`).
+    pub iss: Option<String>,
+    /// Expected `aud` claim (`auth_jwt_aud`).
+    pub aud: Option<String>,
+}
+
+/// API key authentication configuration (`auth_apikey*`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AuthApiKeyConfig {
+    /// Whether API key authentication is enabled (`auth_apikey on|off;`).
+    pub enabled: bool,
+    /// Request header carrying the API key (`auth_apikey_header`).
+    pub header: Option<String>,
+    /// Query parameter carrying the API key (`auth_apikey_query`).
+    pub query: Option<String>,
+    /// Permitted API keys (`auth_apikey_client` / `auth_apikey_clients`, redacted).
+    pub clients: Vec<SecretString>,
+}
+
+/// HMAC request signature verification configuration (`auth_hmac*`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AuthHmacConfig {
+    /// Whether HMAC request verification is enabled (`auth_hmac on|off;`).
+    pub enabled: bool,
+    /// Request header carrying the HMAC signature (`auth_hmac_header`).
+    pub header: Option<String>,
+    /// Shared HMAC secret (`auth_hmac_secret`, redacted).
+    pub secret: Option<SecretString>,
+    /// HMAC digest algorithm (`auth_hmac_alg`, e.g., `sha256`, `sha512`).
+    pub alg: Option<String>,
+}
+
+/// WebAssembly HTTP filter plugin directive (`wasm_filter "<path.wasm>" [config="<json>"];`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WasmFilterConfig {
+    /// Path to the `.wasm` filter module.
+    pub path: String,
+    /// Optional JSON configuration string passed to the filter (`config="..."`).
+    pub config: Option<String>,
+}
+
+/// Upstream gRPC transport, timeout, retry, header, and TLS settings (`grpc_*`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GrpcConfig {
+    /// gRPC connect timeout (`grpc_connect_timeout`).
+    pub connect_timeout: Option<DurationSpec>,
+    /// gRPC read timeout (`grpc_read_timeout`).
+    pub read_timeout: Option<DurationSpec>,
+    /// gRPC send timeout (`grpc_send_timeout`).
+    pub send_timeout: Option<DurationSpec>,
+    /// Upstream retry conditions (`grpc_next_upstream`).
+    pub next_upstream: Vec<String>,
+    /// gRPC request header mutations (`grpc_set_header`).
+    pub set_headers: Vec<HeaderDirective>,
+    /// Upstream gRPC TLS/mTLS settings (`grpc_ssl_*`).
+    pub ssl: ProxySslConfig,
+}
+
+/// Extended FastCGI directives (`fastcgi_next_upstream`, `fastcgi_cache*`, `fastcgi_buffering`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FastCgiExtConfig {
+    /// Upstream retry conditions (`fastcgi_next_upstream`).
+    pub next_upstream: Vec<String>,
+    /// Named cache zone (`fastcgi_cache`).
+    pub cache: Option<String>,
+    /// Cache key template (`fastcgi_cache_key`).
+    pub cache_key: Option<String>,
+    /// Per-status cache validity durations (`fastcgi_cache_valid`).
+    pub cache_valid: Vec<(Vec<u16>, DurationSpec)>,
+    /// Buffer FastCGI responses (`fastcgi_buffering`, default `true`).
+    #[serde(default = "default_true")]
+    pub buffering: bool,
+}
+
+impl Default for FastCgiExtConfig {
+    fn default() -> Self {
+        Self {
+            next_upstream: Vec::new(),
+            cache: None,
+            cache_key: None,
+            cache_valid: Vec::new(),
+            buffering: true,
+        }
+    }
+}
+
+/// Extended WAF, custom ruleset, DDoS flood-threshold, and GeoIP/ASN policy settings
+/// (`waf {}` extensions, inheritable across `http` -> `server` -> `location`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WafLocationConfig {
+    /// OWASP CRS paranoia level (`1..=4`, default `2`).
+    #[serde(default = "default_waf_paranoia_level")]
+    pub paranoia_level: u8,
+    /// Optional external ruleset file path (`ruleset custom "<path>";`).
+    pub custom_ruleset_path: Option<PathBuf>,
+    /// Optional per-IP flood detection threshold in requests per second (`flood_threshold_rps`).
+    pub flood_threshold_rps: Option<u32>,
+    /// Optional MaxMind `.mmdb` Country database path (`geoip_country_db`).
+    pub geoip_country_db: Option<PathBuf>,
+    /// Optional MaxMind `.mmdb` ASN database path (`geoip_asn_db`).
+    pub geoip_asn_db: Option<PathBuf>,
+    /// Allowed ISO-3166 alpha-2 country codes (`allow_country` / `allow_countries`).
+    pub allow_countries: Vec<String>,
+    /// Denied ISO-3166 alpha-2 country codes (`deny_country` / `deny_countries`).
+    pub deny_countries: Vec<String>,
+    /// Allowed Autonomous System Numbers (`allow_asn` / `allow_asns`).
+    pub allow_asns: Vec<u32>,
+    /// Denied Autonomous System Numbers (`deny_asn` / `deny_asns`).
+    pub deny_asns: Vec<u32>,
+}
+
+impl Default for WafLocationConfig {
+    fn default() -> Self {
+        Self {
+            paranoia_level: default_waf_paranoia_level(),
+            custom_ruleset_path: None,
+            flood_threshold_rps: None,
+            geoip_country_db: None,
+            geoip_asn_db: None,
+            allow_countries: Vec::new(),
+            deny_countries: Vec::new(),
+            allow_asns: Vec::new(),
+            deny_asns: Vec::new(),
+        }
+    }
+}
+
+/// Top-level L4 TCP/UDP `stream {}` configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StreamConfig {
+    /// Named `upstream {}` clusters inside `stream {}`.
+    pub upstreams: BTreeMap<String, UpstreamConfig>,
+    /// L4 `server {}` blocks inside `stream {}`.
+    pub servers: Vec<StreamServerConfig>,
+}
+
+/// Socket listener inside `stream { server { listen ...; } }`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StreamListenConfig {
+    /// Normalized socket address (`0.0.0.0:5432`, `[::]:53`, `unix:/path`).
+    pub addr: String,
+    /// UDP listener (`udp`).
+    pub udp: bool,
+    /// Expect inbound PROXY Protocol v1/v2 header (`proxy_protocol`).
+    pub proxy_protocol: bool,
+    /// Enable TLS ClientHello SNI peeking on listener (`ssl_preread`).
+    pub ssl_preread: bool,
+    /// Enable `SO_REUSEPORT` (`reuseport`).
+    pub reuseport: bool,
+    /// Enable TLS termination (`ssl`).
+    pub ssl: bool,
+}
+
+impl Default for StreamListenConfig {
+    fn default() -> Self {
+        Self {
+            addr: "0.0.0.0:0".to_owned(),
+            udp: false,
+            proxy_protocol: false,
+            ssl_preread: false,
+            reuseport: false,
+            ssl: false,
+        }
+    }
+}
+
+/// L4 `server {}` block inside `stream {}`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StreamServerConfig {
+    /// L4 listeners bound to this stream server.
+    pub listens: Vec<StreamListenConfig>,
+    /// Target upstream name or `host:port` / `unix:/path` (`proxy_pass`).
+    pub proxy_pass: Option<String>,
+    /// Send outbound PROXY Protocol header to upstream (`proxy_protocol on|off;`).
+    pub proxy_protocol: bool,
+    /// Upstream connect timeout (`proxy_connect_timeout`).
+    pub proxy_connect_timeout: Option<DurationSpec>,
+    /// Inactivity timeout between downstream and upstream (`proxy_timeout`).
+    pub proxy_timeout: Option<DurationSpec>,
+    /// Enable TLS ClientHello SNI peeking (`ssl_preread on|off;`).
+    pub ssl_preread: bool,
+    /// Optional TLS configuration if `ssl` is enabled.
+    pub ssl: SslConfig,
+    /// Stream-scoped `allow`/`deny` CIDR rules.
+    pub access_rules: Vec<AccessRule>,
+}
+
+/// Multi-node state synchronization cluster configuration (`cluster {}`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ClusterConfig {
+    /// Peer node URLs (`node <url>;`).
+    pub nodes: Vec<String>,
+    /// Shared HMAC secret for cluster state synchronization (`secret "<hmac_secret>";`).
+    pub secret: Option<SecretString>,
+    /// Synchronization interval (`sync_interval <dur>;`, default `5s`).
+    #[serde(default = "default_cluster_sync_interval")]
+    pub sync_interval: DurationSpec,
+}
+
+impl Default for ClusterConfig {
+    fn default() -> Self {
+        Self {
+            nodes: Vec::new(),
+            secret: None,
+            sync_interval: default_cluster_sync_interval(),
+        }
+    }
+}
+
 /// `http {}` context configuration.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct HttpConfig {
@@ -1021,6 +1464,99 @@ pub struct HttpConfig {
     pub upstreams: BTreeMap<String, UpstreamConfig>,
     /// Virtual host `server {}` blocks in declaration order.
     pub servers: Vec<ServerConfig>,
+    /// Enable HTTP/3 over QUIC (`http3 on|off;`).
+    #[serde(default)]
+    pub http3: bool,
+    /// Enable QUIC address validation Retry tokens (`quic_retry on|off;`).
+    #[serde(default)]
+    pub quic_retry: bool,
+    /// Extended WAF/GeoIP/custom-ruleset policy inherited across `http` -> `server` -> `location`.
+    #[serde(default)]
+    pub waf_location: WafLocationConfig,
+    /// Typed `proxy_redirect` rules inherited from `http`.
+    #[serde(default)]
+    pub proxy_redirect_rules: Vec<ProxyRedirectRule>,
+    /// Enable cache lock coalescing (`proxy_cache_lock`).
+    #[serde(default)]
+    pub proxy_cache_lock: bool,
+    /// Stale-while-error/updating conditions (`proxy_cache_use_stale`).
+    #[serde(default)]
+    pub proxy_cache_use_stale: Vec<String>,
+    /// Per-status cache validity durations (`proxy_cache_valid`).
+    #[serde(default)]
+    pub proxy_cache_valid: Vec<(Vec<u16>, DurationSpec)>,
+    /// Cacheable HTTP methods (`proxy_cache_methods`, default `["GET", "HEAD"]`).
+    #[serde(default = "default_proxy_cache_methods")]
+    pub proxy_cache_methods: Vec<String>,
+    /// Minimum request count before caching response (`proxy_cache_min_uses`, default `1`).
+    #[serde(default = "default_one_u32")]
+    pub proxy_cache_min_uses: u32,
+    /// Forward request body upstream (`proxy_pass_request_body`, default `true`).
+    #[serde(default = "default_true")]
+    pub proxy_pass_request_body: bool,
+    /// Forward request headers upstream (`proxy_pass_request_headers`, default `true`).
+    #[serde(default = "default_true")]
+    pub proxy_pass_request_headers: bool,
+    /// Emit absolute URLs in generated redirects (`absolute_redirect`, default `true`).
+    #[serde(default = "default_true")]
+    pub absolute_redirect: bool,
+    /// Include port in generated redirects (`port_in_redirect`, default `true`).
+    #[serde(default = "default_true")]
+    pub port_in_redirect: bool,
+    /// Use primary `server_name` in generated redirects (`server_name_in_redirect`, default `false`).
+    #[serde(default)]
+    pub server_name_in_redirect: bool,
+    /// Intercept FastCGI `>= 300` errors via `error_page` (`fastcgi_intercept_errors`).
+    #[serde(default)]
+    pub fastcgi_intercept_errors: bool,
+    /// Outbound PROXY Protocol header (`proxy_protocol on|off;`).
+    #[serde(default)]
+    pub proxy_protocol: bool,
+    /// HTTP Basic authentication defaults (`auth_basic`, `auth_basic_user_file`).
+    #[serde(default)]
+    pub auth_basic: Option<AuthBasicConfig>,
+    /// `proxy_cookie_domain` rules.
+    #[serde(default)]
+    pub proxy_cookie_domains: Vec<ProxyCookieRewriteRule>,
+    /// `proxy_cookie_path` rules.
+    #[serde(default)]
+    pub proxy_cookie_paths: Vec<ProxyCookieRewriteRule>,
+    /// `proxy_cookie_flags` rules.
+    #[serde(default)]
+    pub proxy_cookie_flags: Vec<ProxyCookieFlagRule>,
+    /// `sub_filter` rules.
+    #[serde(default)]
+    pub sub_filters: Vec<SubFilterRule>,
+    /// Replace only first match per response (`sub_filter_once`, default `true`).
+    #[serde(default = "default_true")]
+    pub sub_filter_once: bool,
+    /// MIME types eligible for `sub_filter` (`sub_filter_types`, default `["text/html"]`).
+    #[serde(default = "default_sub_filter_types")]
+    pub sub_filter_types: Vec<String>,
+    /// Extended compression settings (`gzip_static`, `brotli_static`, `zstd_static`, levels).
+    #[serde(default)]
+    pub compression_ext: CompressionExtConfig,
+    /// Extended directory listing options (`autoindex_format`, `autoindex_exact_size`, `autoindex_localtime`).
+    #[serde(default)]
+    pub autoindex_options: AutoindexOptions,
+    /// Inheritable gRPC defaults (`grpc_*`).
+    #[serde(default)]
+    pub grpc: GrpcConfig,
+    /// Inheritable extended FastCGI defaults (`fastcgi_next_upstream`, `fastcgi_cache*`, `fastcgi_buffering`).
+    #[serde(default)]
+    pub fastcgi_ext: FastCgiExtConfig,
+    /// JWT authentication defaults (`auth_jwt*`).
+    #[serde(default)]
+    pub auth_jwt: Option<AuthJwtConfig>,
+    /// API key authentication defaults (`auth_apikey*`).
+    #[serde(default)]
+    pub auth_apikey: Option<AuthApiKeyConfig>,
+    /// HMAC signature authentication defaults (`auth_hmac*`).
+    #[serde(default)]
+    pub auth_hmac: Option<AuthHmacConfig>,
+    /// Wasm filter plugins (`wasm_filter`).
+    #[serde(default)]
+    pub wasm_filters: Vec<WasmFilterConfig>,
 }
 
 impl Default for HttpConfig {
@@ -1062,6 +1598,37 @@ impl Default for HttpConfig {
             waf: None,
             upstreams: BTreeMap::new(),
             servers: Vec::new(),
+            http3: false,
+            quic_retry: false,
+            waf_location: WafLocationConfig::default(),
+            proxy_redirect_rules: Vec::new(),
+            proxy_cache_lock: false,
+            proxy_cache_use_stale: Vec::new(),
+            proxy_cache_valid: Vec::new(),
+            proxy_cache_methods: default_proxy_cache_methods(),
+            proxy_cache_min_uses: default_one_u32(),
+            proxy_pass_request_body: true,
+            proxy_pass_request_headers: true,
+            absolute_redirect: true,
+            port_in_redirect: true,
+            server_name_in_redirect: false,
+            fastcgi_intercept_errors: false,
+            proxy_protocol: false,
+            auth_basic: None,
+            proxy_cookie_domains: Vec::new(),
+            proxy_cookie_paths: Vec::new(),
+            proxy_cookie_flags: Vec::new(),
+            sub_filters: Vec::new(),
+            sub_filter_once: true,
+            sub_filter_types: default_sub_filter_types(),
+            compression_ext: CompressionExtConfig::default(),
+            autoindex_options: AutoindexOptions::default(),
+            grpc: GrpcConfig::default(),
+            fastcgi_ext: FastCgiExtConfig::default(),
+            auth_jwt: None,
+            auth_apikey: None,
+            auth_hmac: None,
+            wasm_filters: Vec::new(),
         }
     }
 }
@@ -1206,6 +1773,24 @@ pub struct ListenConfig {
     pub reuseport: bool,
     /// Optional TCP listen backlog (`backlog=N`).
     pub backlog: Option<i32>,
+    /// Optional `ipv6only=on|off` flag.
+    #[serde(default)]
+    pub ipv6only: Option<bool>,
+    /// Optional `so_keepalive=on|off|...` specification.
+    #[serde(default)]
+    pub so_keepalive: Option<String>,
+    /// Optional socket receive buffer size (`rcvbuf=SIZE`).
+    #[serde(default)]
+    pub rcvbuf: Option<SizeBytes>,
+    /// Optional socket send buffer size (`sndbuf=SIZE`).
+    #[serde(default)]
+    pub sndbuf: Option<SizeBytes>,
+    /// Optional TCP Fast Open queue limit (`fastopen=N`).
+    #[serde(default)]
+    pub fastopen: Option<u32>,
+    /// QUIC / HTTP/3 listener (`quic`).
+    #[serde(default)]
+    pub quic: bool,
 }
 
 impl Default for ListenConfig {
@@ -1218,6 +1803,12 @@ impl Default for ListenConfig {
             proxy_protocol: false,
             reuseport: false,
             backlog: None,
+            ipv6only: None,
+            so_keepalive: None,
+            rcvbuf: None,
+            sndbuf: None,
+            fastopen: None,
+            quic: false,
         }
     }
 }
@@ -1351,7 +1942,7 @@ pub struct MirrorConfig {
 }
 
 /// Virtual host `server {}` configuration.
-#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ServerConfig {
     /// Listening sockets bound to this virtual host.
     pub listens: Vec<ListenConfig>,
@@ -1408,6 +1999,166 @@ pub struct ServerConfig {
     pub access_logs: Vec<AccessLogConfig>,
     /// `location {}` blocks in declaration order.
     pub locations: Vec<LocationConfig>,
+    /// Enable HTTP/3 over QUIC (`http3 on|off;`).
+    #[serde(default)]
+    pub http3: bool,
+    /// Enable QUIC address validation Retry tokens (`quic_retry on|off;`).
+    #[serde(default)]
+    pub quic_retry: bool,
+    /// Extended WAF/GeoIP/custom-ruleset policy inherited from `http` or overridden in `server`.
+    #[serde(default)]
+    pub waf_location: WafLocationConfig,
+    /// Typed `proxy_redirect` rules.
+    #[serde(default)]
+    pub proxy_redirect_rules: Vec<ProxyRedirectRule>,
+    /// Enable cache lock coalescing (`proxy_cache_lock`).
+    #[serde(default)]
+    pub proxy_cache_lock: bool,
+    /// Stale-while-error/updating conditions (`proxy_cache_use_stale`).
+    #[serde(default)]
+    pub proxy_cache_use_stale: Vec<String>,
+    /// Per-status cache validity durations (`proxy_cache_valid`).
+    #[serde(default)]
+    pub proxy_cache_valid: Vec<(Vec<u16>, DurationSpec)>,
+    /// Cacheable HTTP methods (`proxy_cache_methods`).
+    #[serde(default = "default_proxy_cache_methods")]
+    pub proxy_cache_methods: Vec<String>,
+    /// Minimum request count before caching response (`proxy_cache_min_uses`).
+    #[serde(default = "default_one_u32")]
+    pub proxy_cache_min_uses: u32,
+    /// Forward request body upstream (`proxy_pass_request_body`).
+    #[serde(default = "default_true")]
+    pub proxy_pass_request_body: bool,
+    /// Forward request headers upstream (`proxy_pass_request_headers`).
+    #[serde(default = "default_true")]
+    pub proxy_pass_request_headers: bool,
+    /// Emit absolute URLs in generated redirects (`absolute_redirect`).
+    #[serde(default = "default_true")]
+    pub absolute_redirect: bool,
+    /// Include port in generated redirects (`port_in_redirect`).
+    #[serde(default = "default_true")]
+    pub port_in_redirect: bool,
+    /// Use primary `server_name` in generated redirects (`server_name_in_redirect`).
+    #[serde(default)]
+    pub server_name_in_redirect: bool,
+    /// Intercept FastCGI `>= 300` errors via `error_page` (`fastcgi_intercept_errors`).
+    #[serde(default)]
+    pub fastcgi_intercept_errors: bool,
+    /// Outbound PROXY Protocol header (`proxy_protocol on|off;`).
+    #[serde(default)]
+    pub proxy_protocol: bool,
+    /// HTTP Basic authentication config (`auth_basic`, `auth_basic_user_file`).
+    #[serde(default)]
+    pub auth_basic: Option<AuthBasicConfig>,
+    /// `proxy_cookie_domain` rules.
+    #[serde(default)]
+    pub proxy_cookie_domains: Vec<ProxyCookieRewriteRule>,
+    /// `proxy_cookie_path` rules.
+    #[serde(default)]
+    pub proxy_cookie_paths: Vec<ProxyCookieRewriteRule>,
+    /// `proxy_cookie_flags` rules.
+    #[serde(default)]
+    pub proxy_cookie_flags: Vec<ProxyCookieFlagRule>,
+    /// `sub_filter` rules.
+    #[serde(default)]
+    pub sub_filters: Vec<SubFilterRule>,
+    /// Replace only first match per response (`sub_filter_once`).
+    #[serde(default = "default_true")]
+    pub sub_filter_once: bool,
+    /// MIME types eligible for `sub_filter` (`sub_filter_types`).
+    #[serde(default = "default_sub_filter_types")]
+    pub sub_filter_types: Vec<String>,
+    /// Serve Nginx-compatible `stub_status` metrics on this server (`stub_status`).
+    #[serde(default)]
+    pub stub_status: bool,
+    /// Extended compression settings (`gzip_static`, `brotli_static`, `zstd_static`, levels).
+    #[serde(default)]
+    pub compression_ext: CompressionExtConfig,
+    /// Extended directory listing options.
+    #[serde(default)]
+    pub autoindex_options: AutoindexOptions,
+    /// Inheritable gRPC settings (`grpc_*`).
+    #[serde(default)]
+    pub grpc: GrpcConfig,
+    /// Inheritable extended FastCGI settings.
+    #[serde(default)]
+    pub fastcgi_ext: FastCgiExtConfig,
+    /// JWT authentication settings (`auth_jwt*`).
+    #[serde(default)]
+    pub auth_jwt: Option<AuthJwtConfig>,
+    /// API key authentication settings (`auth_apikey*`).
+    #[serde(default)]
+    pub auth_apikey: Option<AuthApiKeyConfig>,
+    /// HMAC signature authentication settings (`auth_hmac*`).
+    #[serde(default)]
+    pub auth_hmac: Option<AuthHmacConfig>,
+    /// Wasm filter plugins (`wasm_filter`).
+    #[serde(default)]
+    pub wasm_filters: Vec<WasmFilterConfig>,
+}
+
+impl Default for ServerConfig {
+    fn default() -> Self {
+        Self {
+            listens: Vec::new(),
+            server_names: Vec::new(),
+            http2: false,
+            acme_enabled: false,
+            ssl: SslConfig::default(),
+            client_max_body_size: None,
+            underscores_in_headers: false,
+            merge_slashes: None,
+            server_tokens: None,
+            large_client_header_buffers: None,
+            http2_max_concurrent_streams: None,
+            add_headers: Vec::new(),
+            proxy_set_headers: Vec::new(),
+            access_rules: Vec::new(),
+            limit_reqs: Vec::new(),
+            limit_conns: Vec::new(),
+            set_vars: Vec::new(),
+            rewrites: Vec::new(),
+            if_blocks: Vec::new(),
+            return_directive: None,
+            error_pages: Vec::new(),
+            static_files: StaticFileConfig::default(),
+            waf: None,
+            access_logs: Vec::new(),
+            locations: Vec::new(),
+            http3: false,
+            quic_retry: false,
+            waf_location: WafLocationConfig::default(),
+            proxy_redirect_rules: Vec::new(),
+            proxy_cache_lock: false,
+            proxy_cache_use_stale: Vec::new(),
+            proxy_cache_valid: Vec::new(),
+            proxy_cache_methods: default_proxy_cache_methods(),
+            proxy_cache_min_uses: default_one_u32(),
+            proxy_pass_request_body: true,
+            proxy_pass_request_headers: true,
+            absolute_redirect: true,
+            port_in_redirect: true,
+            server_name_in_redirect: false,
+            fastcgi_intercept_errors: false,
+            proxy_protocol: false,
+            auth_basic: None,
+            proxy_cookie_domains: Vec::new(),
+            proxy_cookie_paths: Vec::new(),
+            proxy_cookie_flags: Vec::new(),
+            sub_filters: Vec::new(),
+            sub_filter_once: true,
+            sub_filter_types: default_sub_filter_types(),
+            stub_status: false,
+            compression_ext: CompressionExtConfig::default(),
+            autoindex_options: AutoindexOptions::default(),
+            grpc: GrpcConfig::default(),
+            fastcgi_ext: FastCgiExtConfig::default(),
+            auth_jwt: None,
+            auth_apikey: None,
+            auth_hmac: None,
+            wasm_filters: Vec::new(),
+        }
+    }
 }
 
 /// `location {}` block configuration (supports nested locations and `@named`).
@@ -1504,6 +2255,93 @@ pub struct LocationConfig {
     pub access_logs: Vec<AccessLogConfig>,
     /// Nested child `location {}` blocks.
     pub nested_locations: Vec<LocationConfig>,
+    /// Extended WAF/GeoIP/custom-ruleset policy inherited across scopes.
+    #[serde(default)]
+    pub waf_location: WafLocationConfig,
+    /// Typed `proxy_redirect` rules.
+    #[serde(default)]
+    pub proxy_redirect_rules: Vec<ProxyRedirectRule>,
+    /// Enable cache lock coalescing (`proxy_cache_lock`).
+    #[serde(default)]
+    pub proxy_cache_lock: bool,
+    /// Stale-while-error/updating conditions (`proxy_cache_use_stale`).
+    #[serde(default)]
+    pub proxy_cache_use_stale: Vec<String>,
+    /// Cacheable HTTP methods (`proxy_cache_methods`).
+    #[serde(default = "default_proxy_cache_methods")]
+    pub proxy_cache_methods: Vec<String>,
+    /// Minimum request count before caching response (`proxy_cache_min_uses`).
+    #[serde(default = "default_one_u32")]
+    pub proxy_cache_min_uses: u32,
+    /// Forward request body upstream (`proxy_pass_request_body`).
+    #[serde(default = "default_true")]
+    pub proxy_pass_request_body: bool,
+    /// Forward request headers upstream (`proxy_pass_request_headers`).
+    #[serde(default = "default_true")]
+    pub proxy_pass_request_headers: bool,
+    /// Emit absolute URLs in generated redirects (`absolute_redirect`).
+    #[serde(default = "default_true")]
+    pub absolute_redirect: bool,
+    /// Include port in generated redirects (`port_in_redirect`).
+    #[serde(default = "default_true")]
+    pub port_in_redirect: bool,
+    /// Use primary `server_name` in generated redirects (`server_name_in_redirect`).
+    #[serde(default)]
+    pub server_name_in_redirect: bool,
+    /// Intercept FastCGI `>= 300` errors via `error_page` (`fastcgi_intercept_errors`).
+    #[serde(default)]
+    pub fastcgi_intercept_errors: bool,
+    /// Outbound PROXY Protocol header (`proxy_protocol on|off;`).
+    #[serde(default)]
+    pub proxy_protocol: bool,
+    /// HTTP Basic authentication config (`auth_basic`, `auth_basic_user_file`).
+    #[serde(default)]
+    pub auth_basic: Option<AuthBasicConfig>,
+    /// `proxy_cookie_domain` rules.
+    #[serde(default)]
+    pub proxy_cookie_domains: Vec<ProxyCookieRewriteRule>,
+    /// `proxy_cookie_path` rules.
+    #[serde(default)]
+    pub proxy_cookie_paths: Vec<ProxyCookieRewriteRule>,
+    /// `proxy_cookie_flags` rules.
+    #[serde(default)]
+    pub proxy_cookie_flags: Vec<ProxyCookieFlagRule>,
+    /// `sub_filter` rules.
+    #[serde(default)]
+    pub sub_filters: Vec<SubFilterRule>,
+    /// Replace only first match per response (`sub_filter_once`).
+    #[serde(default = "default_true")]
+    pub sub_filter_once: bool,
+    /// MIME types eligible for `sub_filter` (`sub_filter_types`).
+    #[serde(default = "default_sub_filter_types")]
+    pub sub_filter_types: Vec<String>,
+    /// Serve Nginx-compatible `stub_status` metrics on this location (`stub_status`).
+    #[serde(default)]
+    pub stub_status: bool,
+    /// Extended compression settings (`gzip_static`, `brotli_static`, `zstd_static`, levels).
+    #[serde(default)]
+    pub compression_ext: CompressionExtConfig,
+    /// Extended directory listing options.
+    #[serde(default)]
+    pub autoindex_options: AutoindexOptions,
+    /// gRPC transport, timeout, retry, header, and TLS settings (`grpc_*`).
+    #[serde(default)]
+    pub grpc: GrpcConfig,
+    /// Extended FastCGI directives (`fastcgi_next_upstream`, `fastcgi_cache*`, `fastcgi_buffering`).
+    #[serde(default)]
+    pub fastcgi_ext: FastCgiExtConfig,
+    /// JWT authentication settings (`auth_jwt*`).
+    #[serde(default)]
+    pub auth_jwt: Option<AuthJwtConfig>,
+    /// API key authentication settings (`auth_apikey*`).
+    #[serde(default)]
+    pub auth_apikey: Option<AuthApiKeyConfig>,
+    /// HMAC signature authentication settings (`auth_hmac*`).
+    #[serde(default)]
+    pub auth_hmac: Option<AuthHmacConfig>,
+    /// Wasm filter plugins (`wasm_filter`).
+    #[serde(default)]
+    pub wasm_filters: Vec<WasmFilterConfig>,
 }
 
 impl Default for LocationConfig {
@@ -1552,6 +2390,35 @@ impl Default for LocationConfig {
             waf: None,
             access_logs: Vec::new(),
             nested_locations: Vec::new(),
+            waf_location: WafLocationConfig::default(),
+            proxy_redirect_rules: Vec::new(),
+            proxy_cache_lock: false,
+            proxy_cache_use_stale: Vec::new(),
+            proxy_cache_methods: default_proxy_cache_methods(),
+            proxy_cache_min_uses: default_one_u32(),
+            proxy_pass_request_body: true,
+            proxy_pass_request_headers: true,
+            absolute_redirect: true,
+            port_in_redirect: true,
+            server_name_in_redirect: false,
+            fastcgi_intercept_errors: false,
+            proxy_protocol: false,
+            auth_basic: None,
+            proxy_cookie_domains: Vec::new(),
+            proxy_cookie_paths: Vec::new(),
+            proxy_cookie_flags: Vec::new(),
+            sub_filters: Vec::new(),
+            sub_filter_once: true,
+            sub_filter_types: default_sub_filter_types(),
+            stub_status: false,
+            compression_ext: CompressionExtConfig::default(),
+            autoindex_options: AutoindexOptions::default(),
+            grpc: GrpcConfig::default(),
+            fastcgi_ext: FastCgiExtConfig::default(),
+            auth_jwt: None,
+            auth_apikey: None,
+            auth_hmac: None,
+            wasm_filters: Vec::new(),
         }
     }
 }
@@ -1859,9 +2726,31 @@ impl ConfigDiff {
 
         let old_listeners = collect_listener_set(old);
         let new_listeners = collect_listener_set(new);
-        let listeners_changed = old_listeners != new_listeners;
-        if listeners_changed {
+        let old_stream_listeners = collect_stream_listener_set(old);
+        let new_stream_listeners = collect_stream_listener_set(new);
+
+        let http_listeners_changed = old_listeners != new_listeners;
+        let stream_listeners_changed = old_stream_listeners != new_stream_listeners;
+        let listeners_changed = http_listeners_changed || stream_listeners_changed;
+        if http_listeners_changed {
             tier2_reasons.push("listener socket bindings changed".to_owned());
+        }
+        if stream_listeners_changed {
+            tier2_reasons.push("stream listener socket bindings changed".to_owned());
+        }
+
+        if admin_api_bind_changed(old.admin_api.as_ref(), new.admin_api.as_ref()) {
+            tier2_reasons.push("admin_api listener or TLS binding changed".to_owned());
+        }
+        if old.metrics.as_ref().map(|m| m.listen.as_str())
+            != new.metrics.as_ref().map(|m| m.listen.as_str())
+        {
+            tier2_reasons.push("metrics listener binding changed".to_owned());
+        }
+        if old.tracing.as_ref().map(|t| t.otlp_endpoint.as_str())
+            != new.tracing.as_ref().map(|t| t.otlp_endpoint.as_str())
+        {
+            tier2_reasons.push("tracing exporter endpoint changed".to_owned());
         }
 
         let mut changed_upstreams = Vec::new();
@@ -1891,7 +2780,7 @@ impl ConfigDiff {
 
 /// Listener binding identity key (excluding virtual-host-only `default_server` changes if socket
 /// flags are identical, though socket-level options like `ssl`, `proxy_protocol`, `reuseport`,
-/// and `backlog` require Tier-2 binding).
+/// `backlog`, `quic`, and buffer/keepalive options require Tier-2 binding).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct ListenerSocketKey {
     addr: String,
@@ -1899,6 +2788,12 @@ struct ListenerSocketKey {
     proxy_protocol: bool,
     reuseport: bool,
     backlog: Option<i32>,
+    ipv6only: Option<bool>,
+    so_keepalive: Option<String>,
+    rcvbuf: Option<SizeBytes>,
+    sndbuf: Option<SizeBytes>,
+    fastopen: Option<u32>,
+    quic: bool,
 }
 
 fn collect_listener_set(cfg: &NginoraConfig) -> BTreeSet<ListenerSocketKey> {
@@ -1911,10 +2806,67 @@ fn collect_listener_set(cfg: &NginoraConfig) -> BTreeSet<ListenerSocketKey> {
                 proxy_protocol: listen.proxy_protocol,
                 reuseport: listen.reuseport,
                 backlog: listen.backlog,
+                ipv6only: listen.ipv6only,
+                so_keepalive: listen.so_keepalive.clone(),
+                rcvbuf: listen.rcvbuf,
+                sndbuf: listen.sndbuf,
+                fastopen: listen.fastopen,
+                quic: listen.quic,
             });
         }
     }
     set
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct StreamListenerSocketKey {
+    addr: String,
+    udp: bool,
+    proxy_protocol: bool,
+    ssl_preread: bool,
+    reuseport: bool,
+    ssl: bool,
+}
+
+fn collect_stream_listener_set(cfg: &NginoraConfig) -> BTreeSet<StreamListenerSocketKey> {
+    let mut set = BTreeSet::new();
+    if let Some(stream) = &cfg.stream {
+        for server in &stream.servers {
+            for listen in &server.listens {
+                set.insert(StreamListenerSocketKey {
+                    addr: listen.addr.clone(),
+                    udp: listen.udp,
+                    proxy_protocol: listen.proxy_protocol,
+                    ssl_preread: listen.ssl_preread,
+                    reuseport: listen.reuseport,
+                    ssl: listen.ssl,
+                });
+            }
+        }
+    }
+    set
+}
+
+fn admin_api_bind_changed(old: Option<&AdminApiConfig>, new: Option<&AdminApiConfig>) -> bool {
+    match (old, new) {
+        (None, None) => false,
+        (Some(_), None) | (None, Some(_)) => true,
+        (Some(o), Some(n)) => {
+            let key_changed = match (&o.ssl_certificate_key, &n.ssl_certificate_key) {
+                (None, None) => false,
+                (Some(ok), Some(nk)) => nk.expose() != "[REDACTED]" && ok.expose() != nk.expose(),
+                _ => true,
+            };
+            key_changed
+                || o.listen != n.listen
+                || o.mode != n.mode
+                || o.group != n.group
+                || o.ssl != n.ssl
+                || o.ssl_certificate != n.ssl_certificate
+                || o.ssl_client_certificate != n.ssl_client_certificate
+                || o.ssl_verify_client != n.ssl_verify_client
+        }
+    }
 }
 
 /// Operational state override applied to an upstream server via Admin API.
