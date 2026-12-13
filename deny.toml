@@ -5,8 +5,13 @@ no-default-features = false
 [advisories]
 version = 2
 db-path = "~/.cargo/advisory-db"
-yanked = "warn"
-ignore = []
+vulnerability = "deny"
+unmaintained = "workspace"
+unsound = "deny"
+yanked = "deny"
+ignore = [
+    { id = "RUSTSEC-2024-0320", reason = "serde_yaml 0.9.34+deprecated retained while offline Cargo.lock cannot fetch replacement; tracked in NGN-SEC-069" },
+]
 
 [licenses]
 version = 2
@@ -29,7 +34,7 @@ confidence-threshold = 0.8
 
 [bans]
 multiple-versions = "warn"
-wildcards = "allow"
+wildcards = "deny"
 highlight = "all"
 
 [sources]

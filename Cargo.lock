@@ -1917,9 +1917,11 @@ dependencies = [
  "arc-swap",
  "instant-acme",
  "nginora-config",
+ "nix 0.29.0",
  "rcgen 0.13.2",
  "serde",
  "serde_json",
+ "sha2",
  "thiserror 2.0.21",
  "time",
  "tokio",
@@ -1932,6 +1934,7 @@ version = "0.1.0"
 dependencies = [
  "arc-swap",
  "axum",
+ "getrandom 0.3.4",
  "http",
  "hyper",
  "hyper-util",
@@ -1941,14 +1944,19 @@ dependencies = [
  "nginora-proxy",
  "nginora-router",
  "nginora-waf",
+ "nix 0.29.0",
+ "openssl",
  "serde",
  "serde_json",
+ "sha2",
  "subtle",
  "thiserror 2.0.21",
  "time",
  "tokio",
+ "tokio-openssl",
  "tower",
  "tracing",
+ "zeroize",
 ]
 
 [[package]]
@@ -1969,6 +1977,7 @@ dependencies = [
  "arc-swap",
  "async-trait",
  "clap",
+ "getrandom 0.3.4",
  "miette",
  "nginora-acme",
  "nginora-admin",
@@ -1977,8 +1986,10 @@ dependencies = [
  "nginora-proxy",
  "nginora-router",
  "nginora-telemetry",
+ "nginora-waf",
  "nix 0.29.0",
  "pingora-core",
+ "reqwest",
  "serde",
  "serde_json",
  "serde_yaml",
@@ -1987,17 +1998,20 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "zeroize",
 ]
 
 [[package]]
 name = "nginora-config"
 version = "0.1.0"
 dependencies = [
+ "getrandom 0.3.4",
  "glob",
  "insta",
  "ipnet",
  "miette",
  "nginora-ast",
+ "nix 0.29.0",
  "proptest",
  "regex",
  "serde",
@@ -2051,6 +2065,7 @@ dependencies = [
  "ahash",
  "arc-swap",
  "async-trait",
+ "base64 0.22.1",
  "brotli 7.0.0",
  "bytes",
  "crossbeam-utils",
@@ -2079,11 +2094,14 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
+ "sha2",
  "smallvec",
+ "subtle",
  "thiserror 2.0.21",
  "time",
  "tokio",
  "tracing",
+ "zeroize",
  "zstd 0.13.6",
 ]
 
@@ -2108,7 +2126,9 @@ name = "nginora-telemetry"
 version = "0.1.0"
 dependencies = [
  "nginora-config",
+ "nix 0.29.0",
  "prometheus",
+ "reqwest",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -2123,8 +2143,11 @@ version = "0.1.0"
 dependencies = [
  "ahash",
  "aho-corasick",
+ "brotli 7.0.0",
  "bytes",
  "crossbeam-utils",
+ "flate2",
+ "getrandom 0.3.4",
  "hex",
  "hmac",
  "ipnet",
@@ -2136,6 +2159,7 @@ dependencies = [
  "subtle",
  "thiserror 2.0.21",
  "tokio",
+ "zstd 0.13.6",
 ]
 
 [[package]]

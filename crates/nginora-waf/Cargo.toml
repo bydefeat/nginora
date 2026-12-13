@@ -13,8 +13,11 @@ workspace = true
 [dependencies]
 ahash.workspace = true
 aho-corasick.workspace = true
+brotli.workspace = true
 bytes.workspace = true
 crossbeam-utils.workspace = true
+flate2.workspace = true
+getrandom.workspace = true
 hex.workspace = true
 hmac.workspace = true
 ipnet.workspace = true
@@ -26,3 +29,4 @@ sha2.workspace = true
 subtle.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+zstd.workspace = true

@@ -123,6 +123,7 @@ pingora-limits = "0.9.1"
 pingora-openssl = "0.9.1"
 pingora-rustls = "0.9.1"
 openssl = "0.10"
+tokio-openssl = "0.6.5"
 
 # Serialization, IR, diagnostics & config
 serde = { version = "1", features = ["derive"] }
@@ -146,6 +147,7 @@ http = "1"
 crossbeam-utils = "0.8"
 
 # Cryptography & constant-time helpers
+getrandom = "0.3"
 hmac = "0.12"
 sha2 = "0.10"
 subtle = "2"
@@ -178,7 +180,7 @@ hyper-util = { version = "0.1", features = ["tokio", "server-auto", "http1", "ht
 tower = { version = "0.5", features = ["util"] }
 time = { version = "0.3", features = ["serde", "formatting", "parsing"] }
 clap = { version = "4.6", features = ["derive"] }
-nix = { version = "0.29", features = ["signal", "process", "user", "socket"] }
+nix = { version = "0.29", features = ["signal", "process", "user", "socket", "fs"] }
 
 # Testing & conformance
 tokio-tungstenite = "0.26"

@@ -25,6 +25,7 @@ cache = ["nginora-proxy/cache"]
 arc-swap.workspace = true
 async-trait.workspace = true
 clap.workspace = true
+getrandom.workspace = true
 miette.workspace = true
 nginora-acme.workspace = true
 nginora-admin.workspace = true
@@ -33,8 +34,10 @@ nginora-config.workspace = true
 nginora-proxy.workspace = true
 nginora-router.workspace = true
 nginora-telemetry.workspace = true
+nginora-waf.workspace = true
 nix.workspace = true
 pingora-core.workspace = true
+reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 serde_yaml.workspace = true
@@ -42,6 +45,7 @@ thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+zeroize.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
