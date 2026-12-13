@@ -5,6 +5,7 @@
 //! request hot path ($O(32)$ for IPv4, $O(128)$ for IPv6, zero heap allocations per lookup).
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ahash::AHashSet;
@@ -13,6 +14,7 @@ use nginora_config::{AccessRule, IpBanEntry};
 use serde::{Deserialize, Serialize};
 
 use crate::WafError;
+use crate::mmdb::{MmdbLookupResult, MmdbReader};
 
 /// Canonicalizes an [`IpAddr`] so dual-stack IPv4-mapped IPv6 addresses (`::ffff:a.b.c.d`)
 /// are normalized to [`IpAddr::V4`], preventing IPv4 CIDR ban/ACL bypasses on `[::]` listeners.
@@ -821,13 +823,16 @@ pub enum AsnDecision {
     DenyCountry([u8; 2]),
 }
 
-/// Lock-free radix-trie ASN & Country access controller and metadata lookup table.
+/// Lock-free radix-trie and optional MaxMind `.mmdb` ASN & Country access controller and metadata lookup table.
 #[derive(Debug, Clone, Default)]
 pub struct AsnAcl {
     table: IpRadixTrie<AsnGeoMetadata>,
     denied_asns: AHashSet<u32>,
     allowed_asns: Option<AHashSet<u32>>,
     denied_countries: AHashSet<[u8; 2]>,
+    allowed_countries: Option<AHashSet<[u8; 2]>>,
+    mmdb_country: Option<Arc<MmdbReader>>,
+    mmdb_asn: Option<Arc<MmdbReader>>,
 }
 
 impl AsnAcl {
@@ -860,42 +865,210 @@ impl AsnAcl {
                 .into_iter()
                 .map(|[a, b]| [a.to_ascii_uppercase(), b.to_ascii_uppercase()])
                 .collect(),
+            allowed_countries: None,
+            mmdb_country: None,
+            mmdb_asn: None,
         }
     }
 
-    /// Resolves `(asn, country_code)` for `client_ip` using longest-prefix match.
+    /// Configures an explicit country allowlist (ISO 3166-1 alpha-2 codes); any unmatched or
+    /// non-listed country is denied with [`AsnDecision::DenyCountry`].
+    #[must_use]
+    pub fn with_allowed_countries(
+        mut self,
+        allowed: Option<impl IntoIterator<Item = [u8; 2]>>,
+    ) -> Self {
+        self.allowed_countries = allowed.map(|iter| {
+            iter.into_iter()
+                .map(|[a, b]| [a.to_ascii_uppercase(), b.to_ascii_uppercase()])
+                .collect()
+        });
+        self
+    }
+
+    /// Attaches a single combined (or country/ASN) MaxMind `.mmdb` reader for lock-free lookups.
+    #[must_use]
+    pub fn with_mmdb(mut self, reader: Arc<MmdbReader>) -> Self {
+        self.mmdb_country = Some(Arc::clone(&reader));
+        if self.mmdb_asn.is_none() {
+            self.mmdb_asn = Some(reader);
+        }
+        self
+    }
+
+    /// Attaches separate Country and ASN MaxMind `.mmdb` readers.
+    #[must_use]
+    pub fn with_mmdb_readers(
+        mut self,
+        country_db: Option<Arc<MmdbReader>>,
+        asn_db: Option<Arc<MmdbReader>>,
+    ) -> Self {
+        self.mmdb_country = country_db;
+        self.mmdb_asn = asn_db;
+        self
+    }
+
+    /// Resolves rich MMDB metadata (including `country_name` and `as_org`) for `client_ip`.
+    #[must_use]
+    pub fn lookup_full(&self, client_ip: IpAddr) -> Option<MmdbLookupResult> {
+        let mut merged = MmdbLookupResult::default();
+        let mut found = false;
+
+        if let Some(static_meta) = self.table.longest_prefix_match(client_ip).copied() {
+            found = true;
+            if static_meta.asn != 0 {
+                merged.asn = Some(static_meta.asn);
+            }
+            if let Some(cc) = static_meta.country_str() {
+                merged.country_iso = Some(cc.to_owned());
+            }
+        }
+
+        if let Some(ref country_db) = self.mmdb_country
+            && let Some(res) = country_db.lookup(client_ip)
+        {
+            found = true;
+            if merged.country_iso.is_none() {
+                merged.country_iso = res.country_iso;
+            }
+            if merged.country_name.is_none() {
+                merged.country_name = res.country_name;
+            }
+            if merged.asn.is_none() {
+                merged.asn = res.asn;
+            }
+            if merged.as_org.is_none() {
+                merged.as_org = res.as_org;
+            }
+        }
+
+        if let Some(ref asn_db) = self.mmdb_asn
+            && let Some(res) = asn_db.lookup(client_ip)
+        {
+            found = true;
+            if merged.asn.is_none() {
+                merged.asn = res.asn;
+            }
+            if merged.as_org.is_none() {
+                merged.as_org = res.as_org;
+            }
+            if merged.country_iso.is_none() {
+                merged.country_iso = res.country_iso;
+            }
+            if merged.country_name.is_none() {
+                merged.country_name = res.country_name;
+            }
+        }
+
+        found.then_some(merged)
+    }
+
+    /// Resolves `(asn, country_code)` for `client_ip` using longest-prefix match and attached `.mmdb` readers.
     #[must_use]
     pub fn lookup(&self, client_ip: IpAddr) -> Option<AsnGeoMetadata> {
-        if self.table.is_empty() {
+        let (has_any, asn_opt, cc_opt) = self.resolve_geo_parts(client_ip);
+        if !has_any {
             return None;
         }
-        self.table.longest_prefix_match(client_ip).copied()
+        Some(AsnGeoMetadata {
+            asn: asn_opt.unwrap_or(0),
+            country_code: cc_opt,
+        })
+    }
+
+    fn resolve_geo_parts(&self, client_ip: IpAddr) -> (bool, Option<u32>, Option<[u8; 2]>) {
+        let mut has_any = false;
+        let mut asn_opt: Option<u32> = None;
+        let mut cc_opt: Option<[u8; 2]> = None;
+
+        if !self.table.is_empty()
+            && let Some(m) = self.table.longest_prefix_match(client_ip).copied()
+        {
+            has_any = true;
+            asn_opt = Some(m.asn);
+            cc_opt = m.country_code;
+        }
+
+        if (asn_opt.is_none() || cc_opt.is_none())
+            && let Some(ref country_db) = self.mmdb_country
+            && let Some(res) = country_db.lookup(client_ip)
+        {
+            has_any = true;
+            if cc_opt.is_none() {
+                cc_opt = res.country_iso.as_deref().and_then(parse_iso2_code);
+            }
+            if asn_opt.is_none() {
+                asn_opt = res.asn;
+            }
+        }
+
+        if (asn_opt.is_none() || cc_opt.is_none())
+            && let Some(ref asn_db) = self.mmdb_asn
+            && let Some(res) = asn_db.lookup(client_ip)
+        {
+            has_any = true;
+            if asn_opt.is_none() {
+                asn_opt = res.asn;
+            }
+            if cc_opt.is_none() {
+                cc_opt = res.country_iso.as_deref().and_then(parse_iso2_code);
+            }
+        }
+
+        (has_any, asn_opt, cc_opt)
     }
 
     /// Evaluates ASN and country blocking policies for `client_ip`.
     #[must_use]
     pub fn check(&self, client_ip: IpAddr) -> AsnDecision {
-        let meta = self.lookup(client_ip);
-        if let Some(m) = meta {
-            if self.denied_asns.contains(&m.asn) {
-                return AsnDecision::DenyAsn(m.asn);
+        let (has_any, asn_opt, cc_opt) = self.resolve_geo_parts(client_ip);
+
+        if let Some(asn) = asn_opt {
+            if self.denied_asns.contains(&asn) {
+                return AsnDecision::DenyAsn(asn);
             }
-            if let Some(allowed) = &self.allowed_asns {
-                if !allowed.contains(&m.asn) {
-                    return AsnDecision::DenyAsn(m.asn);
-                }
-            }
-            if let Some(cc) = m.country_code {
-                if self.denied_countries.contains(&cc) {
-                    return AsnDecision::DenyCountry(cc);
-                }
+            if let Some(allowed) = &self.allowed_asns
+                && !allowed.contains(&asn)
+            {
+                return AsnDecision::DenyAsn(asn);
             }
         } else if self.allowed_asns.is_some() {
             // Strict allowlist active and IP did not resolve to any allowed ASN.
             return AsnDecision::DenyAsn(0);
         }
+
+        if let Some(cc) = cc_opt {
+            if self.denied_countries.contains(&cc) {
+                return AsnDecision::DenyCountry(cc);
+            }
+            if let Some(allowed) = &self.allowed_countries
+                && !allowed.contains(&cc)
+            {
+                return AsnDecision::DenyCountry(cc);
+            }
+        } else if self.allowed_countries.is_some() {
+            return AsnDecision::DenyCountry(*b"??");
+        }
+
+        let meta = has_any.then_some(AsnGeoMetadata {
+            asn: asn_opt.unwrap_or(0),
+            country_code: cc_opt,
+        });
         AsnDecision::Allow(meta)
     }
+}
+
+#[inline]
+fn parse_iso2_code(code: &str) -> Option<[u8; 2]> {
+    let bytes = code.trim().as_bytes();
+    if bytes.len() == 2
+        && let (Some(&a), Some(&b)) = (bytes.first(), bytes.get(1))
+        && a.is_ascii_alphabetic()
+        && b.is_ascii_alphabetic()
+    {
+        return Some([a.to_ascii_uppercase(), b.to_ascii_uppercase()]);
+    }
+    None
 }
 
 /// Returns current Unix timestamp in seconds, saturating to `0` if system clock precedes 1970.

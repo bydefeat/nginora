@@ -25,7 +25,7 @@ use crate::challenge::{
 };
 use crate::crs::{
     BodyGateDecision, CrsEvaluation, CrsRuleSet, CustomRuleSpec, RequestInspectionInput,
-    inspect_body_gate, inspect_body_gate_with_te,
+    ResponseInspectionInput, inspect_body_gate, inspect_body_gate_with_te,
 };
 use crate::ip_acl::{
     AccessControlList, AccessDecision, ActiveBanInfo, AsnAcl, AsnDecision, AsnGeoMetadata,
@@ -408,6 +408,17 @@ impl Stage1Reject {
     }
 }
 
+/// Outbound response WAF evaluation outcome (`950xxx` SQL/stack-trace/PEM leak inspection).
+#[derive(Debug)]
+pub struct ResponseWafOutcome {
+    /// Enforcement decision (`Allow`, `DetectOnly`, or `Block`).
+    pub action: WafAction,
+    /// HTTP status to return when `action == WafAction::Block` (`502` or `403`, default `502`).
+    pub http_status: u16,
+    /// Matched outbound CRS rules and score.
+    pub crs: CrsEvaluation,
+}
+
 /// Result returned by [`WafEngine::evaluate_stage1`].
 #[derive(Debug)]
 pub struct Stage1Outcome {
@@ -659,6 +670,13 @@ impl WafEngine {
     #[must_use]
     pub const fn asn_acl(&self) -> &AsnAcl {
         &self.asn_acl
+    }
+
+    /// Replaces the compiled [`AsnAcl`] (e.g., attaching `.mmdb` GeoIP/ASN readers).
+    #[must_use]
+    pub fn with_asn_acl(mut self, asn_acl: AsnAcl) -> Self {
+        self.asn_acl = asn_acl;
+        self
     }
 
     /// Accesses the shared [`RateLimitZoneRegistry`].
@@ -1151,6 +1169,62 @@ impl WafEngine {
                     challenge_page: None,
                     crs: crs_eval,
                     conn_guards,
+                }
+            }
+        }
+    }
+
+    /// Evaluates an outbound upstream response against `950xxx` data-leakage rules (`950100`
+    /// SQL error leak, `950200` stack trace / PHP fatal leak, `950300` PEM private key leak).
+    #[must_use]
+    pub fn evaluate_response(
+        &self,
+        policy: &ScopedWafPolicy,
+        input: &ResponseInspectionInput<'_>,
+    ) -> ResponseWafOutcome {
+        if policy.config.mode == WafMode::Off {
+            return ResponseWafOutcome {
+                action: WafAction::Allow,
+                http_status: input.status,
+                crs: CrsEvaluation::default(),
+            };
+        }
+
+        let crs_eval = policy
+            .crs
+            .evaluate_response(input, policy.config.anomaly_threshold);
+        for matched in &crs_eval.matches {
+            self.stats.record_rule_hit(matched.rule_id);
+        }
+
+        if !crs_eval.threshold_exceeded {
+            return ResponseWafOutcome {
+                action: WafAction::Allow,
+                http_status: input.status,
+                crs: crs_eval,
+            };
+        }
+
+        match policy.config.mode {
+            WafMode::Off => ResponseWafOutcome {
+                action: WafAction::Allow,
+                http_status: input.status,
+                crs: crs_eval,
+            },
+            WafMode::DetectOnly => {
+                self.stats.detect_only_total.fetch_add(1, Ordering::Relaxed);
+                ResponseWafOutcome {
+                    action: WafAction::DetectOnly,
+                    http_status: input.status,
+                    crs: crs_eval,
+                }
+            }
+            WafMode::Block | WafMode::Challenge => {
+                self.stats.blocked_total.fetch_add(1, Ordering::Relaxed);
+                ResponseWafOutcome {
+                    action: WafAction::Block,
+                    http_status: 502,
+                    crs: crs_eval,
                 }
             }
         }
