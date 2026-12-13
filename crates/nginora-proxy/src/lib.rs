@@ -31,9 +31,9 @@ pub use proxy::{
 };
 pub use response::{
     CompiledExpires, CompiledHeaderTemplate, CompiledResponsePolicy, ContentEncoding,
-    LocalResponseWriter, SERVER_HEADER_FULL, SERVER_HEADER_SHORT, StaticFileHandler, StaticOutcome,
-    StaticServeParams, StreamCompressor, compress_full_body, contains_unescaped_var,
-    expand_template_into, format_http_date, resolve_inherited_headers,
+    LocalResponseWriter, SERVER_HEADER_FULL, SERVER_HEADER_SHORT, StaticFileCache,
+    StaticFileHandler, StaticOutcome, StaticServeParams, StreamCompressor, compress_full_body,
+    contains_unescaped_var, expand_template_into, format_http_date, resolve_inherited_headers,
 };
 pub use snapshot::{
     CompiledRetryPolicy, CompiledRouteExt, CompiledServerExt, RuntimeSnapshot,

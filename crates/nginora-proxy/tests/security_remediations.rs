@@ -2341,3 +2341,366 @@ async fn ssl_reject_handshake_without_static_cert_rejects_unknown_sni_on_acme_li
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn round2_reject_cl_te_smuggling_and_invalid_chunk_400() -> TestResult {
+    let mut cfg = NginoraConfig::default();
+    cfg.http.servers.push(ServerConfig {
+        listens: vec![ListenConfig {
+            addr: "127.0.0.1:18101".to_owned(),
+            default_server: true,
+            ..ListenConfig::default()
+        }],
+        server_names: vec!["smuggle.example.com".to_owned()],
+        locations: vec![LocationConfig {
+            modifier: LocationModifier::Prefix,
+            pattern: "/".to_owned(),
+            return_directive: Some(ReturnDirective {
+                status: 200,
+                body_or_url: Some("ok".to_owned()),
+            }),
+            ..LocationConfig::default()
+        }],
+        ..ServerConfig::default()
+    });
+
+    let engine = ProxyRuntimeEngine::bootstrap(
+        1,
+        &cfg,
+        &RuntimeOverlay::default(),
+        Arc::new(TelemetryHandle::minimal()?),
+        Http01ChallengeMap::new(),
+    )?;
+    let proxy = engine.proxy_for_listener("127.0.0.1:18101", false, false);
+
+    // 1. Conflicting Content-Length + Transfer-Encoding MUST either fail closed (`400`) OR be
+    //    neutralized per RFC 9112 §6.3 / §6.1-15 by stripping `Content-Length` and disabling keepalive!
+    {
+        let (mut sess, _client) = create_loopback_session(
+            b"POST / HTTP/1.1\r\nHost: smuggle.example.com\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n",
+        )
+        .await?;
+        let mut ctx = proxy.new_ctx();
+        let early_res = proxy.early_request_filter(&mut sess, &mut ctx).await;
+        if let Err(err) = early_res {
+            assert_eq!(err.esource(), &pingora_error::ErrorSource::Downstream);
+            let ftp = proxy.fail_to_proxy(&mut sess, &err, &mut ctx).await;
+            assert_eq!(ftp.error_code, 400);
+        } else {
+            assert!(
+                sess.req_header()
+                    .headers
+                    .get(header::CONTENT_LENGTH)
+                    .is_none(),
+                "RFC 9112 §6.3 requires stripping Content-Length when Transfer-Encoding is present"
+            );
+            assert!(
+                sess.as_downstream().get_keepalive().is_none(),
+                "RFC 9112 §6.1-15 requires disabling keepalive when both Content-Length and Transfer-Encoding are present"
+            );
+        }
+    }
+
+    // 2. Malformed downstream chunk framing (`InvalidChunk`) MUST map to 400 (never 500)
+    {
+        let (mut sess, mut client) = create_loopback_session(
+            b"POST / HTTP/1.1\r\nHost: smuggle.example.com\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+        )
+        .await?;
+        let mut ctx = proxy.new_ctx();
+        proxy.early_request_filter(&mut sess, &mut ctx).await?;
+        let chunk_err = pingora_error::Error::explain(
+            pingora_error::ErrorType::Custom("InvalidChunk"),
+            "invalid chunk size",
+        );
+        let ftp = proxy.fail_to_proxy(&mut sess, &chunk_err, &mut ctx).await;
+        assert_eq!(ftp.error_code, 400);
+        drop(sess);
+        let wire = read_raw_response(&mut client).await?;
+        assert!(wire.starts_with("HTTP/1.1 400"), "wire={wire}");
+    }
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn round2_auth_request_forwards_custom_client_headers() -> TestResult {
+    let auth_listener = TcpListener::bind("127.0.0.1:0").await?;
+    let auth_addr = auth_listener.local_addr()?;
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = auth_listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0_u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req_text = String::from_utf8_lossy(buf.get(..n).unwrap_or(&[]));
+                let lower = req_text.to_ascii_lowercase();
+                let resp = if lower.contains("x-test-auth: allow") {
+                    "HTTP/1.1 200 OK\r\nX-Auth-User: bob\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                } else {
+                    "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                };
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let conf = format!(
+        r#"
+        events {{}}
+        http {{
+            server {{
+                listen 127.0.0.1:18102 default_server;
+                server_name authhdr.example.com;
+                location = /_auth_internal {{
+                    internal;
+                    proxy_pass http://{auth_addr}/check;
+                    proxy_pass_request_body off;
+                    proxy_set_header Content-Length "";
+                }}
+                location ^~ /protected/ {{
+                    auth_request /_auth_internal;
+                    auth_request_set $auth_user $upstream_http_x_auth_user;
+                    proxy_set_header Host $host;
+                    proxy_set_header X-Auth-User $auth_user;
+                    proxy_pass http://127.0.0.1:19999;
+                }}
+            }}
+        }}
+        "#
+    );
+    let compiled =
+        compile_from_str(&conf).map_err(|diags| format!("compile_from_str failed: {diags:?}"))?;
+    let engine = ProxyRuntimeEngine::bootstrap(
+        1,
+        &compiled.config,
+        &RuntimeOverlay::default(),
+        Arc::new(TelemetryHandle::minimal()?),
+        Http01ChallengeMap::new(),
+    )?;
+    let proxy = engine.proxy_for_listener("127.0.0.1:18102", false, false);
+
+    // Allowed when client sends `X-Test-Auth: allow`, and populates `$auth_user`
+    {
+        let (mut sess, _c) = create_loopback_session(
+            b"GET /protected/resource?k=v HTTP/1.1\r\nHost: authhdr.example.com\r\nX-Test-Auth: allow\r\n\r\n",
+        )
+        .await?;
+        let mut ctx = proxy.new_ctx();
+        proxy.early_request_filter(&mut sess, &mut ctx).await?;
+        assert!(!proxy.request_filter(&mut sess, &mut ctx).await?);
+        let _ = proxy.upstream_peer(&mut sess, &mut ctx).await?;
+        let mut up_req = RequestHeader::build("GET", b"/protected/resource?k=v", None)?;
+        proxy
+            .upstream_request_filter(&mut sess, &mut up_req, &mut ctx)
+            .await?;
+        assert_eq!(
+            up_req
+                .headers
+                .get("x-auth-user")
+                .and_then(|v| v.to_str().ok()),
+            Some("bob")
+        );
+    }
+
+    // Denied (`403`) when `X-Test-Auth` is absent
+    {
+        let (mut sess, mut client) = create_loopback_session(
+            b"GET /protected/resource HTTP/1.1\r\nHost: authhdr.example.com\r\nConnection: close\r\n\r\n",
+        )
+        .await?;
+        let mut ctx = proxy.new_ctx();
+        proxy.early_request_filter(&mut sess, &mut ctx).await?;
+        assert!(proxy.request_filter(&mut sess, &mut ctx).await?);
+        drop(sess);
+        let wire = read_raw_response(&mut client).await?;
+        assert!(wire.starts_with("HTTP/1.1 403"), "wire={wire}");
+    }
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn round2_disable_symlinks_off_override_and_static_cache() -> TestResult {
+    let base = temp_test_dir("symlinks_override");
+    let doc_root = base.join("public");
+    let outside = base.join("outside_secret.txt");
+    tokio::fs::create_dir_all(&doc_root).await?;
+    tokio::fs::write(&outside, b"OUTSIDE_SECRET").await?;
+    tokio::fs::write(doc_root.join("target.txt"), b"intra-root-symlink-ok").await?;
+
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(doc_root.join("target.txt"), doc_root.join("intra_link.txt"))?;
+        std::os::unix::fs::symlink(&outside, doc_root.join("escape_link.txt"))?;
+    }
+
+    let conf = format!(
+        r#"
+        events {{}}
+        http {{
+            server {{
+                listen 127.0.0.1:18103 default_server;
+                server_name sym.example.com;
+                disable_symlinks on;
+
+                location /open-sym/ {{
+                    alias {doc_root}/;
+                    disable_symlinks off;
+                }}
+
+                location / {{
+                    root {doc_root};
+                }}
+            }}
+        }}
+        "#,
+        doc_root = doc_root.display()
+    );
+    let compiled =
+        compile_from_str(&conf).map_err(|diags| format!("compile_from_str failed: {diags:?}"))?;
+    let engine = ProxyRuntimeEngine::bootstrap(
+        1,
+        &compiled.config,
+        &RuntimeOverlay::default(),
+        Arc::new(TelemetryHandle::minimal()?),
+        Http01ChallengeMap::new(),
+    )?;
+    let proxy = engine.proxy_for_listener("127.0.0.1:18103", false, false);
+
+    // 1. `/open-sym/intra_link.txt` with explicit `disable_symlinks off;` overrides server `on;` -> 200 OK
+    let mut etag_val = String::new();
+    {
+        let (mut sess, mut client) = create_loopback_session(
+            b"GET /open-sym/intra_link.txt HTTP/1.1\r\nHost: sym.example.com\r\nConnection: close\r\n\r\n",
+        )
+        .await?;
+        let mut ctx = proxy.new_ctx();
+        proxy.early_request_filter(&mut sess, &mut ctx).await?;
+        assert!(proxy.request_filter(&mut sess, &mut ctx).await?);
+        drop(sess);
+        let wire = read_raw_response(&mut client).await?;
+        assert!(wire.starts_with("HTTP/1.1 200"), "wire={wire}");
+        assert!(wire.ends_with("intra-root-symlink-ok"));
+        for line in wire.lines() {
+            if let Some(rest) = line.strip_prefix("etag: ") {
+                etag_val = rest.trim().to_owned();
+            }
+        }
+        assert!(!etag_val.is_empty(), "expected ETag header: {wire}");
+    }
+
+    // 2. Subsequent HIT preserves 304 `If-None-Match` via StaticFileCache
+    {
+        let req = format!(
+            "GET /open-sym/intra_link.txt HTTP/1.1\r\nHost: sym.example.com\r\nIf-None-Match: {etag_val}\r\nConnection: close\r\n\r\n"
+        );
+        let (mut sess, mut client) = create_loopback_session(req.as_bytes()).await?;
+        let mut ctx = proxy.new_ctx();
+        proxy.early_request_filter(&mut sess, &mut ctx).await?;
+        assert!(proxy.request_filter(&mut sess, &mut ctx).await?);
+        drop(sess);
+        let wire = read_raw_response(&mut client).await?;
+        assert!(wire.starts_with("HTTP/1.1 304"), "wire={wire}");
+    }
+
+    // 3. Outside-root escape symlink MUST remain 403 even with `disable_symlinks off;` (`NGN-SEC-035`)
+    {
+        let (mut sess, mut client) = create_loopback_session(
+            b"GET /open-sym/escape_link.txt HTTP/1.1\r\nHost: sym.example.com\r\nConnection: close\r\n\r\n",
+        )
+        .await?;
+        let mut ctx = proxy.new_ctx();
+        proxy.early_request_filter(&mut sess, &mut ctx).await?;
+        assert!(proxy.request_filter(&mut sess, &mut ctx).await?);
+        drop(sess);
+        let wire = read_raw_response(&mut client).await?;
+        assert!(wire.starts_with("HTTP/1.1 403"), "wire={wire}");
+        assert!(!wire.contains("OUTSIDE_SECRET"));
+    }
+
+    // 4. Sibling `/` still inherits `server { disable_symlinks on; }` -> intra_link.txt is 403
+    {
+        let (mut sess, mut client) = create_loopback_session(
+            b"GET /intra_link.txt HTTP/1.1\r\nHost: sym.example.com\r\nConnection: close\r\n\r\n",
+        )
+        .await?;
+        let mut ctx = proxy.new_ctx();
+        proxy.early_request_filter(&mut sess, &mut ctx).await?;
+        assert!(proxy.request_filter(&mut sess, &mut ctx).await?);
+        drop(sess);
+        let wire = read_raw_response(&mut client).await?;
+        assert!(wire.starts_with("HTTP/1.1 403"), "wire={wire}");
+    }
+
+    let _ = tokio::fs::remove_dir_all(&base).await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn round2_access_log_off_suppresses_location_logging() -> TestResult {
+    let base = temp_test_dir("access_log_off");
+    let log_file = base.join("access.jsonl");
+    let conf = format!(
+        r#"
+        events {{}}
+        http {{
+            access_log {log} format=json flush=50ms;
+            server {{
+                listen 127.0.0.1:18104 default_server;
+                server_name logtest.example.com;
+
+                location = /loud {{
+                    return 200 "loud";
+                }}
+
+                location = /quiet {{
+                    access_log off;
+                    return 200 "quiet";
+                }}
+            }}
+        }}
+        "#,
+        log = log_file.display()
+    );
+
+    let compiled =
+        compile_from_str(&conf).map_err(|diags| format!("compile_from_str failed: {diags:?}"))?;
+    let (telemetry, activator) = TelemetryHandle::prepare_pre_runtime(&compiled.config)?;
+    let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let _exporter = activator.activate(&telemetry, None, shutdown_rx).await?;
+    let engine = ProxyRuntimeEngine::bootstrap(
+        1,
+        &compiled.config,
+        &RuntimeOverlay::default(),
+        Arc::new(telemetry),
+        Http01ChallengeMap::new(),
+    )?;
+    let proxy = engine.proxy_for_listener("127.0.0.1:18104", false, false);
+
+    for req_bytes in [
+        b"GET /loud HTTP/1.1\r\nHost: logtest.example.com\r\nConnection: close\r\n\r\n".as_slice(),
+        b"GET /quiet HTTP/1.1\r\nHost: logtest.example.com\r\nConnection: close\r\n\r\n".as_slice(),
+    ] {
+        let (mut sess, mut client) = create_loopback_session(req_bytes).await?;
+        let mut ctx = proxy.new_ctx();
+        proxy.early_request_filter(&mut sess, &mut ctx).await?;
+        assert!(proxy.request_filter(&mut sess, &mut ctx).await?);
+        proxy.logging(&mut sess, None, &mut ctx).await;
+        drop(sess);
+        let _ = read_raw_response(&mut client).await?;
+    }
+
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    drop(engine);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let logged = tokio::fs::read_to_string(&log_file).await?;
+    assert!(logged.contains("/loud"), "expected /loud in log: {logged}");
+    assert!(
+        !logged.contains("/quiet"),
+        "expected /quiet suppressed when access_log off: {logged}"
+    );
+
+    let _ = tokio::fs::remove_dir_all(&base).await;
+    Ok(())
+}

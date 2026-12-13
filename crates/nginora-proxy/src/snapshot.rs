@@ -11,9 +11,9 @@ use arc_swap::ArcSwap;
 use http::HeaderName;
 use ipnet::IpNet;
 use nginora_config::{
-    AuthRequestConfig, DisableSymlinks, DurationSpec, ErrorPageDirective, HeaderDirective,
-    LocationConfig, MirrorConfig, NginoraConfig, ProxySslConfig, RuntimeOverlay, ServerConfig,
-    StaticFileConfig,
+    AccessLogConfig, AuthRequestConfig, DisableSymlinks, DurationSpec, ErrorPageDirective,
+    HeaderDirective, LocationConfig, MirrorConfig, NginoraConfig, ProxySslConfig, RuntimeOverlay,
+    ServerConfig, StaticFileConfig,
 };
 use nginora_fastcgi::{CompiledFastCgiConfig, FastCgiClient, FastCgiError, FastCgiPool};
 use nginora_router::{
@@ -26,7 +26,8 @@ use thiserror::Error;
 
 use crate::cache::{CacheManager, CacheZoneRuntime};
 use crate::response::{
-    CompiledExpires, CompiledHeaderTemplate, CompiledResponsePolicy, resolve_inherited_headers,
+    CompiledExpires, CompiledHeaderTemplate, CompiledResponsePolicy, StaticFileCache,
+    resolve_inherited_headers,
 };
 use crate::tls::{
     CertSource, CertStore, CompiledCert, CompiledDownstreamSslPolicy, TlsCertError,
@@ -241,6 +242,12 @@ pub struct CompiledRouteExt {
     pub mirror: Option<MirrorConfig>,
     /// Declaration index within the enclosing server's flattened locations (for `WafEngine::policy_for`).
     pub waf_location_index: usize,
+    /// Whether access logging is active for requests landing on this location (`access_log off;` -> `false`).
+    pub access_log_enabled: bool,
+    /// `true` if `proxy_set_headers` or `proxy_pass` on this route requires `request_headers`.
+    pub proxy_templates_need_req_headers: bool,
+    /// `true` if cache key / bypass / `no_cache` templates require `request_headers`.
+    pub cache_templates_need_req_headers: bool,
 }
 
 impl std::fmt::Debug for CompiledRouteExt {
@@ -274,6 +281,8 @@ pub struct CompiledServerExt {
     pub client_max_body_size: u64,
     /// Server-level `error_page` rules.
     pub error_pages: Box<[ErrorPageDirective]>,
+    /// Whether access logging is active at server scope (`access_log off;` -> `false`).
+    pub access_log_enabled: bool,
     /// Dense location metadata slice indexed by `LocationId(u32)`.
     pub locations: Box<[CompiledRouteExt]>,
 }
@@ -321,6 +330,8 @@ pub struct RuntimeSnapshot {
     pub dns_resolver: Arc<AsyncDnsResolver>,
     /// SSRF deny CIDRs enforced on dynamic variable `proxy_pass` resolution.
     pub upstream_deny_cidrs: Arc<[IpNet]>,
+    /// Lock-free bounded L1 micro-cache for verified small static assets (`<= 256 KiB`).
+    pub static_cache: Arc<StaticFileCache>,
 }
 
 fn build_subrequest_http_client() -> reqwest::Client {
@@ -364,6 +375,7 @@ impl RuntimeSnapshot {
                     subrequest_http_client: compiler.subrequest_http_client,
                     dns_resolver: Arc::new(AsyncDnsResolver::from_config(None)),
                     upstream_deny_cidrs: default_deny,
+                    static_cache: Arc::new(StaticFileCache::new()),
                 }
             }
         }
@@ -791,6 +803,7 @@ impl SnapshotCompiler {
             subrequest_http_client: self.subrequest_http_client.clone(),
             dns_resolver: dns_arc,
             upstream_deny_cidrs: deny_cidrs,
+            static_cache: Arc::new(StaticFileCache::new()),
         })
     }
 }
@@ -883,6 +896,9 @@ fn compile_server_ext(
         compression: http.compression.clone(),
     };
 
+    let http_access_log_enabled = resolve_access_log_enabled(true, &http.access_logs);
+    let srv_access_log_enabled =
+        resolve_access_log_enabled(http_access_log_enabled, &srv_cfg.access_logs);
     let mut flat_routes = Vec::new();
     let root_parent = ParentLocationContext {
         add_headers: &srv_add_dirs,
@@ -891,6 +907,7 @@ fn compile_server_ext(
         server_tokens: eff_server_tokens,
         static_files: &srv_cfg.static_files,
         error_pages: &srv_cfg.error_pages,
+        access_log_enabled: srv_access_log_enabled,
     };
     compile_locations_ext_with_ctx(
         &srv_cfg.locations,
@@ -912,8 +929,17 @@ fn compile_server_ext(
         response_policy: srv_response_policy,
         client_max_body_size: srv_body_limit,
         error_pages: srv_cfg.error_pages.clone().into_boxed_slice(),
+        access_log_enabled: srv_access_log_enabled,
         locations: flat_routes.into_boxed_slice(),
     })
+}
+
+fn resolve_access_log_enabled(parent_enabled: bool, scope_logs: &[AccessLogConfig]) -> bool {
+    if scope_logs.is_empty() {
+        parent_enabled
+    } else {
+        !scope_logs.iter().all(|l| l.off)
+    }
 }
 
 struct ParentLocationContext<'a> {
@@ -923,6 +949,7 @@ struct ParentLocationContext<'a> {
     server_tokens: bool,
     static_files: &'a StaticFileConfig,
     error_pages: &'a [ErrorPageDirective],
+    access_log_enabled: bool,
 }
 
 fn compile_locations_ext_with_ctx(
@@ -944,6 +971,8 @@ fn compile_locations_ext_with_ctx(
             .map_or(parent.body_limit, |s| s.as_u64());
 
         let eff_static = merge_static_config(parent.static_files, &loc.static_files);
+        let eff_access_log =
+            resolve_access_log_enabled(parent.access_log_enabled, &loc.access_logs);
         let eff_errors = if loc.error_pages.is_empty() {
             parent.error_pages.to_vec()
         } else {
@@ -1052,6 +1081,27 @@ fn compile_locations_ext_with_ctx(
         let (proxy_ssl_ca, proxy_ssl_client_cert_key) =
             compile_upstream_ssl_credentials(&loc.proxy_ssl)?;
         let subrequest_tls_client = compile_subrequest_tls_client(&loc.proxy_ssl)?;
+        let proxy_templates_need_req_headers = router_loc.is_some_and(|rl| {
+            rl.proxy_set_headers
+                .iter()
+                .any(nginora_router::HeaderTemplate::needs_req_headers)
+                || matches!(
+                    rl.proxy_pass.as_ref().or(rl.grpc_pass.as_ref()),
+                    Some(CompiledProxyPass::Dynamic { authority, uri_template, .. })
+                        if authority.needs_req_headers()
+                            || uri_template.as_ref().is_some_and(|u| {
+                                u.path.needs_req_headers()
+                                    || u.query
+                                        .as_ref()
+                                        .is_some_and(TemplateString::needs_req_headers)
+                            })
+                )
+        });
+        let cache_templates_need_req_headers = cache_key_template
+            .as_ref()
+            .is_some_and(TemplateString::needs_req_headers)
+            || cache_bypass.iter().any(TemplateString::needs_req_headers)
+            || no_cache.iter().any(TemplateString::needs_req_headers);
 
         out.push(CompiledRouteExt {
             upstream_id,
@@ -1097,6 +1147,9 @@ fn compile_locations_ext_with_ctx(
             auth_request: loc.auth_request.clone(),
             mirror: loc.mirror.clone(),
             waf_location_index: loc_idx,
+            access_log_enabled: eff_access_log,
+            proxy_templates_need_req_headers,
+            cache_templates_need_req_headers,
         });
 
         if !loc.nested_locations.is_empty() {
@@ -1107,6 +1160,7 @@ fn compile_locations_ext_with_ctx(
                 server_tokens: parent.server_tokens,
                 static_files: &eff_static,
                 error_pages: &eff_errors,
+                access_log_enabled: eff_access_log,
             };
             compile_locations_ext_with_ctx(
                 &loc.nested_locations,
@@ -1301,10 +1355,14 @@ fn merge_static_config(parent: &StaticFileConfig, child: &StaticFileConfig) -> S
         autoindex: child.autoindex || parent.autoindex,
         etag: child.etag.or(parent.etag),
         try_files: child.try_files.clone(),
-        disable_symlinks: if !matches!(child.disable_symlinks, DisableSymlinks::Off) {
+        disable_symlinks: if child.disable_symlinks_explicit
+            || !matches!(child.disable_symlinks, DisableSymlinks::Off)
+        {
             child.disable_symlinks.clone()
         } else {
             parent.disable_symlinks.clone()
         },
+        disable_symlinks_explicit: child.disable_symlinks_explicit
+            || parent.disable_symlinks_explicit,
     }
 }

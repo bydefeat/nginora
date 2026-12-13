@@ -215,6 +215,18 @@ pub enum VarRef {
 }
 
 impl VarRef {
+    /// Returns `true` when resolving this variable requires scanning incoming HTTP headers.
+    #[must_use]
+    pub const fn needs_req_headers(&self) -> bool {
+        matches!(
+            self,
+            Self::HttpHeader(_)
+                | Self::Cookie(_)
+                | Self::Builtin(VarId::ProxyAddXForwardedFor)
+                | Self::Custom(_)
+        )
+    }
+
     /// Parses a variable name (with or without leading `$`) into a pre-classified [`VarRef`].
     #[must_use]
     pub fn parse(raw_name: &str) -> Self {
@@ -421,6 +433,14 @@ impl TemplateString {
         &self.parts
     }
 
+    /// Returns `true` when rendering this template may inspect incoming HTTP request headers.
+    #[must_use]
+    pub fn needs_req_headers(&self) -> bool {
+        self.parts
+            .iter()
+            .any(|p| matches!(p, TemplatePart::Var(v) if v.needs_req_headers()))
+    }
+
     /// Appends the evaluated template output into `out` using a variable resolver callback.
     pub fn render_with_into<F>(&self, out: &mut BytesMut, mut resolve: F)
     where
@@ -567,6 +587,15 @@ impl HeaderTemplate {
     pub const fn inherit(&self) -> bool {
         match self {
             Self::Static { inherit, .. } | Self::Dynamic { inherit, .. } => *inherit,
+        }
+    }
+
+    /// Returns `true` when evaluating this header template may read incoming HTTP request headers.
+    #[must_use]
+    pub fn needs_req_headers(&self) -> bool {
+        match self {
+            Self::Static { .. } => false,
+            Self::Dynamic { template, .. } => template.needs_req_headers(),
         }
     }
 

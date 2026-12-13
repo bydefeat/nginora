@@ -864,7 +864,7 @@ pub enum AccessRule {
 }
 
 /// Symlink traversal policy for static file resolution (`disable_symlinks`).
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DisableSymlinks {
     /// Symlinks in file paths are allowed (`disable_symlinks off;`, Nginx default).
@@ -1326,6 +1326,10 @@ pub struct StaticFileConfig {
     /// Symlink traversal policy (`disable_symlinks`).
     #[serde(default)]
     pub disable_symlinks: DisableSymlinks,
+    /// Tracks whether `disable_symlinks` was explicitly configured in this scope (so
+    /// `disable_symlinks off;` can override an inherited `on;` from `server` or `http`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub disable_symlinks_explicit: bool,
 }
 
 /// `auth_request` and `auth_request_set` configuration.

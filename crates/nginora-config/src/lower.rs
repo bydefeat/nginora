@@ -1879,6 +1879,7 @@ impl<'a> LoweringEngine<'a> {
         }
         if let Some(ds) = own_disable_symlinks {
             srv.static_files.disable_symlinks = ds.clone();
+            srv.static_files.disable_symlinks_explicit = true;
             local_inherited.static_disable_symlinks = ds;
         } else {
             srv.static_files
@@ -2406,6 +2407,7 @@ impl<'a> LoweringEngine<'a> {
                 "disable_symlinks" => {
                     if let Some(ds) = self.parse_disable_symlinks(stmt) {
                         loc.static_files.disable_symlinks = ds;
+                        loc.static_files.disable_symlinks_explicit = true;
                     }
                 }
                 "auth_request" => {

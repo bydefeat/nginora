@@ -535,6 +535,56 @@ impl CompiledRewritePhase {
         })
     }
 
+    /// Returns `true` if this scope has no `set`, `rewrite`, `if`, or `return` directives.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.set_vars.is_empty()
+            && self.rewrites.is_empty()
+            && self.if_blocks.is_empty()
+            && self.return_directive.is_none()
+    }
+
+    /// Returns a zero-allocation static [`ReturnAction`] when this scope consists solely of a
+    /// `return <code> [literal];` directive with no variable interpolation.
+    #[must_use]
+    pub fn simple_static_return(&self) -> Option<ReturnAction> {
+        if !self.set_vars.is_empty() || !self.rewrites.is_empty() || !self.if_blocks.is_empty() {
+            return None;
+        }
+        let ret = self.return_directive.as_ref()?;
+        let static_val = match &ret.body_or_url {
+            None => None,
+            Some(tpl) => Some(tpl.as_static()?.to_owned()),
+        };
+        let is_redirect = matches!(ret.status, 301 | 302 | 303 | 307 | 308);
+        Some(ReturnAction {
+            status: ret.status,
+            location: if is_redirect {
+                static_val.as_deref().map(sanitize_redirect_location)
+            } else {
+                None
+            },
+            body: if is_redirect { None } else { static_val },
+        })
+    }
+
+    /// Returns `true` if executing this rewrite phase could read `$http_*`, `$cookie_*`,
+    /// `$proxy_add_x_forwarded_for`, or custom variables.
+    #[must_use]
+    pub fn needs_req_headers(&self) -> bool {
+        self.set_vars.iter().any(|(_, t)| t.needs_req_headers())
+            || self
+                .rewrites
+                .iter()
+                .any(|r| r.replacement.needs_req_headers())
+            || self
+                .return_directive
+                .as_ref()
+                .and_then(|r| r.body_or_url.as_ref())
+                .is_some_and(TemplateString::needs_req_headers)
+            || !self.if_blocks.is_empty()
+    }
+
     /// Executes `set`, `if`, `rewrite`, and `return` in deterministic order.
     #[must_use]
     pub fn execute(&self, vars: &mut VarEngine<'_>) -> RewritePhaseResult {

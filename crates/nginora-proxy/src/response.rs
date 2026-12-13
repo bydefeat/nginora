@@ -6,9 +6,12 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use bytes::{Bytes, BytesMut};
+use ahash::AHashMap;
+use arc_swap::ArcSwap;
+use bytes::Bytes;
 use flate2::Compression;
 use flate2::write::GzEncoder;
 use http::header::{self, HeaderName, HeaderValue};
@@ -22,6 +25,8 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt};
 pub const SERVER_HEADER_SHORT: &str = "nginora";
 /// Server banner when `server_tokens on;`.
 pub const SERVER_HEADER_FULL: &str = concat!("nginora/", env!("CARGO_PKG_VERSION"));
+static SERVER_HV_SHORT: HeaderValue = HeaderValue::from_static(SERVER_HEADER_SHORT);
+static SERVER_HV_FULL: HeaderValue = HeaderValue::from_static(SERVER_HEADER_FULL);
 
 /// Negotiated HTTP response compression encoding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -387,9 +392,9 @@ impl CompiledResponsePolicy {
 
         // 1. Server banner (`server_tokens`)
         let banner = if self.server_tokens {
-            SERVER_HEADER_FULL
+            SERVER_HV_FULL.clone()
         } else {
-            SERVER_HEADER_SHORT
+            SERVER_HV_SHORT.clone()
         };
         let _ = resp.insert_header(header::SERVER, banner);
 
@@ -835,24 +840,27 @@ impl LocalResponseWriter {
         let mut scratch = String::new();
         policy.apply_headers(&mut resp, None, &mut scratch, resolve_var);
 
-        let accept_enc = session
-            .req_header()
-            .headers
-            .get(header::ACCEPT_ENCODING)
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_owned);
-
         let mut final_body = body;
-        if !final_body.is_empty()
-            && let Some(enc) = policy.negotiate_compression(
+        let compression_possible = !final_body.is_empty()
+            && !is_head_request
+            && (policy.compression.gzip || policy.compression.brotli || policy.compression.zstd)
+            && final_body.len() >= policy.compression.gzip_min_length;
+        if compression_possible {
+            let accept_enc = session
+                .req_header()
+                .headers
+                .get(header::ACCEPT_ENCODING)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned);
+            if let Some(enc) = policy.negotiate_compression(
                 &mut resp,
                 accept_enc.as_deref(),
                 Some(final_body.len()),
-            )
-            && let Some(compressed) =
+            ) && let Some(compressed) =
                 compress_full_body(enc, policy.compression.gzip_comp_level, &final_body)
-        {
-            final_body = compressed;
+            {
+                final_body = compressed;
+            }
         }
 
         let send_no_body = is_head_request || status == 204 || status == 304 || status < 200;
@@ -990,6 +998,140 @@ pub enum StaticOutcome {
     NotConfigured,
 }
 
+/// Maximum number of cached small static assets inside a [`StaticFileCache`] instance.
+pub const STATIC_CACHE_MAX_ENTRIES: usize = 256;
+/// Maximum size of a single static file cached in [`StaticFileCache`] (`256 KiB`).
+pub const STATIC_CACHE_MAX_FILE_BYTES: usize = 256 * 1024;
+/// Maximum total memory across raw + pre-compressed buffers in [`StaticFileCache`] (`16 MiB`).
+pub const STATIC_CACHE_MAX_TOTAL_BYTES: usize = 16 * 1024 * 1024;
+/// Freshness TTL for [`StaticFileCache`] entries (`2s`).
+pub const STATIC_CACHE_TTL: Duration = Duration::from_secs(2);
+
+static ACCEPT_RANGES_BYTES: HeaderValue = HeaderValue::from_static("bytes");
+
+/// Lookup key isolating static assets by root/alias, location prefix, URI, symlink policy, and index list.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct StaticCacheKey {
+    /// Configured `alias` or `root` base directory.
+    pub base_dir: String,
+    /// Matched `location` pattern prefix.
+    pub location_prefix: String,
+    /// Normalized `$uri`.
+    pub normalized_uri: String,
+    /// `true` when `alias` was configured instead of `root`.
+    pub is_alias: bool,
+    /// Effective `disable_symlinks` policy (NEVER mix `on` and `off` results).
+    pub disable_symlinks: DisableSymlinks,
+    /// Effective directory `index` candidate list.
+    pub index: Vec<String>,
+}
+
+/// Immutable cached small static file entry stored in [`StaticFileCache`].
+#[derive(Debug, Clone)]
+pub struct CachedStaticAsset {
+    /// Uncompressed file contents (`Bytes` O(1) ref-counted slice).
+    pub body: Bytes,
+    /// Optional pre-compressed gzip body + compression level when eligible.
+    pub gzip_body: Option<(u32, Bytes)>,
+    /// Pre-formatted Nginx ETag string (`"<mtime_hex>-<size_hex>"`).
+    pub etag_str: String,
+    /// Pre-validated ETag [`HeaderValue`].
+    pub etag_hv: Option<HeaderValue>,
+    /// Pre-formatted RFC 7231 `Last-Modified` [`HeaderValue`].
+    pub last_modified_hv: Option<HeaderValue>,
+    /// Resolved MIME type string.
+    pub content_type: String,
+    /// Insertion timestamp for bounded TTL revalidation.
+    pub inserted_at: Instant,
+    total_bytes: usize,
+}
+
+#[derive(Debug, Clone, Default)]
+struct StaticCacheState {
+    entries: AHashMap<StaticCacheKey, Arc<CachedStaticAsset>>,
+    total_bytes: usize,
+}
+
+/// Lock-free bounded L1 in-memory micro-cache for verified small static assets (`<= 256 KiB`).
+///
+/// Only populated *after* [`verify_walk_and_containment_sync`] confirms `disable_symlinks` and
+/// canonical root containment (`NGN-SEC-004` / `NGN-SEC-035`). Fresh instances are created per
+/// `RuntimeSnapshot` so Tier-1 config reloads invalidate cached entries immediately.
+#[derive(Debug, Default)]
+pub struct StaticFileCache {
+    state: ArcSwap<StaticCacheState>,
+}
+
+impl StaticFileCache {
+    /// Creates an empty [`StaticFileCache`].
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            state: ArcSwap::from_pointee(StaticCacheState::default()),
+        }
+    }
+
+    /// Lock-free lookup returning a fresh cached asset if present and within [`STATIC_CACHE_TTL`].
+    #[must_use]
+    pub fn get(&self, key: &StaticCacheKey, now: Instant) -> Option<Arc<CachedStaticAsset>> {
+        let guard = self.state.load();
+        let asset = guard.entries.get(key)?;
+        if now.saturating_duration_since(asset.inserted_at) >= STATIC_CACHE_TTL {
+            return None;
+        }
+        Some(Arc::clone(asset))
+    }
+
+    /// Inserts a verified small static asset into the bounded cache via lock-free RCU.
+    pub fn insert(&self, key: StaticCacheKey, asset: CachedStaticAsset) {
+        if asset.total_bytes > STATIC_CACHE_MAX_FILE_BYTES.saturating_mul(2) {
+            return;
+        }
+        let now = asset.inserted_at;
+        let incoming_bytes = asset.total_bytes;
+        let asset_arc = Arc::new(asset);
+
+        self.state.rcu(|current| {
+            let mut next = (**current).clone();
+
+            // 1. Prune expired entries first.
+            next.entries.retain(|_, v| {
+                let keep = now.saturating_duration_since(v.inserted_at) < STATIC_CACHE_TTL;
+                if !keep {
+                    next.total_bytes = next.total_bytes.saturating_sub(v.total_bytes);
+                }
+                keep
+            });
+
+            // 2. Replace existing entry byte accounting if key already present.
+            if let Some(prev) = next.entries.remove(&key) {
+                next.total_bytes = next.total_bytes.saturating_sub(prev.total_bytes);
+            }
+
+            // 3. Evict oldest entries if cardinality or byte budget would be exceeded.
+            while next.entries.len() >= STATIC_CACHE_MAX_ENTRIES
+                || next.total_bytes.saturating_add(incoming_bytes) > STATIC_CACHE_MAX_TOTAL_BYTES
+            {
+                let oldest_key = next
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, v)| v.inserted_at)
+                    .map(|(k, _)| k.clone());
+                let Some(evict_k) = oldest_key else {
+                    break;
+                };
+                if let Some(evicted) = next.entries.remove(&evict_k) {
+                    next.total_bytes = next.total_bytes.saturating_sub(evicted.total_bytes);
+                }
+            }
+
+            next.total_bytes = next.total_bytes.saturating_add(incoming_bytes);
+            next.entries.insert(key.clone(), Arc::clone(&asset_arc));
+            Arc::new(next)
+        });
+    }
+}
+
 /// Input parameters for [`StaticFileHandler::serve`].
 pub struct StaticServeParams<'a> {
     /// Normalized `$uri` path.
@@ -1004,6 +1146,8 @@ pub struct StaticServeParams<'a> {
     pub default_type: &'a str,
     /// Pre-compiled response header & compression policy.
     pub policy: &'a CompiledResponsePolicy,
+    /// Optional lock-free bounded L1 static file micro-cache.
+    pub static_cache: Option<&'a StaticFileCache>,
 }
 
 /// Path-traversal-hardened async static file server.
@@ -1062,6 +1206,29 @@ impl StaticFileHandler {
                 bytes_sent: sent,
             });
         }
+
+        let has_range = session.req_header().headers.contains_key(header::RANGE);
+
+        // Lock-free L1 micro-cache fast path (zero `spawn_blocking` and zero filesystem syscalls!).
+        let cache_key = if cfg.try_files.is_empty() && !has_range && params.static_cache.is_some() {
+            let key = StaticCacheKey {
+                base_dir: base_dir_str.to_owned(),
+                location_prefix: location_prefix.to_owned(),
+                normalized_uri: normalized_uri.to_owned(),
+                is_alias,
+                disable_symlinks: cfg.disable_symlinks.clone(),
+                index: cfg.index.clone(),
+            };
+            if let Some(cache) = params.static_cache
+                && let Some(asset) = cache.get(&key, Instant::now())
+            {
+                return Self::serve_cached_asset(session, &asset, is_head, params, resolve_var)
+                    .await;
+            }
+            Some(key)
+        } else {
+            None
+        };
 
         // Evaluate `try_files` if configured.
         if !cfg.try_files.is_empty()
@@ -1127,17 +1294,21 @@ impl StaticFileHandler {
             return Ok(StaticOutcome::InternalRedirect(scratch));
         }
 
-        let target_path = match resolve_contained_path(
+        // Fast single-hop `spawn_blocking` miss path: resolves canonical path containment,
+        // `disable_symlinks`, directory `index`, metadata, and small file read (`<= 256 KiB`) in 1 hop.
+        let resolved_bundle = resolve_and_read_single_hop(
             base_dir_str,
             location_prefix,
             normalized_uri,
             is_alias,
             &cfg.disable_symlinks,
+            &cfg.index,
+            !has_range,
         )
-        .await
-        {
-            ContainedPathResolution::Resolved(p) => p,
-            ContainedPathResolution::Forbidden => {
+        .await;
+
+        match resolved_bundle {
+            SingleHopStaticResult::Forbidden => {
                 let sent = LocalResponseWriter::write_sanitized_error(
                     session,
                     403,
@@ -1146,12 +1317,12 @@ impl StaticFileHandler {
                     resolve_var,
                 )
                 .await?;
-                return Ok(StaticOutcome::Served {
+                Ok(StaticOutcome::Served {
                     status: 403,
                     bytes_sent: sent,
-                });
+                })
             }
-            ContainedPathResolution::NotFound => {
+            SingleHopStaticResult::NotFound => {
                 let sent = LocalResponseWriter::write_sanitized_error(
                     session,
                     404,
@@ -1160,22 +1331,213 @@ impl StaticFileHandler {
                     resolve_var,
                 )
                 .await?;
-                return Ok(StaticOutcome::Served {
+                Ok(StaticOutcome::Served {
                     status: 404,
                     bytes_sent: sent,
-                });
+                })
             }
-        };
+            SingleHopStaticResult::InternalRedirect(redir) => {
+                Ok(StaticOutcome::InternalRedirect(redir))
+            }
+            SingleHopStaticResult::DirWithoutIndex {
+                dir_path,
+                saw_forbidden_index,
+            } => {
+                if cfg.autoindex && !saw_forbidden_index {
+                    return Self::serve_autoindex(
+                        session,
+                        &dir_path,
+                        params.normalized_uri,
+                        is_head,
+                        policy,
+                        resolve_var,
+                    )
+                    .await;
+                }
+                let sent = LocalResponseWriter::write_sanitized_error(
+                    session,
+                    403,
+                    is_head,
+                    policy,
+                    resolve_var,
+                )
+                .await?;
+                Ok(StaticOutcome::Served {
+                    status: 403,
+                    bytes_sent: sent,
+                })
+            }
+            SingleHopStaticResult::File {
+                path,
+                meta,
+                small_bytes: Some(raw_vec),
+            } => {
+                let file_len = meta.len();
+                let mtime = meta.modified().unwrap_or(UNIX_EPOCH);
+                let mtime_secs = mtime
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or(Duration::ZERO)
+                    .as_secs();
+                let etag_str = format!("\"{mtime_secs:x}-{file_len:x}\"");
+                let etag_hv = HeaderValue::from_str(&etag_str).ok();
+                let last_modified_hv =
+                    format_http_date(mtime).and_then(|s| HeaderValue::from_str(&s).ok());
+                let content_type =
+                    detect_mime_type(&path, params.mime_types, params.default_type).to_owned();
+                let raw_bytes = Bytes::from(raw_vec);
 
-        Self::serve_resolved_path(
-            session,
-            base_dir_str,
-            &target_path,
-            is_head,
-            params,
-            resolve_var,
-        )
-        .await
+                let comp_cfg = &params.policy.compression;
+                let base_mime = content_type.split(';').next().unwrap_or("").trim();
+                let gzip_body = if comp_cfg.gzip
+                    && raw_bytes.len() >= comp_cfg.gzip_min_length
+                    && mime_matches_gzip_types(base_mime, &comp_cfg.gzip_types)
+                {
+                    compress_full_body(ContentEncoding::Gzip, comp_cfg.gzip_comp_level, &raw_bytes)
+                        .map(|gz| (comp_cfg.gzip_comp_level, gz))
+                } else {
+                    None
+                };
+
+                let total_bytes =
+                    raw_bytes.len() + gzip_body.as_ref().map_or(0, |(_, gz)| gz.len());
+                let asset = CachedStaticAsset {
+                    body: raw_bytes,
+                    gzip_body,
+                    etag_str,
+                    etag_hv,
+                    last_modified_hv,
+                    content_type,
+                    inserted_at: Instant::now(),
+                    total_bytes,
+                };
+                if let (Some(cache), Some(key)) = (params.static_cache, cache_key) {
+                    cache.insert(key, asset.clone());
+                }
+                Self::serve_cached_asset(session, &asset, is_head, params, resolve_var).await
+            }
+            SingleHopStaticResult::File {
+                path,
+                meta,
+                small_bytes: None,
+            } => Self::serve_file(session, &path, &meta, is_head, params, resolve_var).await,
+        }
+    }
+
+    async fn serve_cached_asset<'a, F>(
+        session: &mut Session,
+        asset: &CachedStaticAsset,
+        is_head: bool,
+        params: &StaticServeParams<'a>,
+        resolve_var: &F,
+    ) -> PingoraResult<StaticOutcome>
+    where
+        F: Fn(&str) -> Option<Cow<'a, str>>,
+    {
+        let emit_etag = params.cfg.etag.unwrap_or(true);
+        let policy = params.policy;
+
+        if emit_etag
+            && let Some(inm) = session
+                .req_header()
+                .headers
+                .get(header::IF_NONE_MATCH)
+                .and_then(|v| v.to_str().ok())
+            && etag_matches(inm, &asset.etag_str)
+        {
+            let mut hdrs = Vec::with_capacity(2);
+            if let Some(ref hv) = asset.etag_hv {
+                hdrs.push((header::ETAG, hv.clone()));
+            }
+            if let Some(ref hv) = asset.last_modified_hv {
+                hdrs.push((header::LAST_MODIFIED, hv.clone()));
+            }
+            LocalResponseWriter::write_buffered(
+                session,
+                304,
+                None,
+                &hdrs,
+                Bytes::new(),
+                policy,
+                resolve_var,
+            )
+            .await?;
+            return Ok(StaticOutcome::Served {
+                status: 304,
+                bytes_sent: 0,
+            });
+        }
+
+        let mut resp = ResponseHeader::build(200, Some(8)).or_err(
+            ErrorType::InternalError,
+            "failed to build cached static ResponseHeader",
+        )?;
+        let _ = resp.insert_header(header::CONTENT_TYPE, asset.content_type.as_str());
+        let _ = resp.insert_header(header::ACCEPT_RANGES, ACCEPT_RANGES_BYTES.clone());
+        if emit_etag && let Some(ref hv) = asset.etag_hv {
+            let _ = resp.insert_header(header::ETAG, hv.clone());
+        }
+        if let Some(ref hv) = asset.last_modified_hv {
+            let _ = resp.insert_header(header::LAST_MODIFIED, hv.clone());
+        }
+
+        let mut scratch = String::new();
+        policy.apply_headers(&mut resp, None, &mut scratch, resolve_var);
+
+        let mut final_body = asset.body.clone();
+        let comp_cfg = &policy.compression;
+        if !is_head
+            && !final_body.is_empty()
+            && (comp_cfg.gzip || comp_cfg.brotli || comp_cfg.zstd)
+            && final_body.len() >= comp_cfg.gzip_min_length
+        {
+            let accept_enc = session
+                .req_header()
+                .headers
+                .get(header::ACCEPT_ENCODING)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned);
+            if let Some(enc) = policy.negotiate_compression(
+                &mut resp,
+                accept_enc.as_deref(),
+                Some(final_body.len()),
+            ) {
+                if enc == ContentEncoding::Gzip
+                    && let Some((cached_lvl, ref gz)) = asset.gzip_body
+                    && cached_lvl == comp_cfg.gzip_comp_level
+                {
+                    final_body = gz.clone();
+                } else if let Some(compressed) =
+                    compress_full_body(enc, comp_cfg.gzip_comp_level, &final_body)
+                {
+                    final_body = compressed;
+                }
+            }
+        }
+
+        let _ = resp.set_content_length(final_body.len());
+        let no_body = is_head || final_body.is_empty();
+        session
+            .write_response_header(Box::new(resp), no_body)
+            .await?;
+
+        if no_body {
+            if !is_head {
+                session
+                    .write_response_body(Some(Bytes::new()), true)
+                    .await?;
+            }
+            return Ok(StaticOutcome::Served {
+                status: 200,
+                bytes_sent: 0,
+            });
+        }
+
+        let len = final_body.len();
+        session.write_response_body(Some(final_body), true).await?;
+        Ok(StaticOutcome::Served {
+            status: 200,
+            bytes_sent: len,
+        })
     }
 
     async fn serve_resolved_path<'a, F>(
@@ -1438,28 +1800,24 @@ impl StaticFileHandler {
 
         let mut remaining = send_len;
         let mut total_sent = 0_usize;
-        let mut buf = BytesMut::with_capacity(64 * 1024);
 
         while remaining > 0 {
-            buf.clear();
             let to_read = usize::try_from(remaining.min(64 * 1024)).unwrap_or(64 * 1024);
-            let mut take_slice = vec![0_u8; to_read];
+            let mut chunk = vec![0_u8; to_read];
             let n = file
-                .read(&mut take_slice)
+                .read(&mut chunk)
                 .await
                 .or_err(ErrorType::InternalError, "failed reading static file chunk")?;
             if n == 0 {
                 break;
             }
+            chunk.truncate(n);
             remaining = remaining.saturating_sub(n as u64);
-            if let Some(read_bytes) = take_slice.get(..n) {
-                buf.extend_from_slice(read_bytes);
-            }
             let eos = remaining == 0;
             total_sent += LocalResponseWriter::write_stream_chunk(
                 session,
                 &mut compressor,
-                buf.clone().freeze(),
+                Bytes::from(chunk),
                 eos,
             )
             .await?;
@@ -1663,6 +2021,128 @@ fn verify_walk_and_containment_sync(
     } else {
         ContainedPathResolution::Forbidden
     }
+}
+
+enum SingleHopStaticResult {
+    File {
+        path: PathBuf,
+        meta: std::fs::Metadata,
+        small_bytes: Option<Vec<u8>>,
+    },
+    DirWithoutIndex {
+        dir_path: PathBuf,
+        saw_forbidden_index: bool,
+    },
+    InternalRedirect(String),
+    NotFound,
+    Forbidden,
+}
+
+async fn resolve_and_read_single_hop(
+    base_dir: &str,
+    location_prefix: &str,
+    normalized_uri: &str,
+    is_alias: bool,
+    disable_symlinks: &DisableSymlinks,
+    indexes: &[String],
+    allow_small_read: bool,
+) -> SingleHopStaticResult {
+    let rel_raw = if is_alias {
+        normalized_uri
+            .strip_prefix(location_prefix)
+            .unwrap_or(normalized_uri)
+    } else {
+        normalized_uri
+    };
+    let rel_trimmed = rel_raw.trim_start_matches('/');
+    let rel_path_check = Path::new(rel_trimmed);
+    for comp in rel_path_check.components() {
+        if !matches!(comp, Component::Normal(_) | Component::CurDir) {
+            return SingleHopStaticResult::Forbidden;
+        }
+    }
+
+    let base_owned = PathBuf::from(base_dir);
+    let rel_owned = PathBuf::from(rel_trimmed);
+    let policy = disable_symlinks.clone();
+    let idx_list: Vec<String> = if indexes.is_empty() {
+        vec![String::from("index.html")]
+    } else {
+        indexes.to_vec()
+    };
+
+    tokio::task::spawn_blocking(move || {
+        let resolved =
+            match verify_walk_and_containment_sync(&base_owned, &base_owned, &rel_owned, &policy) {
+                ContainedPathResolution::Resolved(p) => p,
+                ContainedPathResolution::Forbidden => return SingleHopStaticResult::Forbidden,
+                ContainedPathResolution::NotFound => return SingleHopStaticResult::NotFound,
+            };
+
+        let Ok(meta) = std::fs::metadata(&resolved) else {
+            return SingleHopStaticResult::NotFound;
+        };
+
+        let (file_path, file_meta) = if meta.is_dir() {
+            let mut saw_forbidden = false;
+            let mut chosen: Option<(PathBuf, std::fs::Metadata)> = None;
+            for idx_name in &idx_list {
+                if idx_name.starts_with('/') {
+                    return SingleHopStaticResult::InternalRedirect(idx_name.clone());
+                }
+                if idx_name.contains("..") || idx_name.contains('\\') || idx_name.contains('\0') {
+                    saw_forbidden = true;
+                    continue;
+                }
+                let idx_rel = Path::new(idx_name);
+                if idx_rel
+                    .components()
+                    .any(|c| !matches!(c, Component::Normal(_) | Component::CurDir))
+                {
+                    saw_forbidden = true;
+                    continue;
+                }
+                match verify_walk_and_containment_sync(&base_owned, &resolved, idx_rel, &policy) {
+                    ContainedPathResolution::Resolved(canon_idx) => {
+                        if let Ok(m) = std::fs::metadata(&canon_idx)
+                            && m.is_file()
+                        {
+                            chosen = Some((canon_idx, m));
+                            break;
+                        }
+                    }
+                    ContainedPathResolution::Forbidden => saw_forbidden = true,
+                    ContainedPathResolution::NotFound => {}
+                }
+            }
+            match chosen {
+                Some(pair) => pair,
+                None => {
+                    return SingleHopStaticResult::DirWithoutIndex {
+                        dir_path: resolved,
+                        saw_forbidden_index: saw_forbidden,
+                    };
+                }
+            }
+        } else {
+            (resolved, meta)
+        };
+
+        let small_bytes =
+            if allow_small_read && file_meta.len() <= STATIC_CACHE_MAX_FILE_BYTES as u64 {
+                std::fs::read(&file_path).ok()
+            } else {
+                None
+            };
+
+        SingleHopStaticResult::File {
+            path: file_path,
+            meta: file_meta,
+            small_bytes,
+        }
+    })
+    .await
+    .unwrap_or(SingleHopStaticResult::NotFound)
 }
 
 /// Resolves `normalized_uri` against `base_dir` (`root` or `alias`) on `spawn_blocking`, enforcing

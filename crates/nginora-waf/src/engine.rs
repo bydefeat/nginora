@@ -243,6 +243,17 @@ impl ScopedWafPolicy {
     pub const fn mode(&self) -> WafMode {
         self.config.mode
     }
+
+    /// Returns `true` if Stage 2 can safely skip all ACL, `limit_except`, `limit_conn`,
+    /// `limit_req`, and CRS/challenge evaluation for this scope.
+    #[must_use]
+    pub fn is_stage2_noop(&self) -> bool {
+        matches!(self.config.mode, WafMode::Off)
+            && self.acl.is_empty()
+            && self.limit_except.is_none()
+            && self.limit_reqs.is_empty()
+            && self.limit_conns.is_empty()
+    }
 }
 
 /// Precompiled WAF policies for a `server {}` block and its pre-order DFS flattened `location {}`

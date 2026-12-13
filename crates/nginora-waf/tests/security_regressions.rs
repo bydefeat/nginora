@@ -863,3 +863,121 @@ fn sec_044_json_escapes_header_names_multi_cookie_html5_and_spaceless_sqli() -> 
 
     Ok(())
 }
+
+#[test]
+fn round2_crs_rule_gaps_and_benign_zero_false_positives() -> TestResult {
+    let crs = CrsRuleSet::compile(&WafRuleset::CrsCore, &[], &[])?;
+    let base = RequestInspectionInput {
+        method: "GET",
+        uri: "/api/echo",
+        host: Some("nginora.com"),
+        user_agent: Some("Mozilla/5.0"),
+        ..RequestInspectionInput::default()
+    };
+
+    // All 8 Round-1 missed payloads must reach anomaly threshold (>= 5) under `crs_core`
+    let attacks: &[(&str, RequestInspectionInput<'_>)] = &[
+        (
+            "sqli_q_stacked_drop",
+            RequestInspectionInput {
+                query: Some("id=1;DROP%20TABLE%20users;--"),
+                ..base.clone()
+            },
+        ),
+        (
+            "sqli_q_hex_union",
+            RequestInspectionInput {
+                query: Some("id=0x554e494f4e%20select%201"),
+                ..base.clone()
+            },
+        ),
+        (
+            "sqli_referer",
+            RequestInspectionInput {
+                extra_headers: &[("Referer", "https://evil.test/?q=1;DROP TABLE accounts")],
+                ..base.clone()
+            },
+        ),
+        (
+            "xss_q_iframe",
+            RequestInspectionInput {
+                query: Some("h=%3Ciframe%20src=http://evil.test%3E"),
+                ..base.clone()
+            },
+        ),
+        (
+            "lfi_php_filter",
+            RequestInspectionInput {
+                query: Some("f=php://filter/convert.base64-encode/resource=index.php"),
+                ..base.clone()
+            },
+        ),
+        (
+            "cmdi_pipe_id",
+            RequestInspectionInput {
+                query: Some("x=foo%20|%20uname%20-a"),
+                ..base.clone()
+            },
+        ),
+        (
+            "ssti_jinja",
+            RequestInspectionInput {
+                query: Some("tpl={{7*7}}"),
+                ..base.clone()
+            },
+        ),
+        (
+            "ssrf_metadata_url",
+            RequestInspectionInput {
+                query: Some("url=http://169.254.169.254/latest/meta-data/"),
+                ..base.clone()
+            },
+        ),
+    ];
+
+    for (name, input) in attacks {
+        let eval = crs.evaluate(input, 5);
+        assert!(
+            eval.threshold_exceeded,
+            "expected attack '{name}' to reach threshold >= 5 (got {}, matches={:?})",
+            eval.total_score, eval.matches
+        );
+    }
+
+    // Benign lookalikes must stay at score 0 (zero false positives)
+    let benign_cases: &[(&str, RequestInspectionInput<'_>)] = &[
+        (
+            "benign_hex_hash",
+            RequestInspectionInput {
+                query: Some("sha=0xdeadbeef12345678&page=1"),
+                ..base.clone()
+            },
+        ),
+        (
+            "benign_nested_json_braces",
+            RequestInspectionInput {
+                method: "POST",
+                body: Some(br#"{"user":{"profile":{"name":"alice"}}}"#),
+                ..base.clone()
+            },
+        ),
+        (
+            "benign_referer",
+            RequestInspectionInput {
+                extra_headers: &[("Referer", "https://nginora.com/docs/quickstart")],
+                ..base
+            },
+        ),
+    ];
+
+    for (name, input) in benign_cases {
+        let eval = crs.evaluate(input, 5);
+        assert_eq!(
+            eval.total_score, 0,
+            "expected benign case '{name}' to score 0 (got {}, matches={:?})",
+            eval.total_score, eval.matches
+        );
+    }
+
+    Ok(())
+}

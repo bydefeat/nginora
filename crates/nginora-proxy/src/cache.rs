@@ -133,12 +133,11 @@ impl CacheZoneRuntime {
     /// Current per-key invalidation epoch for `raw_key` (`0` if never individually purged in this generation).
     #[must_use]
     pub fn key_epoch(&self, raw_key: &str) -> u64 {
-        self.key_index
-            .load()
-            .key_epochs
-            .get(raw_key)
-            .copied()
-            .unwrap_or(0)
+        let guard = self.key_index.load();
+        if guard.key_epochs.is_empty() {
+            return 0;
+        }
+        guard.key_epochs.get(raw_key).copied().unwrap_or(0)
     }
 
     /// Returns `true` if `raw_key` was purged in the current generation and has not yet been re-admitted.
