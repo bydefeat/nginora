@@ -1,10 +1,12 @@
-//! Control Plane mutation coordinator, `MutationQueue`, overlay merge, compact IR rollback
-//! ring buffer, non-blocking `SnapshotCompiler` offloading, and `RuntimeHooks` integration trait.
+//! Control Plane mutation coordinator, single-flight `MutationQueue` (shared between Admin API
+//! and `SIGHUP`/`SIGUSR2` `SignalOrchestrator`), deterministic `RuntimeOverlay` merge, compact IR
+//! rollback ring buffer, non-blocking `SnapshotCompiler` offloading, and `RuntimeHooks` trait.
 
 use std::collections::{BTreeMap, VecDeque};
+use std::fmt::Write as _;
 use std::fs::OpenOptions;
 use std::io::Write;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -12,9 +14,9 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use arc_swap::ArcSwap;
 use ipnet::IpNet;
 use nginora_config::{
-    AdminApiConfig, CompileOutput, ConfigDiff, DynamicUpstreamServer, IpBanEntry, LbAlgorithm,
-    LocationModifier, NginoraConfig, ReloadTier, RuntimeOverlay, ServerOverrideState,
-    UpstreamConfig, UpstreamServerConfig, UpstreamServerOverride, WafConfig, WafMode, WafRuleset,
+    AdminApiConfig, CompileOptions, CompileOutput, ConfigDiff, DynamicUpstreamServer, IpBanEntry,
+    LbAlgorithm, LocationModifier, NginoraConfig, ReloadTier, RuntimeOverlay, ServerOverrideState,
+    Severity, UpstreamConfig, UpstreamServerOverride, WafMode, WafRuleset,
 };
 use nginora_proxy::{CertSource, CompiledCert, RuntimeSnapshot, SnapshotCompiler};
 use nginora_router::{HostMatchTier, LocationMatchTier};
@@ -58,8 +60,20 @@ impl Default for PeerRuntimeInfo {
 }
 
 /// Integration contract decoupling `nginora-admin` from concrete Data Plane / ACME / Telemetry
-/// runtime implementations while supporting zero-blocking snapshot compilation.
+/// runtime implementations while supporting zero-blocking snapshot compilation and CLI flag parity.
 pub trait RuntimeHooks: Send + Sync + 'static {
+    /// Loads and validates the on-disk `.conf` file at `path` (`POST /v1/config/reload` & `SIGHUP`).
+    ///
+    /// Always invoked inside `tokio::task::spawn_blocking`. `nginora-cli` overrides this method so
+    /// CLI `-p` prefix paths, `-g` global directives, and `--strict` warning promotion apply
+    /// identically across `SIGHUP` and Admin API disk reloads (`NGN-SEC-042`).
+    fn validate_disk_config(&self, path: &Path) -> Result<CompileOutput, AdminError> {
+        nginora_config::validate_file(path).map_err(|diags| {
+            let items = diags.iter().map(DiagnosticItem::from).collect();
+            AdminError::validation("NGN-E0103", "disk configuration validation failed", items)
+        })
+    }
+
     /// Compiles a new immutable [`RuntimeSnapshot`] from the merged effective [`NginoraConfig`]
     /// and [`RuntimeOverlay`].
     ///
@@ -155,7 +169,7 @@ pub trait RuntimeHooks: Send + Sync + 'static {
 #[derive(Debug)]
 pub struct DefaultRuntimeHooks {
     compiler: SnapshotCompiler,
-    stub_certs: ArcSwap<Vec<CertSummary>>,
+    compile_options: Option<CompileOptions>,
 }
 
 impl Default for DefaultRuntimeHooks {
@@ -176,8 +190,16 @@ impl DefaultRuntimeHooks {
     pub fn with_compiler(compiler: SnapshotCompiler) -> Self {
         Self {
             compiler,
-            stub_certs: ArcSwap::from_pointee(Vec::new()),
+            compile_options: None,
         }
+    }
+
+    /// Configures [`CompileOptions`] (`-p` prefix, `-g` global directives, `--strict`) used by
+    /// [`RuntimeHooks::validate_disk_config`] (`NGN-SEC-042`).
+    #[must_use]
+    pub fn with_compile_options(mut self, options: CompileOptions) -> Self {
+        self.compile_options = Some(options);
+        self
     }
 
     /// Returns a reference to the underlying [`SnapshotCompiler`].
@@ -188,6 +210,29 @@ impl DefaultRuntimeHooks {
 }
 
 impl RuntimeHooks for DefaultRuntimeHooks {
+    fn validate_disk_config(&self, path: &Path) -> Result<CompileOutput, AdminError> {
+        match &self.compile_options {
+            Some(opts) => nginora_config::validate_file_with_options(path, opts)
+                .map(|report| report.output)
+                .map_err(|failure| {
+                    let items = failure
+                        .diagnostics
+                        .iter()
+                        .map(DiagnosticItem::from)
+                        .collect();
+                    AdminError::validation(
+                        "NGN-E0103",
+                        "disk configuration validation failed",
+                        items,
+                    )
+                }),
+            None => nginora_config::validate_file(path).map_err(|diags| {
+                let items = diags.iter().map(DiagnosticItem::from).collect();
+                AdminError::validation("NGN-E0103", "disk configuration validation failed", items)
+            }),
+        }
+    }
+
     fn compile_snapshot(
         &self,
         epoch: u64,
@@ -202,8 +247,7 @@ impl RuntimeHooks for DefaultRuntimeHooks {
 
     fn list_certs(&self) -> Vec<CertSummary> {
         let now_i64 = i64::try_from(now_unix_secs()).unwrap_or(0);
-        let mut out: Vec<CertSummary> = self
-            .compiler
+        self.compiler
             .cert_store
             .load()
             .summaries(now_i64)
@@ -219,56 +263,38 @@ impl RuntimeHooks for DefaultRuntimeHooks {
                 },
                 days_remaining: c.days_remaining,
             })
-            .collect();
-        out.extend(self.stub_certs.load().iter().cloned());
-        out
+            .collect()
     }
 
     fn upload_cert(&self, req: &CertUploadRequest) -> Result<CertSummary, AdminError> {
-        validate_pem_bundle(&req.fullchain_pem, req.privkey_pem.expose())?;
-
-        // Compile real X.509 PEM into `ArcSwap<CertStore>` when valid DER/ASN.1 PEM is supplied;
-        // fall back cleanly to lightweight metadata tracking for synthetic unit-test PEM stubs.
-        if let Ok(compiled) = CompiledCert::from_pem_bytes(
+        // NGN-SEC-037: Strictly compile X.509 PEM chain + private key, verifying public-key match
+        // (`KeyMismatch`) and RFC 9525 SAN/CN domain coverage (`DomainMismatch`) without any
+        // synthetic stub fallback.
+        let compiled = CompiledCert::from_pem_bytes(
             req.fullchain_pem.as_bytes(),
             req.privkey_pem.expose().as_bytes(),
             CertSource::Api,
             &req.domains,
             None,
-        ) {
-            let now_i64 = i64::try_from(now_unix_secs()).unwrap_or(0);
-            let proxy_summary = compiled.summary(now_i64);
-            let next_store = self
-                .compiler
-                .cert_store
-                .load()
-                .with_upserted_cert(Arc::new(compiled), false);
-            self.compiler.cert_store.store(Arc::new(next_store));
-            return Ok(CertSummary {
-                domains: proxy_summary.domains,
-                issuer: proxy_summary.issuer,
-                not_after: proxy_summary.not_after,
-                source: "api".to_owned(),
-                days_remaining: proxy_summary.days_remaining,
-            });
-        }
+        )
+        .map_err(|err| AdminError::validation("NGN-E0103", err.to_string(), Vec::new()))?;
 
-        let domains = if req.domains.is_empty() {
-            vec!["uploaded.local".to_owned()]
-        } else {
-            req.domains.clone()
-        };
-        let summary = CertSummary {
-            domains,
-            issuer: "Uploaded PEM".to_owned(),
-            not_after: "2030-01-01T00:00:00Z".to_owned(),
+        let now_i64 = i64::try_from(now_unix_secs()).unwrap_or(0);
+        let proxy_summary = compiled.summary(now_i64);
+        let next_store = self
+            .compiler
+            .cert_store
+            .load()
+            .with_upserted_cert(Arc::new(compiled), false);
+        self.compiler.cert_store.store(Arc::new(next_store));
+
+        Ok(CertSummary {
+            domains: proxy_summary.domains,
+            issuer: proxy_summary.issuer,
+            not_after: proxy_summary.not_after,
             source: "api".to_owned(),
-            days_remaining: 365,
-        };
-        let mut next = (**self.stub_certs.load()).clone();
-        next.push(summary.clone());
-        self.stub_certs.store(Arc::new(next));
-        Ok(summary)
+            days_remaining: proxy_summary.days_remaining,
+        })
     }
 
     fn trigger_acme_renew(
@@ -339,10 +365,15 @@ struct ControlPlaneState {
     overlay: RuntimeOverlay,
     ban_created_at: BTreeMap<String, String>,
     rollback_history: VecDeque<RollbackEntry>,
+    overlay_loaded_from_disk: bool,
 }
 
 /// Shared Control Plane coordinator owning the serialized `MutationQueue`, rollback ring buffer,
 /// RBAC policy, tamper-evident audit log, and lock-free `Arc<ArcSwap<RuntimeSnapshot>>`.
+///
+/// Designed to be shared directly between [`crate::AdminServer`] and `nginora-cli`'s
+/// `SignalOrchestrator` so `SIGHUP`, `SIGUSR2`, and `/v1/*` Admin API mutations operate on a
+/// single unified Control Plane state (`NGN-SEC-015`).
 #[derive(Clone)]
 pub struct ControlPlaneCoordinator {
     snapshot: Arc<ArcSwap<RuntimeSnapshot>>,
@@ -386,7 +417,10 @@ impl ControlPlaneCoordinator {
             Arc::new(DefaultRuntimeHooks::with_compiler(compiler)),
         )
     }
-    /// Creates a new [`ControlPlaneCoordinator`] with custom [`RuntimeHooks`] (for `nginora-proxy`).
+
+    /// Creates a new [`ControlPlaneCoordinator`] with custom [`RuntimeHooks`] (zero synchronous
+    /// disk I/O in constructor; `overlay_state_file` is loaded lazily via `spawn_blocking` on
+    /// first async access per `NGN-SEC-075`).
     #[must_use]
     pub fn with_hooks(
         snapshot: Arc<ArcSwap<RuntimeSnapshot>>,
@@ -394,23 +428,32 @@ impl ControlPlaneCoordinator {
         config_path: Option<PathBuf>,
         hooks: Arc<dyn RuntimeHooks>,
     ) -> Self {
+        let initial_overlay = snapshot.load().overlay.as_ref().clone();
+        Self::with_hooks_and_overlay(snapshot, admin_config, config_path, initial_overlay, hooks)
+    }
+
+    /// Creates a new [`ControlPlaneCoordinator`] seeded with an explicit `initial_overlay`
+    /// (such as a Tier-2 upgrade handoff overlay) and custom [`RuntimeHooks`] (`NGN-SEC-015`).
+    #[must_use]
+    pub fn with_hooks_and_overlay(
+        snapshot: Arc<ArcSwap<RuntimeSnapshot>>,
+        admin_config: AdminApiConfig,
+        config_path: Option<PathBuf>,
+        initial_overlay: RuntimeOverlay,
+        hooks: Arc<dyn RuntimeHooks>,
+    ) -> Self {
         let initial = snapshot.load_full();
         let auth = AuthConfig::from_admin_config(&admin_config);
         let audit_path = admin_config.audit_log.as_ref().map(PathBuf::from);
         let audit = AuditLog::new(audit_path);
-
-        let initial_overlay = admin_config
-            .overlay_state_file
-            .as_ref()
-            .and_then(|p| std::fs::read_to_string(p).ok())
-            .and_then(|raw| serde_json::from_str::<RuntimeOverlay>(&raw).ok())
-            .unwrap_or_default();
+        let overlay_loaded_from_disk = admin_config.overlay_state_file.is_none();
 
         let state = ControlPlaneState {
             base_config: Arc::clone(&initial.config),
             overlay: initial_overlay,
             ban_created_at: BTreeMap::new(),
             rollback_history: VecDeque::with_capacity(admin_config.rollback_history_size.max(1)),
+            overlay_loaded_from_disk,
         };
 
         Self {
@@ -450,10 +493,80 @@ impl ControlPlaneCoordinator {
         &self.admin_config
     }
 
+    /// Returns a clone of the shared lock-free [`ArcSwap<RuntimeSnapshot>`] handle (`NGN-SEC-015`).
+    #[must_use]
+    pub fn snapshot_handle(&self) -> Arc<ArcSwap<RuntimeSnapshot>> {
+        Arc::clone(&self.snapshot)
+    }
+
     /// Loads the active [`RuntimeSnapshot`] atomically (lock-free).
     #[must_use]
     pub fn current_snapshot(&self) -> Arc<RuntimeSnapshot> {
         self.snapshot.load_full()
+    }
+
+    /// Returns the current validated base [`NginoraConfig`] (prior to overlay merge) under the
+    /// unified Control Plane lock (`NGN-SEC-015`).
+    pub async fn current_base_config(&self) -> Arc<NginoraConfig> {
+        let mut state = self.mutation_queue.lock().await;
+        self.ensure_overlay_loaded_locked(&mut state).await;
+        Arc::clone(&state.base_config)
+    }
+
+    /// Returns a clone of the active [`RuntimeOverlay`] under the unified Control Plane lock
+    /// (`NGN-SEC-015`).
+    pub async fn current_overlay(&self) -> RuntimeOverlay {
+        let mut state = self.mutation_queue.lock().await;
+        self.ensure_overlay_loaded_locked(&mut state).await;
+        state.overlay.clone()
+    }
+
+    /// Executes a `SIGHUP` disk configuration reload through the single unified `MutationQueue`,
+    /// preserving active Admin API WAF bans, emergency mode overrides, and upstream states
+    /// (`NGN-SEC-015`, `NGN-SEC-042`).
+    pub async fn reload_from_disk_signal(
+        &self,
+    ) -> Result<(ReloadResponse, ConfigDiff), AdminError> {
+        let actor = ActorIdentity::local_signal("SIGHUP");
+        self.reload_from_disk_with_actor(&actor, false).await
+    }
+
+    /// Validates the on-disk configuration for a `SIGUSR2` Tier-2 graceful upgrade while holding
+    /// the unified `MutationQueue`, returning `(new_base_config, active_overlay, diff)` atomically
+    /// so zero WAF bans or server drains are lost across upgrades (`NGN-SEC-015`).
+    pub async fn prepare_tier2_upgrade(
+        &self,
+    ) -> Result<(NginoraConfig, RuntimeOverlay, ConfigDiff), AdminError> {
+        let mut state = self.mutation_queue.lock().await;
+        self.ensure_overlay_loaded_locked(&mut state).await;
+
+        let candidate = match self.config_path.clone() {
+            Some(path) => {
+                let hooks = Arc::clone(&self.hooks);
+                tokio::task::spawn_blocking(move || hooks.validate_disk_config(&path))
+                    .await
+                    .map_err(|err| {
+                        AdminError::internal(format!("upgrade validator panicked: {err}"))
+                    })??
+                    .config
+            }
+            None => (*state.base_config).clone(),
+        };
+
+        let now = now_unix_secs();
+        let mut active_overlay = state.overlay.clone();
+        active_overlay.prune_expired(now);
+        let diff = ConfigDiff::classify(&state.base_config, &candidate);
+        Ok((candidate, active_overlay, diff))
+    }
+
+    /// Rolls back to a prior epoch from a local signal/lifecycle caller (`NGN-SEC-015`).
+    pub async fn rollback_signal(
+        &self,
+        target_epoch: Option<u64>,
+    ) -> Result<ReloadResponse, AdminError> {
+        let actor = ActorIdentity::local_signal("ROLLBACK");
+        self.rollback_config(&actor, None, target_epoch).await
     }
 
     /// Returns process uptime in whole seconds.
@@ -464,8 +577,9 @@ impl ControlPlaneCoordinator {
 
     /// Builds `GET /v1/status` payload.
     pub async fn status(&self) -> StatusResponse {
+        let mut state = self.mutation_queue.lock().await;
+        self.ensure_overlay_loaded_locked(&mut state).await;
         let snap = self.current_snapshot();
-        let state = self.mutation_queue.lock().await;
         let now = now_unix_secs();
 
         let mut listeners: Vec<String> = snap
@@ -517,8 +631,9 @@ impl ControlPlaneCoordinator {
     pub async fn config_views(
         &self,
     ) -> (u64, Arc<NginoraConfig>, RuntimeOverlay, Arc<NginoraConfig>) {
+        let mut state = self.mutation_queue.lock().await;
+        self.ensure_overlay_loaded_locked(&mut state).await;
         let snap = self.current_snapshot();
-        let state = self.mutation_queue.lock().await;
         (
             snap.epoch,
             Arc::clone(&state.base_config),
@@ -534,7 +649,8 @@ impl ControlPlaneCoordinator {
         is_json: bool,
     ) -> Result<ValidationResponse, AdminError> {
         let active_base = {
-            let state = self.mutation_queue.lock().await;
+            let mut state = self.mutation_queue.lock().await;
+            self.ensure_overlay_loaded_locked(&mut state).await;
             Arc::clone(&state.base_config)
         };
 
@@ -572,11 +688,12 @@ impl ControlPlaneCoordinator {
         body: String,
         is_json: bool,
     ) -> Result<ConfigDiffResponse, AdminError> {
-        let snap = self.current_snapshot();
         let active_base = {
-            let state = self.mutation_queue.lock().await;
+            let mut state = self.mutation_queue.lock().await;
+            self.ensure_overlay_loaded_locked(&mut state).await;
             Arc::clone(&state.base_config)
         };
+        let snap = self.current_snapshot();
 
         let parsed = tokio::task::spawn_blocking(move || parse_candidate(&body, is_json))
             .await
@@ -608,6 +725,7 @@ impl ControlPlaneCoordinator {
     ) -> Result<ReloadResponse, AdminError> {
         let start = Instant::now();
         let mut state = self.mutation_queue.lock().await;
+        self.ensure_overlay_loaded_locked(&mut state).await;
         let current = self.current_snapshot();
         let prev_epoch = current.epoch;
 
@@ -672,26 +790,21 @@ impl ControlPlaneCoordinator {
             }
             None => match self.config_path.clone() {
                 Some(path) => {
+                    let hooks = Arc::clone(&self.hooks);
                     let loaded =
-                        tokio::task::spawn_blocking(move || nginora_config::validate_file(&path))
+                        tokio::task::spawn_blocking(move || hooks.validate_disk_config(&path))
                             .await
                             .map_err(|err| {
                                 AdminError::internal(format!("reload worker failed: {err}"))
                             })?;
                     match loaded {
                         Ok(out) => out.config,
-                        Err(diags) => {
-                            let items = diags.iter().map(DiagnosticItem::from).collect();
-                            let err = AdminError::validation(
-                                "NGN-E0103",
-                                "disk configuration validation failed",
-                                items,
-                            );
+                        Err(err) => {
                             self.record_audit_best_effort(AuditRecordInput {
                                 actor: actor.clone(),
                                 method: "POST".to_owned(),
                                 path: "/v1/config/reload".to_owned(),
-                                status: 422,
+                                status: err.status_code().as_u16(),
                                 prev_epoch,
                                 new_epoch: prev_epoch,
                                 summary:
@@ -771,6 +884,109 @@ impl ControlPlaneCoordinator {
         })
     }
 
+    async fn reload_from_disk_with_actor(
+        &self,
+        actor: &ActorIdentity,
+        reset_overlay: bool,
+    ) -> Result<(ReloadResponse, ConfigDiff), AdminError> {
+        let start = Instant::now();
+        let mut state = self.mutation_queue.lock().await;
+        self.ensure_overlay_loaded_locked(&mut state).await;
+        let current = self.current_snapshot();
+        let prev_epoch = current.epoch;
+
+        let candidate_config = match self.config_path.clone() {
+            Some(path) => {
+                let hooks = Arc::clone(&self.hooks);
+                let loaded = tokio::task::spawn_blocking(move || hooks.validate_disk_config(&path))
+                    .await
+                    .map_err(|err| AdminError::internal(format!("reload worker failed: {err}")))?;
+                match loaded {
+                    Ok(out) => out.config,
+                    Err(err) => {
+                        self.record_audit_best_effort(AuditRecordInput {
+                            actor: actor.clone(),
+                            method: "SIGNAL".to_owned(),
+                            path: "/signal/reload".to_owned(),
+                            status: err.status_code().as_u16(),
+                            prev_epoch,
+                            new_epoch: prev_epoch,
+                            summary:
+                                "Signal disk reload failed validation (active snapshot untouched)"
+                                    .to_owned(),
+                        })
+                        .await;
+                        return Err(err);
+                    }
+                }
+            }
+            None => (*state.base_config).clone(),
+        };
+
+        let diff = ConfigDiff::classify(&state.base_config, &candidate_config);
+        if diff.tier == ReloadTier::Tier2Upgrade {
+            let reason = diff.tier2_reasons.join("; ");
+            let err = AdminError::validation(
+                "NGN-E0401",
+                format!("Tier-2 upgrade required ({reason}); soft reload aborted"),
+                Vec::new(),
+            );
+            self.record_audit_best_effort(AuditRecordInput {
+                actor: actor.clone(),
+                method: "SIGNAL".to_owned(),
+                path: "/signal/reload".to_owned(),
+                status: 422,
+                prev_epoch,
+                new_epoch: prev_epoch,
+                summary: format!("Signal reload aborted: Tier-2 upgrade required ({reason})"),
+            })
+            .await;
+            return Err(err);
+        }
+
+        let new_overlay = if reset_overlay {
+            RuntimeOverlay::default()
+        } else {
+            state.overlay.clone()
+        };
+        let new_ban_created = if reset_overlay {
+            BTreeMap::new()
+        } else {
+            state.ban_created_at.clone()
+        };
+
+        let new_epoch = self
+            .commit_locked(
+                &mut state,
+                &current,
+                Arc::new(candidate_config),
+                new_overlay,
+                new_ban_created,
+            )
+            .await?;
+
+        let duration_ms = start.elapsed().as_secs_f64() * 1000.0;
+        self.record_audit_best_effort(AuditRecordInput {
+            actor: actor.clone(),
+            method: "SIGNAL".to_owned(),
+            path: "/signal/reload".to_owned(),
+            status: 200,
+            prev_epoch,
+            new_epoch,
+            summary: "Reloaded disk configuration via POSIX SIGHUP (overlay preserved)".to_owned(),
+        })
+        .await;
+
+        Ok((
+            ReloadResponse {
+                epoch: new_epoch,
+                tier: ReloadTier::Tier1Soft,
+                duration_ms,
+            },
+            diff,
+        ))
+    }
+
     /// Recompiles a prior compact IR entry from the rollback ring buffer and swaps atomically.
     pub async fn rollback_config(
         &self,
@@ -780,6 +996,7 @@ impl ControlPlaneCoordinator {
     ) -> Result<ReloadResponse, AdminError> {
         let start = Instant::now();
         let mut state = self.mutation_queue.lock().await;
+        self.ensure_overlay_loaded_locked(&mut state).await;
         let current = self.current_snapshot();
         let prev_epoch = current.epoch;
 
@@ -859,8 +1076,9 @@ impl ControlPlaneCoordinator {
 
     /// Lists all upstream clusters and effective server states (`GET /v1/upstreams`).
     pub async fn list_upstreams(&self) -> (u64, Vec<UpstreamSummary>) {
+        let mut state = self.mutation_queue.lock().await;
+        self.ensure_overlay_loaded_locked(&mut state).await;
         let snap = self.current_snapshot();
-        let state = self.mutation_queue.lock().await;
         let summaries = snap
             .config
             .http
@@ -898,8 +1116,9 @@ impl ControlPlaneCoordinator {
 
     /// Returns detailed status of a single upstream cluster (`GET /v1/upstreams/{name}`).
     pub async fn get_upstream(&self, name: &str) -> Result<UpstreamDetail, AdminError> {
+        let mut state = self.mutation_queue.lock().await;
+        self.ensure_overlay_loaded_locked(&mut state).await;
         let snap = self.current_snapshot();
-        let state = self.mutation_queue.lock().await;
         if let Some(&id) = snap.upstream_ids_by_name.get(name)
             && let Some(pool) = snap.upstream(id)
         {
@@ -953,6 +1172,7 @@ impl ControlPlaneCoordinator {
     ) -> Result<MutationAck, AdminError> {
         let path = format!("/v1/upstreams/{name}/servers");
         let mut state = self.mutation_queue.lock().await;
+        self.ensure_overlay_loaded_locked(&mut state).await;
         let current = self.current_snapshot();
         let prev_epoch = current.epoch;
 
@@ -970,12 +1190,9 @@ impl ControlPlaneCoordinator {
             return Err(err);
         }
 
-        if req.addr.trim().is_empty() || req.weight == 0 {
-            let err = AdminError::validation(
-                "NGN-E0103",
-                "server addr must be non-empty and weight must be >= 1",
-                Vec::new(),
-            );
+        // NGN-SEC-016: Strict peer address syntax check (blocks CR/LF/NUL/;/#/braces/quotes/spaces).
+        if req.weight == 0 {
+            let err = AdminError::validation("NGN-E0103", "server weight must be >= 1", Vec::new());
             self.record_audit_best_effort(AuditRecordInput {
                 actor: actor.clone(),
                 method: "POST".to_owned(),
@@ -983,7 +1200,42 @@ impl ControlPlaneCoordinator {
                 status: 422,
                 prev_epoch,
                 new_epoch: prev_epoch,
-                summary: format!("Rejected invalid server add on upstream '{name}'"),
+                summary: format!("Rejected weight=0 server add on upstream '{name}'"),
+            })
+            .await;
+            return Err(err);
+        }
+
+        if let Err(reason) = nginora_config::units::validate_upstream_peer_addr(&req.addr) {
+            let err = AdminError::validation("NGN-E0103", reason.clone(), Vec::new());
+            self.record_audit_best_effort(AuditRecordInput {
+                actor: actor.clone(),
+                method: "POST".to_owned(),
+                path,
+                status: 422,
+                prev_epoch,
+                new_epoch: prev_epoch,
+                summary: format!("Rejected invalid peer addr on upstream '{name}': {reason}"),
+            })
+            .await;
+            return Err(err);
+        }
+
+        // NGN-SEC-040: Reject SSRF targets (`upstream_deny_cidrs`, metadata, Admin UDS/TCP, `upgrade_sock`).
+        if let Err(reason) =
+            validate_dynamic_upstream_target(&req.addr, &self.admin_config, &state.base_config)
+        {
+            let err = AdminError::validation("NGN-E0103", reason.clone(), Vec::new());
+            self.record_audit_best_effort(AuditRecordInput {
+                actor: actor.clone(),
+                method: "POST".to_owned(),
+                path,
+                status: 422,
+                prev_epoch,
+                new_epoch: prev_epoch,
+                summary: format!(
+                    "Blocked SSRF/control-plane target on upstream '{name}': {reason}"
+                ),
             })
             .await;
             return Err(err);
@@ -1004,16 +1256,17 @@ impl ControlPlaneCoordinator {
             return Err(err);
         };
 
-        let exists_in_base = base_up.servers.iter().any(|s| s.addr == req.addr);
+        let trimmed_addr = req.addr.trim();
+        let exists_in_base = base_up.servers.iter().any(|s| s.addr == trimmed_addr);
         let exists_in_dynamic = state
             .overlay
             .dynamic_servers
             .get(name)
-            .is_some_and(|list| list.iter().any(|s| s.addr == req.addr));
+            .is_some_and(|list| list.iter().any(|s| s.addr == trimmed_addr));
         if exists_in_base || exists_in_dynamic {
             let err = AdminError::validation(
                 "NGN-E0103",
-                format!("server '{}' already exists in upstream '{name}'", req.addr),
+                format!("server '{trimmed_addr}' already exists in upstream '{name}'"),
                 Vec::new(),
             );
             self.record_audit_best_effort(AuditRecordInput {
@@ -1023,7 +1276,7 @@ impl ControlPlaneCoordinator {
                 status: 422,
                 prev_epoch,
                 new_epoch: prev_epoch,
-                summary: format!("Duplicate server '{}' in upstream '{name}'", req.addr),
+                summary: format!("Duplicate server '{trimmed_addr}' in upstream '{name}'"),
             })
             .await;
             return Err(err);
@@ -1035,7 +1288,7 @@ impl ControlPlaneCoordinator {
             .entry(name.to_owned())
             .or_default()
             .push(DynamicUpstreamServer {
-                addr: req.addr.clone(),
+                addr: trimmed_addr.to_owned(),
                 weight: req.weight,
                 backup: req.backup,
             });
@@ -1047,8 +1300,8 @@ impl ControlPlaneCoordinator {
             .await?;
 
         let msg = format!(
-            "Added server {} (weight={}, backup={}) to upstream '{}'",
-            req.addr, req.weight, req.backup, name
+            "Added server {trimmed_addr} (weight={}, backup={}) to upstream '{name}'",
+            req.weight, req.backup
         );
         self.audit
             .record(AuditRecordInput {
@@ -1079,6 +1332,7 @@ impl ControlPlaneCoordinator {
     ) -> Result<MutationAck, AdminError> {
         let path = format!("/v1/upstreams/{name}/servers");
         let mut state = self.mutation_queue.lock().await;
+        self.ensure_overlay_loaded_locked(&mut state).await;
         let current = self.current_snapshot();
         let prev_epoch = current.epoch;
 
@@ -1201,6 +1455,7 @@ impl ControlPlaneCoordinator {
     ) -> Result<MutationAck, AdminError> {
         let path = format!("/v1/upstreams/{name}/servers");
         let mut state = self.mutation_queue.lock().await;
+        self.ensure_overlay_loaded_locked(&mut state).await;
         let current = self.current_snapshot();
         let prev_epoch = current.epoch;
 
@@ -1292,8 +1547,9 @@ impl ControlPlaneCoordinator {
 
     /// Returns `GET /v1/waf/status`.
     pub async fn waf_status(&self) -> WafStatusResponse {
+        let mut state = self.mutation_queue.lock().await;
+        self.ensure_overlay_loaded_locked(&mut state).await;
         let snap = self.current_snapshot();
-        let state = self.mutation_queue.lock().await;
         let now = now_unix_secs();
 
         let active_bans = state
@@ -1313,21 +1569,23 @@ impl ControlPlaneCoordinator {
             ),
             None => (WafMode::Off, "crs_core".to_owned()),
         };
-        let (blocked_total, challenged_total) = self.hooks.waf_counters();
+        let (hook_blocked, hook_challenged) = self.hooks.waf_counters();
+        let report = snap.waf.status_report(now);
 
         WafStatusResponse {
             default_mode,
             ruleset,
             active_bans,
-            blocked_total,
-            challenged_total,
+            blocked_total: hook_blocked.max(report.blocked_total),
+            challenged_total: hook_challenged.max(report.challenged_total),
         }
     }
 
     /// Lists active unexpired dynamic IP/CIDR bans (`GET /v1/waf/bans`).
     pub async fn list_waf_bans(&self) -> (u64, Vec<WafBanEntry>) {
+        let mut state = self.mutation_queue.lock().await;
+        self.ensure_overlay_loaded_locked(&mut state).await;
         let snap = self.current_snapshot();
-        let state = self.mutation_queue.lock().await;
         let now = now_unix_secs();
 
         let bans = state
@@ -1358,6 +1616,7 @@ impl ControlPlaneCoordinator {
         req: CreateWafBanRequest,
     ) -> Result<MutationAck, AdminError> {
         let mut state = self.mutation_queue.lock().await;
+        self.ensure_overlay_loaded_locked(&mut state).await;
         let current = self.current_snapshot();
         let prev_epoch = current.epoch;
 
@@ -1394,8 +1653,23 @@ impl ControlPlaneCoordinator {
             return Err(err);
         }
 
-        let net = parse_ip_or_cidr(&req.cidr)
-            .map_err(|msg| AdminError::validation("NGN-E0103", msg, Vec::new()))?;
+        let net = match parse_ip_or_cidr(&req.cidr) {
+            Ok(net) => net,
+            Err(msg) => {
+                let err = AdminError::validation("NGN-E0103", msg.clone(), Vec::new());
+                self.record_audit_best_effort(AuditRecordInput {
+                    actor: actor.clone(),
+                    method: "POST".to_owned(),
+                    path: "/v1/waf/bans".to_owned(),
+                    status: 422,
+                    prev_epoch,
+                    new_epoch: prev_epoch,
+                    summary: format!("Rejected invalid WAF ban CIDR: {msg}"),
+                })
+                .await;
+                return Err(err);
+            }
+        };
         let canonical_cidr = net.to_string();
         let now = now_unix_secs();
         let expires_at_unix = req.ttl_seconds.map(|ttl| now.saturating_add(ttl));
@@ -1452,6 +1726,7 @@ impl ControlPlaneCoordinator {
         if_match: Option<u64>,
     ) -> Result<MutationAck, AdminError> {
         let mut state = self.mutation_queue.lock().await;
+        self.ensure_overlay_loaded_locked(&mut state).await;
         let current = self.current_snapshot();
         let prev_epoch = current.epoch;
 
@@ -1527,6 +1802,7 @@ impl ControlPlaneCoordinator {
     ) -> Result<ReloadResponse, AdminError> {
         let start = Instant::now();
         let mut state = self.mutation_queue.lock().await;
+        self.ensure_overlay_loaded_locked(&mut state).await;
         let current = self.current_snapshot();
         let prev_epoch = current.epoch;
 
@@ -1599,6 +1875,7 @@ impl ControlPlaneCoordinator {
         req: PatchWafModeRequest,
     ) -> Result<MutationAck, AdminError> {
         let mut state = self.mutation_queue.lock().await;
+        self.ensure_overlay_loaded_locked(&mut state).await;
         let current = self.current_snapshot();
         let prev_epoch = current.epoch;
 
@@ -1617,11 +1894,22 @@ impl ControlPlaneCoordinator {
         }
 
         if req.scope.trim().is_empty() {
-            return Err(AdminError::validation(
+            let err = AdminError::validation(
                 "NGN-E0103",
                 "scope must be non-empty (e.g., 'http')",
                 Vec::new(),
-            ));
+            );
+            self.record_audit_best_effort(AuditRecordInput {
+                actor: actor.clone(),
+                method: "PATCH".to_owned(),
+                path: "/v1/waf/mode".to_owned(),
+                status: 422,
+                prev_epoch,
+                new_epoch: prev_epoch,
+                summary: "Rejected WAF mode override with empty scope".to_owned(),
+            })
+            .await;
+            return Err(err);
         }
 
         let mut new_overlay = state.overlay.clone();
@@ -1696,6 +1984,7 @@ impl ControlPlaneCoordinator {
         req: CertUploadRequest,
     ) -> Result<MutationAck, AdminError> {
         let mut state = self.mutation_queue.lock().await;
+        self.ensure_overlay_loaded_locked(&mut state).await;
         let current = self.current_snapshot();
         let prev_epoch = current.epoch;
 
@@ -1861,6 +2150,44 @@ impl ControlPlaneCoordinator {
         self.hooks.explain_route(&snap, req)
     }
 
+    /// Lazily loads `overlay_state_file` off async Tokio workers via `spawn_blocking` (`NGN-SEC-075`).
+    async fn ensure_overlay_loaded_locked(&self, state: &mut ControlPlaneState) {
+        if state.overlay_loaded_from_disk {
+            return;
+        }
+        state.overlay_loaded_from_disk = true;
+        let Some(path_str) = self.admin_config.overlay_state_file.clone() else {
+            return;
+        };
+        let loaded = tokio::task::spawn_blocking(move || {
+            let p = Path::new(&path_str);
+            RuntimeOverlay::load_from_file(p)
+        })
+        .await;
+
+        if let Ok(Ok(disk_overlay)) = loaded {
+            if state.overlay.is_empty() {
+                state.overlay = disk_overlay;
+            } else {
+                // Merge persisted entries beneath any explicit Tier-2 upgrade handoff overlay.
+                let mut merged = disk_overlay;
+                for (k, v) in &state.overlay.ip_bans {
+                    merged.ip_bans.insert(k.clone(), v.clone());
+                }
+                for (k, v) in &state.overlay.server_overrides {
+                    merged.server_overrides.insert(k.clone(), v.clone());
+                }
+                for (k, v) in &state.overlay.dynamic_servers {
+                    merged.dynamic_servers.insert(k.clone(), v.clone());
+                }
+                for (k, v) in &state.overlay.waf_mode_overrides {
+                    merged.waf_mode_overrides.insert(k.clone(), *v);
+                }
+                state.overlay = merged;
+            }
+        }
+    }
+
     /// Compiles and commits a new snapshot while holding `mutation_queue`.
     async fn commit_locked(
         &self,
@@ -1939,60 +2266,11 @@ impl ControlPlaneCoordinator {
 // Pure Helper Functions
 // ============================================================================
 
-/// Deterministically merges `overlay` over `base` to produce the effective [`NginoraConfig`].
+/// Deterministically merges `overlay` over `base` using [`RuntimeOverlay::apply`]
+/// (4-tier WAF specificity ordering + `mode_explicit` preservation, `NGN-SEC-023` & `NGN-SEC-059`).
 #[must_use]
 pub fn merge_overlay(base: &NginoraConfig, overlay: &RuntimeOverlay) -> NginoraConfig {
-    let mut effective = base.clone();
-
-    for (upstream_name, dyn_servers) in &overlay.dynamic_servers {
-        if let Some(up) = effective.http.upstreams.get_mut(upstream_name) {
-            for ds in dyn_servers {
-                if !up.servers.iter().any(|s| s.addr == ds.addr) {
-                    up.servers.push(UpstreamServerConfig {
-                        addr: ds.addr.clone(),
-                        weight: ds.weight,
-                        backup: ds.backup,
-                        ..UpstreamServerConfig::default()
-                    });
-                }
-            }
-        }
-    }
-
-    for (upstream_name, overrides) in &overlay.server_overrides {
-        if let Some(up) = effective.http.upstreams.get_mut(upstream_name) {
-            for srv in &mut up.servers {
-                if let Some(ov) = overrides.get(&srv.addr) {
-                    if let Some(weight) = ov.weight {
-                        srv.weight = weight;
-                    }
-                    srv.down = matches!(ov.state, ServerOverrideState::Down);
-                }
-            }
-        }
-    }
-
-    if let Some(&http_mode) = overlay.waf_mode_overrides.get("http") {
-        let waf = effective.http.waf.get_or_insert_with(WafConfig::default);
-        waf.mode = http_mode;
-    }
-
-    for (scope, &mode) in &overlay.waf_mode_overrides {
-        if let Some(server_name) = scope.strip_prefix("server:") {
-            for srv in &mut effective.http.servers {
-                if srv
-                    .server_names
-                    .iter()
-                    .any(|sn| sn.eq_ignore_ascii_case(server_name))
-                {
-                    let waf = srv.waf.get_or_insert_with(WafConfig::default);
-                    waf.mode = mode;
-                }
-            }
-        }
-    }
-
-    effective
+    overlay.apply(base, now_unix_secs())
 }
 
 fn build_upstream_summary(
@@ -2065,6 +2343,7 @@ fn check_if_match(if_match: Option<u64>, current_epoch: u64) -> Result<(), Admin
     Ok(())
 }
 
+/// Parses and semantically validates a candidate JSON IR or `.conf` payload (`NGN-SEC-017`, `NGN-SEC-048`).
 fn parse_candidate(body: &str, is_json: bool) -> Result<CompileOutput, Vec<DiagnosticItem>> {
     if is_json {
         let cfg: NginoraConfig = serde_json::from_str(body).map_err(|err| {
@@ -2078,14 +2357,208 @@ fn parse_candidate(body: &str, is_json: bool) -> Result<CompileOutput, Vec<Diagn
                 hint: Some("provide a valid NginoraConfig JSON document".to_owned()),
             }]
         })?;
+
+        // NGN-SEC-017: Run full semantic & security validation (`NGN-E0140`, `NGN-E0145`, `NGN-E0150`,
+        // cycles, regexes, peer addresses, empty tokens) on JSON IR payloads!
+        let diags = nginora_config::validate_ir(&cfg);
+        let errors: Vec<DiagnosticItem> = diags
+            .iter()
+            .filter(|d| d.severity == Severity::Error)
+            .map(DiagnosticItem::from)
+            .collect();
+        if !errors.is_empty() {
+            return Err(errors);
+        }
         Ok(CompileOutput {
             config: cfg,
-            diagnostics: Vec::new(),
+            diagnostics: diags,
         })
     } else {
-        nginora_config::compile_from_str(body)
-            .map_err(|diags| diags.iter().map(DiagnosticItem::from).collect())
+        // NGN-SEC-048: Disable filesystem `include` expansion on API-pushed `.conf` payloads.
+        nginora_config::compile_from_str_with_options(body, &CompileOptions::for_api_push())
+            .map(|report| report.output)
+            .map_err(|failure| {
+                failure
+                    .diagnostics
+                    .iter()
+                    .map(DiagnosticItem::from)
+                    .collect()
+            })
     }
+}
+
+/// Enforces `NGN-SEC-040` SSRF and Control Plane socket isolation on dynamic `add_upstream_server` targets.
+fn validate_dynamic_upstream_target(
+    raw_addr: &str,
+    admin_cfg: &AdminApiConfig,
+    base_cfg: &NginoraConfig,
+) -> Result<(), String> {
+    let trimmed = raw_addr.trim();
+
+    if let Some(uds_raw) = trimmed.strip_prefix("unix:") {
+        let sock_path = Path::new(uds_raw.trim());
+        if sock_path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return Err(format!(
+                "unix upstream socket '{trimmed}' cannot contain '..' traversal segments"
+            ));
+        }
+
+        let mut forbidden_uds: Vec<PathBuf> = vec![
+            PathBuf::from(&base_cfg.main.upgrade_sock),
+            PathBuf::from("/run/nginora/admin.sock"),
+            PathBuf::from("/run/nginora/upgrade.sock"),
+            PathBuf::from("/var/run/docker.sock"),
+            PathBuf::from("/run/docker.sock"),
+            PathBuf::from("/run/containerd/containerd.sock"),
+        ];
+        if let Some(admin_uds) = admin_cfg.listen.strip_prefix("unix:") {
+            forbidden_uds.push(PathBuf::from(admin_uds.trim()));
+        }
+        if let Some(cfg_admin) = &base_cfg.admin_api
+            && let Some(cfg_uds) = cfg_admin.listen.strip_prefix("unix:")
+        {
+            forbidden_uds.push(PathBuf::from(cfg_uds.trim()));
+        }
+
+        let candidate_canon = std::fs::canonicalize(sock_path).ok();
+        for blocked in &forbidden_uds {
+            if sock_path == blocked.as_path() {
+                return Err(format!(
+                    "upstream peer '{trimmed}' targets a protected control-plane or system socket"
+                ));
+            }
+            if let Some(ref c_can) = candidate_canon
+                && let Ok(b_can) = std::fs::canonicalize(blocked)
+                && c_can == &b_can
+            {
+                return Err(format!(
+                    "upstream peer '{trimmed}' resolves to a protected control-plane socket"
+                ));
+            }
+        }
+        if let Some(fname) = sock_path.file_name().and_then(|f| f.to_str())
+            && matches!(
+                fname,
+                "admin.sock" | "upgrade.sock" | "docker.sock" | "containerd.sock"
+            )
+        {
+            return Err(format!(
+                "upstream peer '{trimmed}' targets reserved control socket '{fname}'"
+            ));
+        }
+        return Ok(());
+    }
+
+    // Block Control Plane Admin TCP and Metrics TCP listener endpoints directly.
+    if let Ok(sock_addr) = trimmed.parse::<SocketAddr>() {
+        if let Ok(admin_sock) = normalize_localhost_addr(&admin_cfg.listen).parse::<SocketAddr>()
+            && sock_addr == admin_sock
+        {
+            return Err(format!(
+                "upstream peer '{trimmed}' cannot target the admin_api listener"
+            ));
+        }
+        if let Some(metrics_cfg) = &base_cfg.metrics
+            && let Ok(metrics_sock) =
+                normalize_localhost_addr(&metrics_cfg.listen).parse::<SocketAddr>()
+            && sock_addr == metrics_sock
+        {
+            return Err(format!(
+                "upstream peer '{trimmed}' cannot target the metrics listener"
+            ));
+        }
+        check_upstream_ip_ssrf(sock_addr.ip(), &base_cfg.http.upstream_deny_cidrs)?;
+        return Ok(());
+    }
+
+    // Hostname:port target
+    let host_part = if let Some(rest) = trimmed.strip_prefix('[') {
+        rest.split_once(']').map_or(trimmed, |(h, _)| h)
+    } else {
+        trimmed.rsplit_once(':').map_or(trimmed, |(h, _)| h)
+    };
+    let host_lower = host_part.trim_end_matches('.').to_ascii_lowercase();
+    if matches!(
+        host_lower.as_str(),
+        "metadata.google.internal" | "metadata" | "instance-data"
+    ) {
+        return Err(format!(
+            "upstream peer '{trimmed}' blocked by cloud-metadata SSRF policy"
+        ));
+    }
+    if (host_lower == "localhost" || host_lower.ends_with(".localhost"))
+        && let Ok(loopback_ip) = "127.0.0.1".parse::<IpAddr>()
+    {
+        check_upstream_ip_ssrf(loopback_ip, &base_cfg.http.upstream_deny_cidrs)?;
+    }
+    if let Ok(ip) = host_lower.parse::<IpAddr>() {
+        check_upstream_ip_ssrf(ip, &base_cfg.http.upstream_deny_cidrs)?;
+    }
+    Ok(())
+}
+
+fn check_upstream_ip_ssrf(ip: IpAddr, deny_cidrs: &[IpNet]) -> Result<(), String> {
+    let canonical = match ip {
+        IpAddr::V4(v4) => IpAddr::V4(v4),
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => IpAddr::V4(v4),
+            None => IpAddr::V6(v6),
+        },
+    };
+    // Always block unspecified (`0.0.0.0`, `::`) and cloud metadata / link-local (`169.254.0.0/16`, `fe80::/10`).
+    match canonical {
+        IpAddr::V4(v4) => {
+            if v4.is_unspecified() || v4.is_link_local() || v4.octets().first() == Some(&0) {
+                return Err(format!(
+                    "upstream peer IP '{ip}' blocked by link-local/metadata SSRF guard"
+                ));
+            }
+        }
+        IpAddr::V6(v6) => {
+            if v6.is_unspecified() || v6.is_unicast_link_local() {
+                return Err(format!(
+                    "upstream peer IP '{ip}' blocked by link-local/unspecified SSRF guard"
+                ));
+            }
+        }
+    }
+    if matches_ssrf_deny_cidrs(ip, canonical, deny_cidrs) {
+        return Err(format!(
+            "upstream peer IP '{ip}' blocked by http.upstream_deny_cidrs SSRF policy"
+        ));
+    }
+    Ok(())
+}
+
+fn matches_ssrf_deny_cidrs(raw_ip: IpAddr, canonical_ip: IpAddr, deny_cidrs: &[IpNet]) -> bool {
+    for &raw_net in deny_cidrs {
+        let trunc_net = raw_net.trunc();
+        if trunc_net.contains(&raw_ip) || trunc_net.contains(&canonical_ip) {
+            return true;
+        }
+        // Only project IPv4-mapped IPv6 subnets onto IPv4 when prefix_len > 96
+        // (`::ffff:0:0/96` blocks mapped IPv6 literals, NOT `0.0.0.0/0` IPv4!).
+        if let IpNet::V6(v6net) = trunc_net
+            && v6net.prefix_len() > 96
+            && let Some(v4_addr) = v6net.addr().to_ipv4_mapped()
+            && let Ok(v4_net) = ipnet::Ipv4Net::new(v4_addr, v6net.prefix_len().saturating_sub(96))
+            && IpNet::V4(v4_net.trunc()).contains(&canonical_ip)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn normalize_localhost_addr(listen: &str) -> String {
+    let trimmed = listen.trim();
+    if let Some(port) = trimmed.strip_prefix("localhost:") {
+        return format!("127.0.0.1:{port}");
+    }
+    trimmed.to_owned()
 }
 
 fn parse_ip_or_cidr(input: &str) -> Result<IpNet, String> {
@@ -2101,58 +2574,114 @@ fn parse_ip_or_cidr(input: &str) -> Result<IpNet, String> {
     ))
 }
 
-fn validate_pem_bundle(fullchain: &str, privkey: &str) -> Result<(), AdminError> {
-    let has_cert = fullchain.contains("-----BEGIN CERTIFICATE-----")
-        && fullchain.contains("-----END CERTIFICATE-----");
-    let has_key = (privkey.contains("-----BEGIN PRIVATE KEY-----")
-        && privkey.contains("-----END PRIVATE KEY-----"))
-        || (privkey.contains("-----BEGIN EC PRIVATE KEY-----")
-            && privkey.contains("-----END EC PRIVATE KEY-----"))
-        || (privkey.contains("-----BEGIN RSA PRIVATE KEY-----")
-            && privkey.contains("-----END RSA PRIVATE KEY-----"));
-
-    if !has_cert {
-        return Err(AdminError::validation(
-            "NGN-E0103",
-            "fullchain_pem does not contain a valid PEM certificate block",
-            Vec::new(),
-        ));
-    }
-    if !has_key {
-        return Err(AdminError::validation(
-            "NGN-E0103",
-            "privkey_pem does not contain a valid PEM private key block",
-            Vec::new(),
-        ));
-    }
-    Ok(())
-}
-
+/// Hardened CSPRNG atomic `0600` writer for `overlay_state_file` (`NGN-SEC-031`):
+/// - Rejects symlink parent directories and symlink target files via `symlink_metadata`
+/// - Creates missing parent directories with `0o750` permissions
+/// - Generates unpredictable 128-bit OS CSPRNG temp suffix via `getrandom::fill`
+/// - Opens exclusively with `.create_new(true)` (`O_EXCL`) + `O_NOFOLLOW` + mode `0o600`
+/// - Sets `0o600` permissions on the open FD, `sync_all()`, atomic `rename()`, and parent `fsync`
 fn persist_overlay_atomic(path: &Path, overlay: &RuntimeOverlay) -> std::io::Result<()> {
+    if let Ok(meta) = std::fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "refusing to overwrite symlink overlay_state_file",
+        ));
+    }
+
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
-        std::fs::create_dir_all(parent)?;
+        match std::fs::symlink_metadata(parent) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "overlay_state_file parent is a symlink or not a directory",
+                    ));
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::DirBuilderExt;
+                    let mut builder = std::fs::DirBuilder::new();
+                    builder.recursive(true).mode(0o750);
+                    builder.create(parent)?;
+                }
+                #[cfg(not(unix))]
+                {
+                    std::fs::create_dir_all(parent)?;
+                }
+            }
+            Err(err) => return Err(err),
+        }
     }
 
     let payload = serde_json::to_vec_pretty(overlay)
         .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
-    let tmp_path = path.with_extension(format!("tmp.{}", std::process::id()));
+
+    let mut rand_bytes = [0u8; 16];
+    getrandom::fill(&mut rand_bytes).map_err(|err| {
+        std::io::Error::other(format!(
+            "CSPRNG getrandom failed for overlay temp file: {err}"
+        ))
+    })?;
+    let mut rand_hex = String::with_capacity(32);
+    for b in rand_bytes {
+        let _ = write!(rand_hex, "{b:02x}");
+    }
+
+    let base_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("overlay.json");
+    let tmp_name = format!(".{base_name}.tmp.{}.{rand_hex}", std::process::id());
+    let tmp_path = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.join(tmp_name),
+        _ => PathBuf::from(tmp_name),
+    };
 
     let mut opts = OpenOptions::new();
-    opts.create(true).write(true).truncate(true);
+    opts.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
+        opts.mode(0o600)
+            .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK);
     }
 
     let mut file = opts.open(&tmp_path)?;
-    file.write_all(&payload)?;
-    file.sync_all()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Err(err) = file.set_permissions(std::fs::Permissions::from_mode(0o600)) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+    }
+
+    if let Err(err) = file.write_all(&payload).and_then(|()| file.sync_all()) {
+        drop(file);
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
     drop(file);
 
-    std::fs::rename(&tmp_path, path)?;
+    if let Err(err) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    #[cfg(unix)]
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+        && let Ok(dir_fd) = std::fs::File::open(parent)
+    {
+        let _ = dir_fd.sync_all();
+    }
+
     Ok(())
 }
 
@@ -2253,7 +2782,6 @@ fn default_explain_route(
     let want_ssl = req.scheme.eq_ignore_ascii_case("https");
     let port_suffix = format!(":{}", req.port);
 
-    // Filter candidate servers matching the requested port/scheme (fall back to all servers if none match).
     let matching_servers: Vec<&nginora_config::ServerConfig> = snapshot
         .config
         .http
@@ -2271,12 +2799,8 @@ fn default_explain_route(
         matching_servers
     };
 
-    // Nginx 5-tier server_name precedence:
-    // 1. exact, 2. longest leading wildcard (*.example.com), 3. longest trailing wildcard (www.example.*),
-    // 4. first default_server / first server fallback.
     let mut best_server: Option<(&nginora_config::ServerConfig, String, &'static str)> = None;
 
-    // Tier 1: Exact
     for srv in &candidates {
         for sn in &srv.server_names {
             if !sn.starts_with('*')
@@ -2293,7 +2817,6 @@ fn default_explain_route(
         }
     }
 
-    // Tier 2: Longest leading wildcard (*.example.com)
     if best_server.is_none() {
         let mut longest = 0usize;
         for srv in &candidates {
@@ -2311,7 +2834,6 @@ fn default_explain_route(
         }
     }
 
-    // Tier 3: Longest trailing wildcard (example.*)
     if best_server.is_none() {
         let mut longest = 0usize;
         for srv in &candidates {
@@ -2329,7 +2851,6 @@ fn default_explain_route(
         }
     }
 
-    // Tier 5: default_server or first candidate
     if best_server.is_none() {
         let def = candidates
             .iter()
@@ -2367,7 +2888,6 @@ fn default_explain_route(
         .or_else(|| srv.listens.first())
         .map_or_else(|| format!("0.0.0.0:{}", req.port), |l| l.addr.clone());
 
-    // Match location: Exact -> PreferentialPrefix / longest Prefix
     let mut matched_loc: Option<(&nginora_config::LocationConfig, &'static str)> = None;
 
     for loc in &srv.locations {

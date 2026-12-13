@@ -1,10 +1,11 @@
-//! Authentication, constant-time Bearer token verification, UDS peer credential extraction,
-//! mTLS identity handling, and RBAC enforcement (`viewer`, `operator`, `admin`).
+//! Authentication, fixed-length constant-time Bearer token verification, UDS peer credential
+//! extraction, mTLS X.509 peer identity mapping, and RBAC enforcement (`viewer`, `operator`, `admin`).
 
 use axum::http::HeaderMap;
 use nginora_config::{AdminApiConfig, SecretString};
 use serde::{Deserialize, Serialize};
-use subtle::{Choice, ConstantTimeEq};
+use subtle::{Choice, ConditionallySelectable, ConstantTimeEq};
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::error::AdminError;
 use crate::sha256;
@@ -40,7 +41,7 @@ impl Role {
 }
 
 /// Configured Bearer token with an explicit RBAC role and human-readable label.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct BearerTokenSpec {
     /// Secret token value (redacted in `Debug`, zeroized on drop).
     pub token: SecretString,
@@ -50,18 +51,40 @@ pub struct BearerTokenSpec {
     pub label: String,
     /// Precomputed 32-byte SHA-256 digest of the secret for fixed-length constant-time matching.
     digest: [u8; 32],
+    /// `false` if the configured token was empty/whitespace (rejected fail-closed).
+    non_empty: bool,
+}
+
+impl Drop for BearerTokenSpec {
+    fn drop(&mut self) {
+        self.digest.zeroize();
+    }
+}
+
+impl std::fmt::Debug for BearerTokenSpec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BearerTokenSpec")
+            .field("token", &self.token)
+            .field("role", &self.role)
+            .field("label", &self.label)
+            .finish()
+    }
 }
 
 impl BearerTokenSpec {
-    /// Constructs a [`BearerTokenSpec`] and precomputes its fixed-length SHA-256 digest.
+    /// Constructs a [`BearerTokenSpec`] and precomputes its fixed-length 32-byte SHA-256 digest.
     #[must_use]
     pub fn new(token: SecretString, role: Role, label: impl Into<String>) -> Self {
-        let digest = sha256::digest(token.expose().as_bytes());
+        let exposed = token.expose();
+        let non_empty =
+            !exposed.is_empty() && !exposed.chars().any(|c| c.is_whitespace() || c.is_control());
+        let digest = sha256::digest(exposed.as_bytes());
         Self {
             token,
             role,
             label: label.into(),
             digest,
+            non_empty,
         }
     }
 
@@ -81,25 +104,20 @@ impl BearerTokenSpec {
         } else {
             (Role::Admin, raw)
         };
-        Self::new(SecretString::new(raw_token), role, format!("token-{index}"))
+        let owned = Zeroizing::new(raw_token.to_owned());
+        Self::new(
+            SecretString::new(owned.as_str()),
+            role,
+            format!("token-{index}"),
+        )
     }
 
-    /// Performs a fixed-length constant-time comparison against `candidate_digest` and
-    /// `candidate_bytes` using [`subtle::ConstantTimeEq`].
+    /// Compares ONLY fixed-length 32-byte SHA-256 digests in constant time (`NGN-SEC-052`),
+    /// leaking zero information about configured token length.
     #[must_use]
-    pub fn matches_constant_time(
-        &self,
-        candidate_digest: &[u8; 32],
-        candidate_bytes: &[u8],
-    ) -> Choice {
-        let digest_eq = self.digest.ct_eq(candidate_digest);
-        let secret_bytes = self.token.expose().as_bytes();
-        let len_eq = (secret_bytes.len() as u64).ct_eq(&(candidate_bytes.len() as u64));
-        let mut bytes_eq = Choice::from(1u8);
-        for (a, b) in secret_bytes.iter().zip(candidate_bytes.iter()) {
-            bytes_eq &= a.ct_eq(b);
-        }
-        digest_eq & len_eq & bytes_eq
+    pub fn matches_constant_time(&self, candidate_digest: &[u8; 32]) -> Choice {
+        let valid_choice = Choice::from(u8::from(self.non_empty));
+        self.digest.ct_eq(candidate_digest) & valid_choice
     }
 }
 
@@ -115,7 +133,7 @@ pub struct UnixPeerCredInfo {
     pub pid: Option<i32>,
 }
 
-/// Verified mTLS client certificate identity attached by a TLS listener.
+/// Verified mTLS client certificate identity extracted strictly from a post-handshake TLS stream.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClientCertIdentity {
     /// Subject DN or Common Name extracted from the verified client certificate.
@@ -124,16 +142,56 @@ pub struct ClientCertIdentity {
     pub role: Role,
 }
 
+impl ClientCertIdentity {
+    /// Maps an X.509 Subject summary and optional Organizational Unit (`OU`) to [`Role`].
+    #[must_use]
+    pub fn from_verified_subject(
+        subject: String,
+        organizational_unit: Option<&str>,
+        default_role: Role,
+    ) -> Self {
+        let role = match organizational_unit.map(|s| s.trim().to_ascii_lowercase()) {
+            Some(ou) if ou == "viewer" || ou == "viewers" => Role::Viewer,
+            Some(ou) if ou == "operator" || ou == "operators" => Role::Operator,
+            Some(ou) if ou == "admin" || ou == "admins" => Role::Admin,
+            _ => infer_role_from_subject_dn(&subject).unwrap_or(default_role),
+        };
+        Self { subject, role }
+    }
+}
+
+fn infer_role_from_subject_dn(subject: &str) -> Option<Role> {
+    for part in subject.split(',') {
+        let trimmed = part.trim();
+        if let Some(ou) = trimmed
+            .strip_prefix("OU=")
+            .or_else(|| trimmed.strip_prefix("ou="))
+        {
+            let lower = ou.trim().to_ascii_lowercase();
+            if lower == "viewer" || lower == "viewers" {
+                return Some(Role::Viewer);
+            }
+            if lower == "operator" || lower == "operators" {
+                return Some(Role::Operator);
+            }
+            if lower == "admin" || lower == "admins" {
+                return Some(Role::Admin);
+            }
+        }
+    }
+    None
+}
+
 /// Connection-level transport context injected into each HTTP request via Axum extensions.
 #[derive(Debug, Clone)]
 pub enum ConnectionPeer {
     /// Local Unix Domain Socket connection with kernel-verified peer credentials.
     Unix(UnixPeerCredInfo),
-    /// TCP connection (loopback or TLS-terminated) with optional verified mTLS client cert.
+    /// TCP connection (loopback or TLS-terminated) with optional verified post-handshake mTLS client cert.
     Tcp {
         /// Remote socket address string.
         remote_addr: String,
-        /// Optional verified mTLS client certificate identity.
+        /// Optional verified post-handshake mTLS client certificate identity.
         mtls_client: Option<ClientCertIdentity>,
     },
 }
@@ -141,7 +199,7 @@ pub enum ConnectionPeer {
 /// Authenticated caller identity recorded verbatim in `admin-audit.jsonl`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActorIdentity {
-    /// Transport mechanism (`"uds"`, `"bearer"`, `"mtls"`, or `"loopback"`).
+    /// Transport mechanism (`"uds"`, `"bearer"`, `"mtls"`, `"loopback"`, or `"signal"`).
     pub transport: String,
     /// Peer Unix UID when authenticated over UDS.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -149,7 +207,7 @@ pub struct ActorIdentity {
     /// Peer Unix GID when authenticated over UDS.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gid: Option<u32>,
-    /// Peer Unix PID when authenticated over UDS.
+    /// Peer Unix PID when authenticated over UDS or POSIX signal.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pid: Option<i32>,
     /// Safe non-secret principal label (token label, mTLS subject, or remote addr).
@@ -171,6 +229,19 @@ impl ActorIdentity {
         }
         self.transport.clone()
     }
+
+    /// Constructs a local POSIX signal actor (`SIGHUP` / `SIGUSR2`) for unified audit logging.
+    #[must_use]
+    pub fn local_signal(signal_name: &str) -> Self {
+        Self {
+            transport: "signal".to_owned(),
+            uid: None,
+            gid: None,
+            pid: i32::try_from(std::process::id()).ok(),
+            subject: Some(signal_name.to_owned()),
+            role: Role::Admin,
+        }
+    }
 }
 
 /// Control Plane authentication & RBAC policy.
@@ -186,6 +257,10 @@ pub struct AuthConfig {
     pub allow_unauthenticated_loopback: bool,
     /// Require mTLS client certificate when connecting over TCP.
     pub require_mtls: bool,
+    /// Default role granted to CA-verified mTLS client certificates without an `OU=` role claim.
+    pub mtls_default_role: Role,
+    /// Optional explicit Subject DN -> Role overrides for mTLS client certificates.
+    pub mtls_subject_roles: Vec<(String, Role)>,
 }
 
 impl AuthConfig {
@@ -204,7 +279,33 @@ impl AuthConfig {
             uds_uid_roles: Vec::new(),
             allow_unauthenticated_loopback: false,
             require_mtls: cfg.ssl_verify_client,
+            mtls_default_role: Role::Admin,
+            mtls_subject_roles: Vec::new(),
         }
+    }
+
+    /// Resolves the effective [`Role`] for a verified mTLS certificate subject/OU.
+    #[must_use]
+    pub fn resolve_mtls_identity(
+        &self,
+        subject: String,
+        organizational_unit: Option<&str>,
+    ) -> ClientCertIdentity {
+        if let Some((_, explicit_role)) = self
+            .mtls_subject_roles
+            .iter()
+            .find(|(pat, _)| pat == &subject)
+        {
+            return ClientCertIdentity {
+                subject,
+                role: *explicit_role,
+            };
+        }
+        ClientCertIdentity::from_verified_subject(
+            subject,
+            organizational_unit,
+            self.mtls_default_role,
+        )
     }
 
     /// Authenticates an incoming request from its connection peer context and HTTP headers,
@@ -230,13 +331,15 @@ impl AuthConfig {
     }
 
     /// Authenticates a request without checking a specific role.
+    ///
+    /// Fails closed (`401 Unauthorized`) whenever `peer` is `None` and no valid Bearer token
+    /// is presented (`NGN-SEC-052`).
     pub fn authenticate(
         &self,
         peer: Option<&ConnectionPeer>,
         headers: &HeaderMap,
     ) -> Result<ActorIdentity, AdminError> {
-        // 1. If an Authorization: Bearer header is present, ALWAYS validate it in constant time
-        //    so a client presenting an explicit role-scoped token gets that exact role (or 401 on invalid token).
+        // 1. If an Authorization: Bearer header is present, ALWAYS validate it in constant time.
         if let Some(auth_val) = headers.get(axum::http::header::AUTHORIZATION) {
             let auth_str = auth_val
                 .to_str()
@@ -247,7 +350,7 @@ impl AuthConfig {
             return self.verify_bearer_token(token, peer);
         }
 
-        // 2. Otherwise inspect connection peer identity (UDS peer credentials or verified mTLS cert).
+        // 2. Otherwise inspect verified transport peer identity (UDS peer credentials or mTLS cert).
         match peer {
             Some(ConnectionPeer::Unix(cred)) => {
                 let role = self
@@ -284,7 +387,12 @@ impl AuthConfig {
                         "mTLS client certificate or valid Bearer token required",
                     ));
                 }
-                if self.tokens.is_empty() && self.allow_unauthenticated_loopback {
+                if self.tokens.is_empty()
+                    && self.allow_unauthenticated_loopback
+                    && remote_addr
+                        .parse::<std::net::SocketAddr>()
+                        .is_ok_and(|sa| sa.ip().is_loopback())
+                {
                     return Ok(ActorIdentity {
                         transport: "loopback".to_owned(),
                         uid: None,
@@ -298,27 +406,14 @@ impl AuthConfig {
                     "missing Bearer token or client certificate",
                 ))
             }
-            None => {
-                // In-process Router testing without a transport wrapper:
-                // require Bearer tokens if configured; otherwise treat as local UDS test harness.
-                if !self.tokens.is_empty() || self.require_mtls {
-                    return Err(AdminError::unauthorized(
-                        "missing Authorization Bearer token",
-                    ));
-                }
-                Ok(ActorIdentity {
-                    transport: "uds".to_owned(),
-                    uid: Some(0),
-                    gid: Some(0),
-                    pid: None,
-                    subject: Some("local".to_owned()),
-                    role: self.uds_default_role,
-                })
-            }
+            None => Err(AdminError::unauthorized(
+                "missing transport peer credentials and Authorization Bearer token",
+            )),
         }
     }
 
-    /// Scans EVERY configured token without short-circuiting using constant-time equality.
+    /// Scans EVERY configured token without branching or short-circuiting, using fixed 32-byte
+    /// SHA-256 digests and [`subtle::ConditionallySelectable`] (`NGN-SEC-052`).
     fn verify_bearer_token(
         &self,
         candidate: &str,
@@ -328,23 +423,21 @@ impl AuthConfig {
             return Err(AdminError::unauthorized("invalid Bearer token"));
         }
 
-        let candidate_bytes = candidate.as_bytes();
-        let candidate_digest = sha256::digest(candidate_bytes);
-
-        let mut matched_idx: Option<usize> = None;
+        let mut candidate_digest = sha256::digest(candidate.as_bytes());
+        let mut matched_idx: u64 = 0;
         let mut any_match = Choice::from(0u8);
 
         for (idx, spec) in self.tokens.iter().enumerate() {
-            let eq = spec.matches_constant_time(&candidate_digest, candidate_bytes);
-            if bool::from(eq) {
-                matched_idx = Some(idx);
-            }
+            let eq = spec.matches_constant_time(&candidate_digest);
+            let idx_u64 = u64::try_from(idx).unwrap_or(0);
+            matched_idx = u64::conditional_select(&matched_idx, &idx_u64, eq);
             any_match |= eq;
         }
+        candidate_digest.zeroize();
 
         if bool::from(any_match)
-            && let Some(idx) = matched_idx
-            && let Some(spec) = self.tokens.get(idx)
+            && let Ok(slot) = usize::try_from(matched_idx)
+            && let Some(spec) = self.tokens.get(slot)
         {
             let (uid, gid, pid) = match peer {
                 Some(ConnectionPeer::Unix(c)) => (Some(c.uid), Some(c.gid), c.pid),

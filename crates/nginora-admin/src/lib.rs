@@ -7,12 +7,14 @@
 )]
 
 //! Isolated Control Plane REST/JSON Admin API (`axum >= 0.8`) over Unix Domain Socket
-//! (`SO_PEERCRED` / `LOCAL_PEERCRED`, `0660`) and optional mTLS / Bearer TCP listener.
+//! (`SO_PEERCRED` / `LOCAL_PEERCRED`, atomic `0660` staging) and optional TLS 1.2+ / mTLS / Bearer
+//! TCP listener.
 //!
 //! Exposes all 25 OpenAPI 3.1 endpoints (`docs/api/openapi-admin-v1.yaml`) plus config diff,
 //! overlay inspection, WAF emergency mode, rate-limit zone status, and tamper-evident audit
-//! log verification with RBAC (`viewer`, `operator`, `admin`), constant-time token comparison,
-//! `SecretString` redaction, serialized `MutationQueue`, and zero-blocking `ArcSwap::store`.
+//! log verification with RBAC (`viewer`, `operator`, `admin`), fixed-length constant-time token
+//! comparison, `SecretString` redaction, unified single-flight `MutationQueue`, and zero-blocking
+//! `ArcSwap::store`.
 
 pub mod audit;
 pub mod auth;
@@ -45,9 +47,13 @@ pub use models::{
 };
 pub use nginora_config::{AdminApiConfig, RuntimeOverlay};
 pub use nginora_proxy::RuntimeSnapshot;
-pub use render::render_config_as_conf;
-pub use routes::build_router;
+pub use render::{format_conf_token, render_config_as_conf};
+pub use routes::{
+    CONFIG_CERT_BODY_LIMIT, CONTROL_JSON_BODY_LIMIT, MAX_CONCURRENT_VIEWER_CONFIG_PARSES,
+    build_router,
+};
 pub use server::{
-    AdminBindTarget, AdminServer, AdminServerHandle, IsolatedAdminRuntime,
-    spawn_isolated_admin_runtime,
+    ADMIN_HEADER_AND_TLS_TIMEOUT, ADMIN_HTTP2_MAX_CONCURRENT_STREAMS, AdminBindTarget, AdminServer,
+    AdminServerHandle, IsolatedAdminRuntime, MAX_CONCURRENT_ADMIN_CONNECTIONS,
+    build_admin_ssl_acceptor, spawn_isolated_admin_runtime,
 };

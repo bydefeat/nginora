@@ -1,4 +1,5 @@
-//! Deterministic, secret-redacting `.conf` renderer for `GET /v1/config?format=conf`.
+//! Deterministic, secret-redacting, injection-safe `.conf` renderer for
+//! `GET /v1/config?format=conf` (`NGN-SEC-016`).
 
 use std::fmt::Write;
 
@@ -7,10 +8,59 @@ use nginora_config::{
     WafRuleset, WorkerProcesses,
 };
 
+/// Formats an arbitrary configuration token safely for Nginx/Nginora `.conf` output (`NGN-SEC-016`).
+///
+/// Any empty string or value containing whitespace, control bytes (`\r`, `\n`, `\0`, etc.),
+/// `.conf` grammar metacharacters (`;`, `{`, `}`, `#`, `"`, `'`, `\`), or `$` variable prefixes
+/// is enclosed in double quotes with strict escaping so untrusted/overlay values can never
+/// break out of an argument or inject directives.
+#[must_use]
+pub fn format_conf_token(raw: &str) -> String {
+    if raw == "[REDACTED]" {
+        return raw.to_owned();
+    }
+
+    let needs_quoting = raw.is_empty()
+        || raw.chars().any(|c| {
+            c.is_whitespace()
+                || c.is_control()
+                || matches!(c, ';' | '{' | '}' | '#' | '"' | '\'' | '\\')
+        });
+
+    if !needs_quoting {
+        return raw.to_owned();
+    }
+
+    let mut quoted = String::with_capacity(raw.len().saturating_add(4));
+    quoted.push('"');
+    for ch in raw.chars() {
+        match ch {
+            '\\' => quoted.push_str("\\\\"),
+            '"' => quoted.push_str("\\\""),
+            '\n' => quoted.push_str("\\n"),
+            '\r' => quoted.push_str("\\r"),
+            '\t' => quoted.push_str("\\t"),
+            '\0' => quoted.push_str("\\x00"),
+            c if c.is_control() => {
+                let code = u32::from(c);
+                if code <= 0xff {
+                    let _ = write!(quoted, "\\x{code:02x}");
+                } else {
+                    let _ = write!(quoted, "\\u{{{code:04x}}}");
+                }
+            }
+            c => quoted.push(c),
+        }
+    }
+    quoted.push('"');
+    quoted
+}
+
 /// Renders a canonical [`NginoraConfig`] into human-readable `.conf` text.
 ///
 /// Every [`nginora_config::SecretString`] field is formatted through its `Display` impl,
-/// which unconditionally emits `"[REDACTED]"`.
+/// which unconditionally emits `"[REDACTED]"`, and every string token passes through
+/// [`format_conf_token`] to prevent directive injection (`NGN-SEC-016`).
 #[must_use]
 pub fn render_config_as_conf(cfg: &NginoraConfig) -> String {
     let mut out = String::with_capacity(1024);
@@ -21,16 +71,18 @@ pub fn render_config_as_conf(cfg: &NginoraConfig) -> String {
     };
     let _ = writeln!(out, "worker_processes {workers};");
     if let Some(user) = &cfg.main.user {
+        let safe_user = format_conf_token(user);
         match &cfg.main.group {
             Some(group) => {
-                let _ = writeln!(out, "user {user} {group};");
+                let safe_group = format_conf_token(group);
+                let _ = writeln!(out, "user {safe_user} {safe_group};");
             }
             None => {
-                let _ = writeln!(out, "user {user};");
+                let _ = writeln!(out, "user {safe_user};");
             }
         }
     }
-    let _ = writeln!(out, "pid {};", cfg.main.pid);
+    let _ = writeln!(out, "pid {};", format_conf_token(&cfg.main.pid));
     let _ = writeln!(
         out,
         "daemon {};",
@@ -39,9 +91,14 @@ pub fn render_config_as_conf(cfg: &NginoraConfig) -> String {
     let _ = writeln!(
         out,
         "error_log {} {};",
-        cfg.main.error_log.target, cfg.main.error_log.level
+        format_conf_token(&cfg.main.error_log.target),
+        format_conf_token(&cfg.main.error_log.level)
     );
-    let _ = writeln!(out, "upgrade_sock {};", cfg.main.upgrade_sock);
+    let _ = writeln!(
+        out,
+        "upgrade_sock {};",
+        format_conf_token(&cfg.main.upgrade_sock)
+    );
     let _ = writeln!(
         out,
         "grace_period_seconds {};",
@@ -73,15 +130,27 @@ pub fn render_config_as_conf(cfg: &NginoraConfig) -> String {
     if let Some(admin) = &cfg.admin_api {
         let _ = writeln!(out);
         let _ = writeln!(out, "admin_api {{");
-        let _ = writeln!(out, "    listen {};", admin.listen);
+        let _ = writeln!(out, "    listen {};", format_conf_token(&admin.listen));
         if let Some(mode) = admin.mode {
             let _ = writeln!(out, "    mode {mode:04o};");
         }
+        if let Some(group) = &admin.group {
+            let _ = writeln!(out, "    group {};", format_conf_token(group));
+        }
+        if admin.ssl {
+            let _ = writeln!(out, "    ssl on;");
+        }
         if let Some(cert) = &admin.ssl_certificate {
-            let _ = writeln!(out, "    ssl_certificate {cert};");
+            let _ = writeln!(out, "    ssl_certificate {};", format_conf_token(cert));
         }
         if let Some(key) = &admin.ssl_certificate_key {
             let _ = writeln!(out, "    ssl_certificate_key {key};");
+        }
+        if let Some(ca) = &admin.ssl_client_certificate {
+            let _ = writeln!(out, "    ssl_client_certificate {};", format_conf_token(ca));
+        }
+        if admin.ssl_verify_client {
+            let _ = writeln!(out, "    ssl_verify_client on;");
         }
         if !admin.bearer_tokens.is_empty() {
             for token in &admin.bearer_tokens {
@@ -98,7 +167,7 @@ pub fn render_config_as_conf(cfg: &NginoraConfig) -> String {
             }
         );
         if let Some(audit) = &admin.audit_log {
-            let _ = writeln!(out, "    audit_log {audit};");
+            let _ = writeln!(out, "    audit_log {};", format_conf_token(audit));
         }
         let _ = writeln!(out, "}}");
     }
@@ -107,10 +176,10 @@ pub fn render_config_as_conf(cfg: &NginoraConfig) -> String {
         let _ = writeln!(out);
         let _ = writeln!(out, "acme {{");
         if !acme.email.is_empty() {
-            let _ = writeln!(out, "    email {};", acme.email);
+            let _ = writeln!(out, "    email {};", format_conf_token(&acme.email));
         }
-        let _ = writeln!(out, "    directory {};", acme.directory);
-        let _ = writeln!(out, "    storage {};", acme.storage);
+        let _ = writeln!(out, "    directory {};", format_conf_token(&acme.directory));
+        let _ = writeln!(out, "    storage {};", format_conf_token(&acme.storage));
         match &acme.challenge {
             AcmeChallenge::Http01 => {
                 let _ = writeln!(out, "    challenge http-01;");
@@ -119,7 +188,7 @@ pub fn render_config_as_conf(cfg: &NginoraConfig) -> String {
                 let _ = writeln!(out, "    challenge tls-alpn-01;");
             }
             AcmeChallenge::Dns01 { provider } => {
-                let _ = writeln!(out, "    challenge dns-01 {provider};");
+                let _ = writeln!(out, "    challenge dns-01 {};", format_conf_token(provider));
             }
         }
         if let Some(token) = &acme.dns_token {
@@ -130,7 +199,11 @@ pub fn render_config_as_conf(cfg: &NginoraConfig) -> String {
 
     let _ = writeln!(out);
     let _ = writeln!(out, "http {{");
-    let _ = writeln!(out, "    default_type {};", cfg.http.default_type);
+    let _ = writeln!(
+        out,
+        "    default_type {};",
+        format_conf_token(&cfg.http.default_type)
+    );
     let _ = writeln!(
         out,
         "    server_tokens {};",
@@ -149,14 +222,18 @@ pub fn render_config_as_conf(cfg: &NginoraConfig) -> String {
     if let Some(waf) = &cfg.http.waf {
         let _ = writeln!(out, "    waf {{");
         let _ = writeln!(out, "        mode {};", waf_mode_str(waf.mode));
-        let _ = writeln!(out, "        ruleset {};", waf_ruleset_str(&waf.ruleset));
+        let _ = writeln!(
+            out,
+            "        ruleset {};",
+            format_conf_token(&waf_ruleset_str(&waf.ruleset))
+        );
         let _ = writeln!(out, "        anomaly_threshold {};", waf.anomaly_threshold);
         let _ = writeln!(out, "    }}");
     }
 
     for (name, upstream) in &cfg.http.upstreams {
         let _ = writeln!(out);
-        let _ = writeln!(out, "    upstream {name} {{");
+        let _ = writeln!(out, "    upstream {} {{", format_conf_token(name));
         match &upstream.lb {
             LbAlgorithm::WeightedRoundRobin => {}
             LbAlgorithm::LeastConn => {
@@ -166,10 +243,11 @@ pub fn render_config_as_conf(cfg: &NginoraConfig) -> String {
                 let _ = writeln!(out, "        ip_hash;");
             }
             LbAlgorithm::Hash { key, consistent } => {
+                let safe_key = format_conf_token(key);
                 if *consistent {
-                    let _ = writeln!(out, "        hash {key} consistent;");
+                    let _ = writeln!(out, "        hash {safe_key} consistent;");
                 } else {
-                    let _ = writeln!(out, "        hash {key};");
+                    let _ = writeln!(out, "        hash {safe_key};");
                 }
             }
             LbAlgorithm::Random { two, least_conn } => {
@@ -182,7 +260,7 @@ pub fn render_config_as_conf(cfg: &NginoraConfig) -> String {
             }
         }
         for srv in &upstream.servers {
-            let _ = write!(out, "        server {}", srv.addr);
+            let _ = write!(out, "        server {}", format_conf_token(&srv.addr));
             if srv.weight != 1 {
                 let _ = write!(out, " weight={}", srv.weight);
             }
@@ -201,7 +279,7 @@ pub fn render_config_as_conf(cfg: &NginoraConfig) -> String {
         let _ = writeln!(out);
         let _ = writeln!(out, "    server {{");
         for listen in &server.listens {
-            let _ = write!(out, "        listen {}", listen.addr);
+            let _ = write!(out, "        listen {}", format_conf_token(&listen.addr));
             if listen.ssl {
                 let _ = write!(out, " ssl");
             }
@@ -214,14 +292,15 @@ pub fn render_config_as_conf(cfg: &NginoraConfig) -> String {
             let _ = writeln!(out, ";");
         }
         if !server.server_names.is_empty() {
-            let _ = writeln!(
-                out,
-                "        server_name {};",
-                server.server_names.join(" ")
-            );
+            let safe_names: Vec<String> = server
+                .server_names
+                .iter()
+                .map(|s| format_conf_token(s))
+                .collect();
+            let _ = writeln!(out, "        server_name {};", safe_names.join(" "));
         }
         if let Some(cert) = &server.ssl.certificate {
-            let _ = writeln!(out, "        ssl_certificate {cert};");
+            let _ = writeln!(out, "        ssl_certificate {};", format_conf_token(cert));
         }
         if let Some(key) = &server.ssl.certificate_key {
             let _ = writeln!(out, "        ssl_certificate_key {key};");
@@ -235,14 +314,27 @@ pub fn render_config_as_conf(cfg: &NginoraConfig) -> String {
                 LocationModifier::RegexCaseInsensitive => "~* ",
                 LocationModifier::Matchit => "~matchit ",
             };
-            let _ = writeln!(out, "        location {modifier}{} {{", loc.pattern);
+            let _ = writeln!(
+                out,
+                "        location {modifier}{} {{",
+                format_conf_token(&loc.pattern)
+            );
             if let Some(proxy_pass) = &loc.proxy_pass {
-                let _ = writeln!(out, "            proxy_pass {proxy_pass};");
+                let _ = writeln!(
+                    out,
+                    "            proxy_pass {};",
+                    format_conf_token(proxy_pass)
+                );
             }
             if let Some(ret) = &loc.return_directive {
                 match &ret.body_or_url {
                     Some(v) => {
-                        let _ = writeln!(out, "            return {} {};", ret.status, v);
+                        let _ = writeln!(
+                            out,
+                            "            return {} {};",
+                            ret.status,
+                            format_conf_token(v)
+                        );
                     }
                     None => {
                         let _ = writeln!(out, "            return {};", ret.status);

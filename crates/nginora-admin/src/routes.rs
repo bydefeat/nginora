@@ -1,15 +1,21 @@
 //! Axum 0.8 REST/JSON router exposing all 25 OpenAPI 3.1 endpoints from
-//! `docs/api/openapi-admin-v1.yaml` plus `diff`, `overlay`, `waf/mode`, `waf/ratelimits`, and `audit`.
+//! `docs/api/openapi-admin-v1.yaml` plus `diff`, `overlay`, `waf/mode`, `waf/ratelimits`, and `audit`,
+//! hardened with per-route body limits, Viewer parse concurrency caps, DNS-rebinding `Host` guards,
+//! and browser CSRF / cross-origin defenses (`NGN-SEC-038`, `NGN-SEC-039`).
 
 use std::sync::Arc;
 
 use axum::body::Bytes;
-use axum::extract::{Extension, Path, Query, State};
-use axum::http::header::{CONTENT_TYPE, ETAG};
-use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::extract::{DefaultBodyLimit, Extension, Path, Query, Request, State};
+use axum::http::header::{
+    AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, ETAG, HOST, ORIGIN, X_CONTENT_TYPE_OPTIONS,
+};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, patch, post};
 use axum::{Json, Router};
+use tokio::sync::Semaphore;
 
 use crate::auth::{ActorIdentity, ConnectionPeer, Role, parse_if_match_epoch};
 use crate::coordinator::ControlPlaneCoordinator;
@@ -23,18 +29,35 @@ use crate::models::{
 };
 use crate::render::render_config_as_conf;
 
+/// Default maximum request body size (`64 KiB`) for JSON control/overlay endpoints (`NGN-SEC-039`).
+pub const CONTROL_JSON_BODY_LIMIT: usize = 64 * 1024;
+
+/// Maximum request body size (`1 MiB`) for config validate/diff/reload and PEM cert uploads (`NGN-SEC-039`).
+pub const CONFIG_CERT_BODY_LIMIT: usize = 1024 * 1024;
+
+/// Maximum concurrent `Viewer` `spawn_blocking` configuration parse jobs (`NGN-SEC-039`).
+pub const MAX_CONCURRENT_VIEWER_CONFIG_PARSES: usize = 8;
+
+#[derive(Clone)]
+struct RouterState {
+    coord: Arc<ControlPlaneCoordinator>,
+    viewer_parse_gate: Arc<Semaphore>,
+}
+
 /// Builds the complete `/v1/*` (and `/api/v1/*` alias) Axum [`Router`] backed by `coordinator`.
 pub fn build_router(coordinator: Arc<ControlPlaneCoordinator>) -> Router {
-    let v1 = Router::new()
+    let state = RouterState {
+        coord: Arc::clone(&coordinator),
+        viewer_parse_gate: Arc::new(Semaphore::new(MAX_CONCURRENT_VIEWER_CONFIG_PARSES)),
+    };
+
+    let control_routes = Router::new()
         // System (3 OpenAPI endpoints)
         .route("/v1/health", get(get_health))
         .route("/v1/status", get(get_status))
         .route("/v1/metrics", get(get_metrics))
-        // Config (4 OpenAPI endpoints + /v1/config/diff)
+        // Config read + rollback
         .route("/v1/config", get(get_config))
-        .route("/v1/config/validate", post(validate_config))
-        .route("/v1/config/diff", post(diff_config))
-        .route("/v1/config/reload", post(reload_config))
         .route("/v1/config/rollback", post(rollback_config))
         // Upstreams (7 OpenAPI endpoints)
         .route("/v1/upstreams", get(list_upstreams))
@@ -64,9 +87,8 @@ pub fn build_router(coordinator: Arc<ControlPlaneCoordinator>) -> Router {
         .route("/v1/waf/rules/reload", post(reload_waf_rules))
         .route("/v1/waf/mode", patch(patch_waf_mode))
         .route("/v1/waf/ratelimits", get(list_waf_rate_limits))
-        // Certificates & ACME (3 OpenAPI endpoints)
+        // Certificates & ACME (list + renew)
         .route("/v1/certs", get(list_certs))
-        .route("/v1/certs/upload", post(upload_cert))
         .route("/v1/certs/{domain}/renew", post(renew_acme_cert))
         // Cache & Routing (2 OpenAPI endpoints)
         .route("/v1/cache/purge", post(purge_cache))
@@ -74,9 +96,190 @@ pub fn build_router(coordinator: Arc<ControlPlaneCoordinator>) -> Router {
         // Overlay & Audit inspection
         .route("/v1/overlay", get(get_overlay))
         .route("/v1/audit", get(get_audit))
-        .with_state(coordinator);
+        .layer(DefaultBodyLimit::max(CONTROL_JSON_BODY_LIMIT));
 
-    Router::new().merge(v1.clone()).nest("/api", v1)
+    let large_payload_routes = Router::new()
+        .route("/v1/config/validate", post(validate_config))
+        .route("/v1/config/diff", post(diff_config))
+        .route("/v1/config/reload", post(reload_config))
+        .route("/v1/certs/upload", post(upload_cert))
+        .layer(DefaultBodyLimit::max(CONFIG_CERT_BODY_LIMIT));
+
+    let v1 = control_routes.merge(large_payload_routes).with_state(state);
+
+    Router::new()
+        .merge(v1.clone())
+        .nest("/api", v1)
+        .layer(middleware::from_fn_with_state(
+            coordinator,
+            security_headers_and_csrf_guard,
+        ))
+}
+
+/// Enforces DNS-rebinding `Host` checks, browser `Origin` / `Sec-Fetch-Site` CSRF rejection,
+/// ambient-credential TCP mutation `Content-Type` / anti-CSRF header gating, and response
+/// security headers (`NGN-SEC-038`).
+async fn security_headers_and_csrf_guard(
+    State(coord): State<Arc<ControlPlaneCoordinator>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    if let Err(err) = check_csrf_and_host_policy(&coord, &req) {
+        let mut resp = err.into_response();
+        attach_security_response_headers(resp.headers_mut());
+        return resp;
+    }
+
+    let mut resp = next.run(req).await;
+    attach_security_response_headers(resp.headers_mut());
+    resp
+}
+
+fn attach_security_response_headers(headers: &mut HeaderMap) {
+    headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+}
+
+fn check_csrf_and_host_policy(
+    coord: &ControlPlaneCoordinator,
+    req: &Request,
+) -> Result<(), AdminError> {
+    let headers = req.headers();
+
+    // 1. Reject cross-site Fetch Metadata requests (`Sec-Fetch-Site: cross-site`).
+    if let Some(sfs) = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok())
+        && sfs.trim().eq_ignore_ascii_case("cross-site")
+    {
+        return Err(AdminError::forbidden(
+            "NGN-E0403",
+            "cross-site browser requests are forbidden on Admin API",
+        ));
+    }
+
+    // 2. Reject browser `Origin` headers (Admin API is a non-CORS CLI/machine Control Plane).
+    if headers.contains_key(ORIGIN) {
+        return Err(AdminError::forbidden(
+            "NGN-E0403",
+            "browser Origin header rejected by Admin API CSRF protection",
+        ));
+    }
+
+    let peer = req.extensions().get::<ConnectionPeer>();
+
+    // 3. DNS-rebinding protection on loopback TCP listeners: verify `Host` is a loopback authority.
+    let is_loopback_listener = is_loopback_admin_listen(&coord.admin_config().listen);
+    if matches!(peer, Some(ConnectionPeer::Tcp { .. })) && is_loopback_listener {
+        match headers.get(HOST).and_then(|v| v.to_str().ok()) {
+            Some(raw_host) if is_trusted_loopback_host_header(raw_host) => {}
+            Some(raw_host) => {
+                return Err(AdminError::forbidden(
+                    "NGN-E0403",
+                    format!("untrusted Host header '{raw_host}' rejected on loopback Admin API"),
+                ));
+            }
+            None => {
+                return Err(AdminError::forbidden(
+                    "NGN-E0403",
+                    "missing Host header rejected on loopback Admin API",
+                ));
+            }
+        }
+    } else if let Some(raw_host) = headers.get(HOST).and_then(|v| v.to_str().ok())
+        && is_loopback_listener
+        && !is_trusted_loopback_host_header(raw_host)
+    {
+        return Err(AdminError::forbidden(
+            "NGN-E0403",
+            format!("untrusted Host header '{raw_host}' rejected on loopback Admin API"),
+        ));
+    }
+
+    // 4. Mutating endpoints: block browser form Content-Types unconditionally, and on TCP
+    //    connections without an explicit `Authorization` header (e.g., ambient browser mTLS or
+    //    unauthenticated loopback), require `Content-Type: application/json` or an explicit
+    //    anti-CSRF header (`X-Nginora-Admin` / `X-Requested-With`).
+    let method = req.method();
+    if matches!(
+        *method,
+        Method::POST | Method::PUT | Method::PATCH | Method::DELETE
+    ) {
+        let content_type = headers
+            .get(CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.to_ascii_lowercase());
+
+        if let Some(ref ct) = content_type
+            && (ct.starts_with("application/x-www-form-urlencoded")
+                || ct.starts_with("multipart/form-data"))
+        {
+            return Err(AdminError::forbidden(
+                "NGN-E0403",
+                "HTML form Content-Type rejected by Admin API CSRF protection",
+            ));
+        }
+
+        let has_auth_header = headers.contains_key(AUTHORIZATION);
+        let has_csrf_header =
+            headers.contains_key("x-nginora-admin") || headers.contains_key("x-requested-with");
+        let is_json_ct = content_type
+            .as_deref()
+            .is_some_and(|ct| ct.contains("application/json"));
+
+        if matches!(peer, Some(ConnectionPeer::Tcp { .. }))
+            && !has_auth_header
+            && !is_json_ct
+            && !has_csrf_header
+        {
+            return Err(AdminError::forbidden(
+                "NGN-E0403",
+                "mutating TCP request without Bearer token requires 'Content-Type: application/json' or 'X-Nginora-Admin' header",
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+fn is_loopback_admin_listen(listen: &str) -> bool {
+    let trimmed = listen.trim();
+    if trimmed.starts_with("unix:") {
+        return false;
+    }
+    trimmed.starts_with("127.")
+        || trimmed.starts_with("[::1]")
+        || trimmed.starts_with("localhost:")
+        || trimmed == "localhost"
+}
+
+fn is_trusted_loopback_host_header(raw_host: &str) -> bool {
+    let trimmed = raw_host.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        let Some((ipv6, after)) = rest.split_once(']') else {
+            return false;
+        };
+        if !after.is_empty() {
+            let Some(port) = after.strip_prefix(':') else {
+                return false;
+            };
+            if port.parse::<u16>().is_err() {
+                return false;
+            }
+        }
+        return ipv6 == "::1";
+    }
+    let host_only = match trimmed.split_once(':') {
+        Some((h, port)) => {
+            if port.parse::<u16>().is_err() {
+                return false;
+            }
+            h
+        }
+        None => trimmed,
+    };
+    host_only.eq_ignore_ascii_case("localhost") || host_only == "127.0.0.1"
 }
 
 fn auth_check(
@@ -102,35 +305,50 @@ fn is_json_content_type(headers: &HeaderMap) -> bool {
 // ============================================================================
 
 async fn get_health(
-    State(coord): State<Arc<ControlPlaneCoordinator>>,
+    State(state): State<RouterState>,
     peer: Option<Extension<ConnectionPeer>>,
     headers: HeaderMap,
 ) -> Result<Json<HealthResponse>, AdminError> {
-    let _actor = auth_check(&coord, peer.as_ref().map(|e| &e.0), &headers, Role::Viewer)?;
-    let snap = coord.current_snapshot();
+    let _actor = auth_check(
+        &state.coord,
+        peer.as_ref().map(|e| &e.0),
+        &headers,
+        Role::Viewer,
+    )?;
+    let snap = state.coord.current_snapshot();
     Ok(Json(HealthResponse {
         status: "ok".to_owned(),
         epoch: snap.epoch,
-        uptime_secs: coord.uptime_secs(),
+        uptime_secs: state.coord.uptime_secs(),
     }))
 }
 
 async fn get_status(
-    State(coord): State<Arc<ControlPlaneCoordinator>>,
+    State(state): State<RouterState>,
     peer: Option<Extension<ConnectionPeer>>,
     headers: HeaderMap,
 ) -> Result<Json<crate::models::StatusResponse>, AdminError> {
-    let _actor = auth_check(&coord, peer.as_ref().map(|e| &e.0), &headers, Role::Viewer)?;
-    Ok(Json(coord.status().await))
+    let _actor = auth_check(
+        &state.coord,
+        peer.as_ref().map(|e| &e.0),
+        &headers,
+        Role::Viewer,
+    )?;
+    Ok(Json(state.coord.status().await))
 }
 
 async fn get_metrics(
-    State(coord): State<Arc<ControlPlaneCoordinator>>,
+    State(state): State<RouterState>,
     peer: Option<Extension<ConnectionPeer>>,
     headers: HeaderMap,
 ) -> Result<Response, AdminError> {
-    let _actor = auth_check(&coord, peer.as_ref().map(|e| &e.0), &headers, Role::Viewer)?;
-    let body = coord.metrics_text();
+    let _actor = auth_check(
+        &state.coord,
+        peer.as_ref().map(|e| &e.0),
+        &headers,
+        Role::Viewer,
+    )?;
+    let body = state.coord.metrics_text();
     Ok((
         StatusCode::OK,
         [(
@@ -147,13 +365,18 @@ async fn get_metrics(
 // ============================================================================
 
 async fn get_config(
-    State(coord): State<Arc<ControlPlaneCoordinator>>,
+    State(state): State<RouterState>,
     peer: Option<Extension<ConnectionPeer>>,
     headers: HeaderMap,
     Query(query): Query<GetConfigQuery>,
 ) -> Result<Response, AdminError> {
-    let _actor = auth_check(&coord, peer.as_ref().map(|e| &e.0), &headers, Role::Viewer)?;
-    let (epoch, base, overlay, effective) = coord.config_views().await;
+    let _actor = auth_check(
+        &state.coord,
+        peer.as_ref().map(|e| &e.0),
+        &headers,
+        Role::Viewer,
+    )?;
+    let (epoch, base, overlay, effective) = state.coord.config_views().await;
 
     let view = query.view.as_deref().unwrap_or("effective");
     let format = query.format.as_deref().unwrap_or("json");
@@ -228,41 +451,66 @@ async fn get_config(
 }
 
 async fn validate_config(
-    State(coord): State<Arc<ControlPlaneCoordinator>>,
+    State(state): State<RouterState>,
     peer: Option<Extension<ConnectionPeer>>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Json<crate::models::ValidationResponse>, AdminError> {
-    let _actor = auth_check(&coord, peer.as_ref().map(|e| &e.0), &headers, Role::Viewer)?;
+    let _actor = auth_check(
+        &state.coord,
+        peer.as_ref().map(|e| &e.0),
+        &headers,
+        Role::Viewer,
+    )?;
+    let _permit = state
+        .viewer_parse_gate
+        .acquire()
+        .await
+        .map_err(|_| AdminError::internal("config validation semaphore closed"))?;
     let text = String::from_utf8(body.to_vec())
         .map_err(|_| AdminError::bad_request("request body must be valid UTF-8"))?;
     let is_json = is_json_content_type(&headers);
-    let result = coord.validate_candidate(text, is_json).await?;
+    let result = state.coord.validate_candidate(text, is_json).await?;
     Ok(Json(result))
 }
 
 async fn diff_config(
-    State(coord): State<Arc<ControlPlaneCoordinator>>,
+    State(state): State<RouterState>,
     peer: Option<Extension<ConnectionPeer>>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Json<crate::models::ConfigDiffResponse>, AdminError> {
-    let _actor = auth_check(&coord, peer.as_ref().map(|e| &e.0), &headers, Role::Viewer)?;
+    let _actor = auth_check(
+        &state.coord,
+        peer.as_ref().map(|e| &e.0),
+        &headers,
+        Role::Viewer,
+    )?;
+    let _permit = state
+        .viewer_parse_gate
+        .acquire()
+        .await
+        .map_err(|_| AdminError::internal("config diff semaphore closed"))?;
     let text = String::from_utf8(body.to_vec())
         .map_err(|_| AdminError::bad_request("request body must be valid UTF-8"))?;
     let is_json = is_json_content_type(&headers);
-    let result = coord.diff_candidate(text, is_json).await?;
+    let result = state.coord.diff_candidate(text, is_json).await?;
     Ok(Json(result))
 }
 
 async fn reload_config(
-    State(coord): State<Arc<ControlPlaneCoordinator>>,
+    State(state): State<RouterState>,
     peer: Option<Extension<ConnectionPeer>>,
     headers: HeaderMap,
     Query(query): Query<ReloadConfigQuery>,
     body: Bytes,
 ) -> Result<Json<crate::models::ReloadResponse>, AdminError> {
-    let actor = auth_check(&coord, peer.as_ref().map(|e| &e.0), &headers, Role::Admin)?;
+    let actor = auth_check(
+        &state.coord,
+        peer.as_ref().map(|e| &e.0),
+        &headers,
+        Role::Admin,
+    )?;
     let if_match = parse_if_match_epoch(&headers)?;
     let pushed_body = if body.is_empty() {
         None
@@ -271,19 +519,25 @@ async fn reload_config(
             .map_err(|_| AdminError::bad_request("pushed config body must be valid UTF-8"))?;
         Some((text, is_json_content_type(&headers)))
     };
-    let resp = coord
+    let resp = state
+        .coord
         .reload_config(&actor, if_match, query.reset_overlay, pushed_body)
         .await?;
     Ok(Json(resp))
 }
 
 async fn rollback_config(
-    State(coord): State<Arc<ControlPlaneCoordinator>>,
+    State(state): State<RouterState>,
     peer: Option<Extension<ConnectionPeer>>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Json<crate::models::ReloadResponse>, AdminError> {
-    let actor = auth_check(&coord, peer.as_ref().map(|e| &e.0), &headers, Role::Admin)?;
+    let actor = auth_check(
+        &state.coord,
+        peer.as_ref().map(|e| &e.0),
+        &headers,
+        Role::Admin,
+    )?;
     let if_match = parse_if_match_epoch(&headers)?;
     let req: RollbackRequest = if body.is_empty() {
         RollbackRequest::default()
@@ -291,7 +545,8 @@ async fn rollback_config(
         serde_json::from_slice(&body)
             .map_err(|err| AdminError::bad_request(format!("invalid rollback JSON body: {err}")))?
     };
-    let resp = coord
+    let resp = state
+        .coord
         .rollback_config(&actor, if_match, req.target_epoch)
         .await?;
     Ok(Json(resp))
@@ -302,48 +557,59 @@ async fn rollback_config(
 // ============================================================================
 
 async fn list_upstreams(
-    State(coord): State<Arc<ControlPlaneCoordinator>>,
+    State(state): State<RouterState>,
     peer: Option<Extension<ConnectionPeer>>,
     headers: HeaderMap,
 ) -> Result<Json<UpstreamListResponse>, AdminError> {
-    let _actor = auth_check(&coord, peer.as_ref().map(|e| &e.0), &headers, Role::Viewer)?;
-    let (epoch, upstreams) = coord.list_upstreams().await;
+    let _actor = auth_check(
+        &state.coord,
+        peer.as_ref().map(|e| &e.0),
+        &headers,
+        Role::Viewer,
+    )?;
+    let (epoch, upstreams) = state.coord.list_upstreams().await;
     Ok(Json(UpstreamListResponse { epoch, upstreams }))
 }
 
 async fn get_upstream(
-    State(coord): State<Arc<ControlPlaneCoordinator>>,
+    State(state): State<RouterState>,
     peer: Option<Extension<ConnectionPeer>>,
     headers: HeaderMap,
     Path(name): Path<String>,
 ) -> Result<Json<crate::models::UpstreamDetail>, AdminError> {
-    let _actor = auth_check(&coord, peer.as_ref().map(|e| &e.0), &headers, Role::Viewer)?;
-    let detail = coord.get_upstream(&name).await?;
+    let _actor = auth_check(
+        &state.coord,
+        peer.as_ref().map(|e| &e.0),
+        &headers,
+        Role::Viewer,
+    )?;
+    let detail = state.coord.get_upstream(&name).await?;
     Ok(Json(detail))
 }
 
 async fn add_upstream_server(
-    State(coord): State<Arc<ControlPlaneCoordinator>>,
+    State(state): State<RouterState>,
     peer: Option<Extension<ConnectionPeer>>,
     headers: HeaderMap,
     Path(name): Path<String>,
     Json(req): Json<AddUpstreamServerRequest>,
 ) -> Result<(StatusCode, Json<crate::models::MutationAck>), AdminError> {
     let actor = auth_check(
-        &coord,
+        &state.coord,
         peer.as_ref().map(|e| &e.0),
         &headers,
         Role::Operator,
     )?;
     let if_match = parse_if_match_epoch(&headers)?;
-    let ack = coord
+    let ack = state
+        .coord
         .add_upstream_server(&actor, &name, if_match, req)
         .await?;
     Ok((StatusCode::CREATED, Json(ack)))
 }
 
 async fn patch_upstream_server_by_query(
-    State(coord): State<Arc<ControlPlaneCoordinator>>,
+    State(state): State<RouterState>,
     peer: Option<Extension<ConnectionPeer>>,
     headers: HeaderMap,
     Path(name): Path<String>,
@@ -351,72 +617,76 @@ async fn patch_upstream_server_by_query(
     Json(req): Json<PatchUpstreamServerRequest>,
 ) -> Result<Json<crate::models::MutationAck>, AdminError> {
     let actor = auth_check(
-        &coord,
+        &state.coord,
         peer.as_ref().map(|e| &e.0),
         &headers,
         Role::Operator,
     )?;
     let if_match = parse_if_match_epoch(&headers)?;
-    let ack = coord
+    let ack = state
+        .coord
         .patch_upstream_server(&actor, &name, &query.addr, if_match, req)
         .await?;
     Ok(Json(ack))
 }
 
 async fn patch_upstream_server_by_path(
-    State(coord): State<Arc<ControlPlaneCoordinator>>,
+    State(state): State<RouterState>,
     peer: Option<Extension<ConnectionPeer>>,
     headers: HeaderMap,
     Path((name, addr)): Path<(String, String)>,
     Json(req): Json<PatchUpstreamServerRequest>,
 ) -> Result<Json<crate::models::MutationAck>, AdminError> {
     let actor = auth_check(
-        &coord,
+        &state.coord,
         peer.as_ref().map(|e| &e.0),
         &headers,
         Role::Operator,
     )?;
     let if_match = parse_if_match_epoch(&headers)?;
-    let ack = coord
+    let ack = state
+        .coord
         .patch_upstream_server(&actor, &name, &addr, if_match, req)
         .await?;
     Ok(Json(ack))
 }
 
 async fn delete_upstream_server_by_query(
-    State(coord): State<Arc<ControlPlaneCoordinator>>,
+    State(state): State<RouterState>,
     peer: Option<Extension<ConnectionPeer>>,
     headers: HeaderMap,
     Path(name): Path<String>,
     Query(query): Query<ServerAddrQuery>,
 ) -> Result<Json<crate::models::MutationAck>, AdminError> {
     let actor = auth_check(
-        &coord,
+        &state.coord,
         peer.as_ref().map(|e| &e.0),
         &headers,
         Role::Operator,
     )?;
     let if_match = parse_if_match_epoch(&headers)?;
-    let ack = coord
+    let ack = state
+        .coord
         .delete_upstream_server(&actor, &name, &query.addr, if_match)
         .await?;
     Ok(Json(ack))
 }
 
 async fn delete_upstream_server_by_path(
-    State(coord): State<Arc<ControlPlaneCoordinator>>,
+    State(state): State<RouterState>,
     peer: Option<Extension<ConnectionPeer>>,
     headers: HeaderMap,
     Path((name, addr)): Path<(String, String)>,
 ) -> Result<Json<crate::models::MutationAck>, AdminError> {
     let actor = auth_check(
-        &coord,
+        &state.coord,
         peer.as_ref().map(|e| &e.0),
         &headers,
         Role::Operator,
     )?;
     let if_match = parse_if_match_epoch(&headers)?;
-    let ack = coord
+    let ack = state
+        .coord
         .delete_upstream_server(&actor, &name, &addr, if_match)
         .await?;
     Ok(Json(ack))
@@ -427,115 +697,133 @@ async fn delete_upstream_server_by_path(
 // ============================================================================
 
 async fn get_waf_status(
-    State(coord): State<Arc<ControlPlaneCoordinator>>,
+    State(state): State<RouterState>,
     peer: Option<Extension<ConnectionPeer>>,
     headers: HeaderMap,
 ) -> Result<Json<crate::models::WafStatusResponse>, AdminError> {
-    let _actor = auth_check(&coord, peer.as_ref().map(|e| &e.0), &headers, Role::Viewer)?;
-    Ok(Json(coord.waf_status().await))
+    let _actor = auth_check(
+        &state.coord,
+        peer.as_ref().map(|e| &e.0),
+        &headers,
+        Role::Viewer,
+    )?;
+    Ok(Json(state.coord.waf_status().await))
 }
 
 async fn list_waf_bans(
-    State(coord): State<Arc<ControlPlaneCoordinator>>,
+    State(state): State<RouterState>,
     peer: Option<Extension<ConnectionPeer>>,
     headers: HeaderMap,
 ) -> Result<Json<WafBansListResponse>, AdminError> {
-    let _actor = auth_check(&coord, peer.as_ref().map(|e| &e.0), &headers, Role::Viewer)?;
-    let (epoch, bans) = coord.list_waf_bans().await;
+    let _actor = auth_check(
+        &state.coord,
+        peer.as_ref().map(|e| &e.0),
+        &headers,
+        Role::Viewer,
+    )?;
+    let (epoch, bans) = state.coord.list_waf_bans().await;
     Ok(Json(WafBansListResponse { epoch, bans }))
 }
 
 async fn create_waf_ban(
-    State(coord): State<Arc<ControlPlaneCoordinator>>,
+    State(state): State<RouterState>,
     peer: Option<Extension<ConnectionPeer>>,
     headers: HeaderMap,
     Json(req): Json<CreateWafBanRequest>,
 ) -> Result<(StatusCode, Json<crate::models::MutationAck>), AdminError> {
     let actor = auth_check(
-        &coord,
+        &state.coord,
         peer.as_ref().map(|e| &e.0),
         &headers,
         Role::Operator,
     )?;
     let if_match = parse_if_match_epoch(&headers)?;
-    let ack = coord.create_waf_ban(&actor, if_match, req).await?;
+    let ack = state.coord.create_waf_ban(&actor, if_match, req).await?;
     Ok((StatusCode::CREATED, Json(ack)))
 }
 
 async fn delete_waf_ban_by_query(
-    State(coord): State<Arc<ControlPlaneCoordinator>>,
+    State(state): State<RouterState>,
     peer: Option<Extension<ConnectionPeer>>,
     headers: HeaderMap,
     Query(query): Query<CidrQuery>,
 ) -> Result<Json<crate::models::MutationAck>, AdminError> {
     let actor = auth_check(
-        &coord,
+        &state.coord,
         peer.as_ref().map(|e| &e.0),
         &headers,
         Role::Operator,
     )?;
     let if_match = parse_if_match_epoch(&headers)?;
-    let ack = coord.delete_waf_ban(&actor, &query.cidr, if_match).await?;
+    let ack = state
+        .coord
+        .delete_waf_ban(&actor, &query.cidr, if_match)
+        .await?;
     Ok(Json(ack))
 }
 
 async fn delete_waf_ban_by_path(
-    State(coord): State<Arc<ControlPlaneCoordinator>>,
+    State(state): State<RouterState>,
     peer: Option<Extension<ConnectionPeer>>,
     headers: HeaderMap,
     Path(cidr): Path<String>,
 ) -> Result<Json<crate::models::MutationAck>, AdminError> {
     let actor = auth_check(
-        &coord,
+        &state.coord,
         peer.as_ref().map(|e| &e.0),
         &headers,
         Role::Operator,
     )?;
     let if_match = parse_if_match_epoch(&headers)?;
-    let ack = coord.delete_waf_ban(&actor, &cidr, if_match).await?;
+    let ack = state.coord.delete_waf_ban(&actor, &cidr, if_match).await?;
     Ok(Json(ack))
 }
 
 async fn reload_waf_rules(
-    State(coord): State<Arc<ControlPlaneCoordinator>>,
+    State(state): State<RouterState>,
     peer: Option<Extension<ConnectionPeer>>,
     headers: HeaderMap,
 ) -> Result<Json<crate::models::ReloadResponse>, AdminError> {
     let actor = auth_check(
-        &coord,
+        &state.coord,
         peer.as_ref().map(|e| &e.0),
         &headers,
         Role::Operator,
     )?;
     let if_match = parse_if_match_epoch(&headers)?;
-    let resp = coord.reload_waf_rules(&actor, if_match).await?;
+    let resp = state.coord.reload_waf_rules(&actor, if_match).await?;
     Ok(Json(resp))
 }
 
 async fn patch_waf_mode(
-    State(coord): State<Arc<ControlPlaneCoordinator>>,
+    State(state): State<RouterState>,
     peer: Option<Extension<ConnectionPeer>>,
     headers: HeaderMap,
     Json(req): Json<PatchWafModeRequest>,
 ) -> Result<Json<crate::models::MutationAck>, AdminError> {
     let actor = auth_check(
-        &coord,
+        &state.coord,
         peer.as_ref().map(|e| &e.0),
         &headers,
         Role::Operator,
     )?;
     let if_match = parse_if_match_epoch(&headers)?;
-    let ack = coord.patch_waf_mode(&actor, if_match, req).await?;
+    let ack = state.coord.patch_waf_mode(&actor, if_match, req).await?;
     Ok(Json(ack))
 }
 
 async fn list_waf_rate_limits(
-    State(coord): State<Arc<ControlPlaneCoordinator>>,
+    State(state): State<RouterState>,
     peer: Option<Extension<ConnectionPeer>>,
     headers: HeaderMap,
 ) -> Result<Json<crate::models::WafRateLimitsResponse>, AdminError> {
-    let _actor = auth_check(&coord, peer.as_ref().map(|e| &e.0), &headers, Role::Viewer)?;
-    Ok(Json(coord.list_rate_limits()))
+    let _actor = auth_check(
+        &state.coord,
+        peer.as_ref().map(|e| &e.0),
+        &headers,
+        Role::Viewer,
+    )?;
+    Ok(Json(state.coord.list_rate_limits()))
 }
 
 // ============================================================================
@@ -543,41 +831,51 @@ async fn list_waf_rate_limits(
 // ============================================================================
 
 async fn list_certs(
-    State(coord): State<Arc<ControlPlaneCoordinator>>,
+    State(state): State<RouterState>,
     peer: Option<Extension<ConnectionPeer>>,
     headers: HeaderMap,
 ) -> Result<Json<CertListResponse>, AdminError> {
-    let _actor = auth_check(&coord, peer.as_ref().map(|e| &e.0), &headers, Role::Viewer)?;
+    let _actor = auth_check(
+        &state.coord,
+        peer.as_ref().map(|e| &e.0),
+        &headers,
+        Role::Viewer,
+    )?;
     Ok(Json(CertListResponse {
-        certs: coord.list_certs(),
+        certs: state.coord.list_certs(),
     }))
 }
 
 async fn upload_cert(
-    State(coord): State<Arc<ControlPlaneCoordinator>>,
+    State(state): State<RouterState>,
     peer: Option<Extension<ConnectionPeer>>,
     headers: HeaderMap,
     Json(req): Json<CertUploadRequest>,
 ) -> Result<(StatusCode, Json<crate::models::MutationAck>), AdminError> {
-    let actor = auth_check(&coord, peer.as_ref().map(|e| &e.0), &headers, Role::Admin)?;
+    let actor = auth_check(
+        &state.coord,
+        peer.as_ref().map(|e| &e.0),
+        &headers,
+        Role::Admin,
+    )?;
     let if_match = parse_if_match_epoch(&headers)?;
-    let ack = coord.upload_cert(&actor, if_match, req).await?;
+    let ack = state.coord.upload_cert(&actor, if_match, req).await?;
     Ok((StatusCode::CREATED, Json(ack)))
 }
 
 async fn renew_acme_cert(
-    State(coord): State<Arc<ControlPlaneCoordinator>>,
+    State(state): State<RouterState>,
     peer: Option<Extension<ConnectionPeer>>,
     headers: HeaderMap,
     Path(domain): Path<String>,
 ) -> Result<(StatusCode, Json<crate::models::AcmeRenewResponse>), AdminError> {
     let actor = auth_check(
-        &coord,
+        &state.coord,
         peer.as_ref().map(|e| &e.0),
         &headers,
         Role::Operator,
     )?;
-    let resp = coord.renew_acme_cert(&actor, &domain).await?;
+    let resp = state.coord.renew_acme_cert(&actor, &domain).await?;
     Ok((StatusCode::ACCEPTED, Json(resp)))
 }
 
@@ -586,50 +884,65 @@ async fn renew_acme_cert(
 // ============================================================================
 
 async fn purge_cache(
-    State(coord): State<Arc<ControlPlaneCoordinator>>,
+    State(state): State<RouterState>,
     peer: Option<Extension<ConnectionPeer>>,
     headers: HeaderMap,
     Json(req): Json<CachePurgeRequest>,
 ) -> Result<Json<crate::models::CachePurgeResponse>, AdminError> {
     let actor = auth_check(
-        &coord,
+        &state.coord,
         peer.as_ref().map(|e| &e.0),
         &headers,
         Role::Operator,
     )?;
-    let resp = coord.purge_cache(&actor, req).await?;
+    let resp = state.coord.purge_cache(&actor, req).await?;
     Ok(Json(resp))
 }
 
 async fn explain_route(
-    State(coord): State<Arc<ControlPlaneCoordinator>>,
+    State(state): State<RouterState>,
     peer: Option<Extension<ConnectionPeer>>,
     headers: HeaderMap,
     Json(req): Json<RouteExplainRequest>,
 ) -> Result<Json<crate::models::RouteExplainResponse>, AdminError> {
-    let _actor = auth_check(&coord, peer.as_ref().map(|e| &e.0), &headers, Role::Viewer)?;
-    Ok(Json(coord.explain_route(&req)))
+    let _actor = auth_check(
+        &state.coord,
+        peer.as_ref().map(|e| &e.0),
+        &headers,
+        Role::Viewer,
+    )?;
+    Ok(Json(state.coord.explain_route(&req)))
 }
 
 async fn get_overlay(
-    State(coord): State<Arc<ControlPlaneCoordinator>>,
+    State(state): State<RouterState>,
     peer: Option<Extension<ConnectionPeer>>,
     headers: HeaderMap,
 ) -> Result<Json<OverlayResponse>, AdminError> {
-    let _actor = auth_check(&coord, peer.as_ref().map(|e| &e.0), &headers, Role::Viewer)?;
-    let (epoch, _base, overlay, _effective) = coord.config_views().await;
+    let _actor = auth_check(
+        &state.coord,
+        peer.as_ref().map(|e| &e.0),
+        &headers,
+        Role::Viewer,
+    )?;
+    let (epoch, _base, overlay, _effective) = state.coord.config_views().await;
     Ok(Json(OverlayResponse { epoch, overlay }))
 }
 
 async fn get_audit(
-    State(coord): State<Arc<ControlPlaneCoordinator>>,
+    State(state): State<RouterState>,
     peer: Option<Extension<ConnectionPeer>>,
     headers: HeaderMap,
     Query(query): Query<AuditQuery>,
 ) -> Result<Json<AuditListResponse>, AdminError> {
-    let _actor = auth_check(&coord, peer.as_ref().map(|e| &e.0), &headers, Role::Viewer)?;
+    let _actor = auth_check(
+        &state.coord,
+        peer.as_ref().map(|e| &e.0),
+        &headers,
+        Role::Viewer,
+    )?;
     let limit = query.limit.unwrap_or(100).min(512);
-    let (entries, verification) = coord.audit().recent(limit).await;
+    let (entries, verification) = state.coord.audit().recent(limit).await;
     Ok(Json(AuditListResponse {
         verification,
         entries,

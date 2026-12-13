@@ -20,13 +20,24 @@ use nginora_admin::{
     WafRateLimitsResponse, WafStatusResponse,
 };
 use nginora_config::{
-    CacheZoneConfig, DurationSpec, LimitReqZoneConfig, ListenConfig, LocationConfig,
-    LocationModifier, NginoraConfig, RateSpec, ReloadTier, SecretString, ServerConfig,
-    ServerOverrideState, SizeBytes, UpstreamConfig, UpstreamServerConfig, WafConfig, WafMode,
-    WafRuleset,
+    AcmeChallenge, AcmeConfig, CacheZoneConfig, DurationSpec, LimitReqZoneConfig, ListenConfig,
+    LocationConfig, LocationModifier, NginoraConfig, RateSpec, ReloadTier, SecretString,
+    ServerConfig, ServerOverrideState, SizeBytes, UpstreamConfig, UpstreamServerConfig, WafConfig,
+    WafMode, WafRuleset,
 };
+use openssl::asn1::Asn1Time;
+use openssl::bn::BigNum;
+use openssl::ec::{EcGroup, EcKey};
+use openssl::hash::MessageDigest;
+use openssl::nid::Nid;
+use openssl::pkey::PKey;
+use openssl::ssl::{Ssl, SslConnector, SslMethod, SslVerifyMode};
+use openssl::x509::extension::{BasicConstraints, SubjectAlternativeName};
+use openssl::x509::{X509, X509NameBuilder};
+use std::pin::Pin;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UnixStream};
+use tokio_openssl::SslStream;
 use tower::ServiceExt;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -41,8 +52,53 @@ fn unique_tmp_path(name: &str) -> PathBuf {
     ))
 }
 
+fn generate_self_signed_leaf_pem(
+    dns_san: &str,
+) -> Result<(String, String), Box<dyn std::error::Error>> {
+    let group = EcGroup::from_curve_name(Nid::X9_62_PRIME256V1)?;
+    let ec_key = EcKey::generate(&group)?;
+    let pkey = PKey::from_ec_key(ec_key)?;
+
+    let mut name_b = X509NameBuilder::new()?;
+    name_b.append_entry_by_nid(Nid::COMMONNAME, dns_san)?;
+    let name = name_b.build();
+
+    let mut builder = X509::builder()?;
+    builder.set_version(2)?;
+    let serial = BigNum::from_u32(1)?.to_asn1_integer()?;
+    builder.set_serial_number(&serial)?;
+    builder.set_subject_name(&name)?;
+    builder.set_issuer_name(&name)?;
+    builder.set_pubkey(&pkey)?;
+    let not_before = Asn1Time::days_from_now(0)?;
+    let not_after = Asn1Time::days_from_now(30)?;
+    builder.set_not_before(&not_before)?;
+    builder.set_not_after(&not_after)?;
+    let bc = BasicConstraints::new().build()?;
+    builder.append_extension(bc)?;
+    let san = {
+        let ctx = builder.x509v3_context(None, None);
+        SubjectAlternativeName::new().dns(dns_san).build(&ctx)?
+    };
+    builder.append_extension(san)?;
+    builder.sign(&pkey, MessageDigest::sha256())?;
+    let cert = builder.build();
+
+    let cert_pem = String::from_utf8(cert.to_pem()?)?;
+    let key_pem = String::from_utf8(pkey.private_key_to_pem_pkcs8()?)?;
+    Ok((cert_pem, key_pem))
+}
+
 fn sample_config() -> NginoraConfig {
-    let mut cfg = NginoraConfig::default();
+    let mut cfg = NginoraConfig {
+        acme: Some(AcmeConfig {
+            email: "ops@example.com".to_owned(),
+            challenge: AcmeChallenge::TlsAlpn01,
+            ..AcmeConfig::default()
+        }),
+        ..NginoraConfig::default()
+    };
+    cfg.http.upstream_deny_cidrs.clear();
     cfg.http.waf = Some(WafConfig {
         mode: WafMode::Block,
         ruleset: WafRuleset::CrsCore,
@@ -698,7 +754,19 @@ async fn all_25_openapi_endpoints_and_audit_chain() -> TestResult {
     let rls: WafRateLimitsResponse = serde_json::from_slice(&body)?;
     assert_eq!(rls.limit_req_zones.len(), 1);
 
-    // 21, 22, 23. Certs list, upload (redacted privkey!), ACME renew
+    // 21, 22, 23. Certs list, upload (validated X.509 PEM + redacted privkey!), ACME renew
+    let (cert_pem, key_pem) = generate_self_signed_leaf_pem("api.example.com")?;
+    let key_secret_snippet: String = key_pem
+        .lines()
+        .nth(1)
+        .unwrap_or("BEGIN PRIVATE KEY")
+        .to_owned();
+    let upload_payload = serde_json::json!({
+        "fullchain_pem": cert_pem,
+        "privkey_pem": key_pem,
+        "domains": ["api.example.com"],
+    })
+    .to_string();
     let (st, _, _) = send(
         &router,
         Method::POST,
@@ -706,7 +774,7 @@ async fn all_25_openapi_endpoints_and_audit_chain() -> TestResult {
         adm,
         Some("\"24\""),
         Some("application/json"),
-        r#"{"fullchain_pem":"-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----","privkey_pem":"-----BEGIN PRIVATE KEY-----\nSECRET_KEY_MATERIAL_DO_NOT_LOG\n-----END PRIVATE KEY-----","domains":["api.example.com"]}"#,
+        upload_payload,
     )
     .await?;
     assert_eq!(st, StatusCode::CREATED);
@@ -808,7 +876,8 @@ async fn all_25_openapi_endpoints_and_audit_chain() -> TestResult {
 
     // Verify tamper-evident JSONL file on disk (and ensure private key NEVER appeared in audit log)
     let raw_jsonl = std::fs::read_to_string(&audit_path)?;
-    assert!(!raw_jsonl.contains("SECRET_KEY_MATERIAL_DO_NOT_LOG"));
+    assert!(!raw_jsonl.contains(&key_secret_snippet));
+    assert!(!raw_jsonl.contains("BEGIN PRIVATE KEY"));
     assert!(!raw_jsonl.contains("tok-admin-secret"));
     let disk_verify = AuditLog::verify_jsonl_str(&raw_jsonl)?;
     assert!(disk_verify.valid);
@@ -921,8 +990,85 @@ async fn tcp_mtls_and_non_loopback_plaintext_guard() -> TestResult {
     let err = AdminBindTarget::from_config("0.0.0.0:9443", None, false);
     assert!(err.is_err());
 
-    // Loopback TCP with verified mTLS identity works and enforces RBAC role from cert
+    // Generate real X.509 CA, server cert, and viewer client cert (`OU=viewers`)
+    let group = EcGroup::from_curve_name(Nid::X9_62_PRIME256V1)?;
+    let ca_key = PKey::from_ec_key(EcKey::generate(&group)?)?;
+    let mut ca_name_b = X509NameBuilder::new()?;
+    ca_name_b.append_entry_by_nid(Nid::COMMONNAME, "Nginora Admin Test CA")?;
+    let ca_name = ca_name_b.build();
+    let mut ca_b = X509::builder()?;
+    ca_b.set_version(2)?;
+    let ca_serial = BigNum::from_u32(100)?.to_asn1_integer()?;
+    let not_before = Asn1Time::days_from_now(0)?;
+    let not_after = Asn1Time::days_from_now(30)?;
+    ca_b.set_serial_number(&ca_serial)?;
+    ca_b.set_subject_name(&ca_name)?;
+    ca_b.set_issuer_name(&ca_name)?;
+    ca_b.set_pubkey(&ca_key)?;
+    ca_b.set_not_before(&not_before)?;
+    ca_b.set_not_after(&not_after)?;
+    ca_b.append_extension(BasicConstraints::new().critical().ca().build()?)?;
+    ca_b.sign(&ca_key, MessageDigest::sha256())?;
+    let ca_cert = ca_b.build();
+
+    let srv_key = PKey::from_ec_key(EcKey::generate(&group)?)?;
+    let mut srv_name_b = X509NameBuilder::new()?;
+    srv_name_b.append_entry_by_nid(Nid::COMMONNAME, "localhost")?;
+    let srv_name = srv_name_b.build();
+    let mut srv_b = X509::builder()?;
+    srv_b.set_version(2)?;
+    let srv_serial = BigNum::from_u32(101)?.to_asn1_integer()?;
+    srv_b.set_serial_number(&srv_serial)?;
+    srv_b.set_subject_name(&srv_name)?;
+    srv_b.set_issuer_name(&ca_name)?;
+    srv_b.set_pubkey(&srv_key)?;
+    srv_b.set_not_before(&not_before)?;
+    srv_b.set_not_after(&not_after)?;
+    let san = {
+        let ctx = srv_b.x509v3_context(Some(&ca_cert), None);
+        SubjectAlternativeName::new()
+            .dns("localhost")
+            .ip("127.0.0.1")
+            .build(&ctx)?
+    };
+    srv_b.append_extension(san)?;
+    srv_b.sign(&ca_key, MessageDigest::sha256())?;
+    let srv_cert = srv_b.build();
+
+    let cli_key = PKey::from_ec_key(EcKey::generate(&group)?)?;
+    let mut cli_name_b = X509NameBuilder::new()?;
+    cli_name_b.append_entry_by_nid(Nid::COMMONNAME, "dashboard")?;
+    cli_name_b.append_entry_by_nid(Nid::ORGANIZATIONALUNITNAME, "viewers")?;
+    let cli_name = cli_name_b.build();
+    let mut cli_b = X509::builder()?;
+    cli_b.set_version(2)?;
+    let cli_serial = BigNum::from_u32(102)?.to_asn1_integer()?;
+    cli_b.set_serial_number(&cli_serial)?;
+    cli_b.set_subject_name(&cli_name)?;
+    cli_b.set_issuer_name(&ca_name)?;
+    cli_b.set_pubkey(&cli_key)?;
+    cli_b.set_not_before(&not_before)?;
+    cli_b.set_not_after(&not_after)?;
+    cli_b.sign(&ca_key, MessageDigest::sha256())?;
+    let cli_cert = cli_b.build();
+
+    let ca_path = unique_tmp_path("mtls-ca.pem");
+    let srv_cert_path = unique_tmp_path("mtls-srv-cert.pem");
+    let srv_key_path = unique_tmp_path("mtls-srv-key.pem");
+    std::fs::write(&ca_path, ca_cert.to_pem()?)?;
+    std::fs::write(&srv_cert_path, srv_cert.to_pem()?)?;
+    std::fs::write(&srv_key_path, srv_key.private_key_to_pem_pkcs8()?)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&srv_key_path, std::fs::Permissions::from_mode(0o600))?;
+    }
+
     let admin_cfg = AdminApiConfig {
+        ssl: true,
+        ssl_certificate: Some(srv_cert_path.display().to_string()),
+        ssl_certificate_key: Some(SecretString::new(srv_key_path.display().to_string())),
+        ssl_client_certificate: Some(ca_path.display().to_string()),
         ssl_verify_client: true,
         ..AdminApiConfig::default()
     };
@@ -936,40 +1082,52 @@ async fn tcp_mtls_and_non_loopback_plaintext_guard() -> TestResult {
         uds_uid_roles: Vec::new(),
         allow_unauthenticated_loopback: false,
         require_mtls: true,
+        mtls_default_role: Role::Viewer,
+        mtls_subject_roles: Vec::new(),
     };
 
     let snap = RuntimeSnapshot::bootstrap(1, sample_config()).into_shared();
-    let coord = Arc::new(ControlPlaneCoordinator::new(snap, admin_cfg, None).with_auth(auth));
-    let mtls_viewer = ClientCertIdentity {
-        subject: "CN=dashboard,OU=viewers".to_owned(),
-        role: Role::Viewer,
-    };
+    let coord =
+        Arc::new(ControlPlaneCoordinator::new(snap, admin_cfg.clone(), None).with_auth(auth));
+
+    let mut conn_b = SslConnector::builder(SslMethod::tls_client())?;
+    conn_b.cert_store_mut().add_cert(ca_cert.clone())?;
+    conn_b.set_verify(SslVerifyMode::PEER);
+    conn_b.set_certificate(&cli_cert)?;
+    conn_b.set_private_key(&cli_key)?;
+    let connector = conn_b.build();
 
     let bind_addr: std::net::SocketAddr = "127.0.0.1:0".parse()?;
     let mut used_fallback = false;
     match AdminServer::new(Arc::clone(&coord))
-        .spawn_tcp(bind_addr, false, Some(mtls_viewer.clone()))
+        .spawn_tcp(bind_addr, true)
         .await
     {
         Ok(handle) => {
             let bound = handle.tcp_addr().ok_or("expected bound TCP address")?;
             match TcpStream::connect(bound).await {
-                Ok(mut stream) => {
-                    stream
+                Ok(tcp_stream) => {
+                    let ssl = connector.configure()?.into_ssl("localhost")?;
+                    let mut tls_stream = SslStream::new(ssl, tcp_stream)?;
+                    Pin::new(&mut tls_stream).connect().await?;
+                    tls_stream
                         .write_all(
                             b"GET /v1/health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
                         )
                         .await?;
                     let mut resp = Vec::new();
-                    stream.read_to_end(&mut resp).await?;
+                    tls_stream.read_to_end(&mut resp).await?;
                     assert!(String::from_utf8(resp)?.starts_with("HTTP/1.1 200 OK"));
 
-                    let mut stream2 = TcpStream::connect(bound).await?;
-                    stream2
-                        .write_all(b"POST /v1/config/reload HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    let tcp_stream2 = TcpStream::connect(bound).await?;
+                    let ssl2 = connector.configure()?.into_ssl("localhost")?;
+                    let mut tls_stream2 = SslStream::new(ssl2, tcp_stream2)?;
+                    Pin::new(&mut tls_stream2).connect().await?;
+                    tls_stream2
+                        .write_all(b"POST /v1/config/reload HTTP/1.1\r\nHost: localhost\r\nX-Nginora-Admin: 1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
                         .await?;
                     let mut resp2 = Vec::new();
-                    stream2.read_to_end(&mut resp2).await?;
+                    tls_stream2.read_to_end(&mut resp2).await?;
                     assert!(String::from_utf8(resp2)?.starts_with("HTTP/1.1 403 Forbidden"));
 
                     handle.shutdown();
@@ -988,45 +1146,59 @@ async fn tcp_mtls_and_non_loopback_plaintext_guard() -> TestResult {
     }
 
     if used_fallback {
+        let acceptor = Arc::new(nginora_admin::build_admin_ssl_acceptor(&admin_cfg)?);
         {
-            let (mut client, server_io) = tokio::io::duplex(16 * 1024);
+            let (client_io, server_io) = tokio::io::duplex(16 * 1024);
             let srv = AdminServer::new(Arc::clone(&coord));
-            let peer = nginora_admin::ConnectionPeer::Tcp {
-                remote_addr: "127.0.0.1:55555".to_owned(),
-                mtls_client: Some(mtls_viewer.clone()),
-            };
+            let acc = Arc::clone(&acceptor);
             let task = tokio::spawn(async move {
-                srv.serve_io(server_io, peer).await;
+                srv.serve_tls_io(server_io, "127.0.0.1:55555".to_owned(), &acc)
+                    .await;
             });
-            client
+            let ssl: Ssl = connector.configure()?.into_ssl("localhost")?;
+            let mut tls_client = SslStream::new(ssl, client_io)?;
+            Pin::new(&mut tls_client).connect().await?;
+            tls_client
                 .write_all(
                     b"GET /api/v1/health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
                 )
                 .await?;
             let mut resp = Vec::new();
-            client.read_to_end(&mut resp).await?;
+            tls_client.read_to_end(&mut resp).await?;
             task.await?;
             assert!(String::from_utf8(resp)?.starts_with("HTTP/1.1 200 OK"));
         }
         {
-            let (mut client, server_io) = tokio::io::duplex(16 * 1024);
+            let (client_io, server_io) = tokio::io::duplex(16 * 1024);
             let srv = AdminServer::new(Arc::clone(&coord));
-            let peer = nginora_admin::ConnectionPeer::Tcp {
-                remote_addr: "127.0.0.1:55556".to_owned(),
-                mtls_client: Some(mtls_viewer),
-            };
+            let acc = Arc::clone(&acceptor);
             let task = tokio::spawn(async move {
-                srv.serve_io(server_io, peer).await;
+                srv.serve_tls_io(server_io, "127.0.0.1:55556".to_owned(), &acc)
+                    .await;
             });
-            client
-                .write_all(b"POST /v1/config/reload HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            let ssl: Ssl = connector.configure()?.into_ssl("localhost")?;
+            let mut tls_client = SslStream::new(ssl, client_io)?;
+            Pin::new(&mut tls_client).connect().await?;
+            tls_client
+                .write_all(b"POST /v1/config/reload HTTP/1.1\r\nHost: localhost\r\nX-Nginora-Admin: 1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
                 .await?;
             let mut resp = Vec::new();
-            client.read_to_end(&mut resp).await?;
+            tls_client.read_to_end(&mut resp).await?;
             task.await?;
             assert!(String::from_utf8(resp)?.starts_with("HTTP/1.1 403 Forbidden"));
         }
     }
+
+    // Keep unused import check satisfied when only real mTLS path runs
+    let _ = ClientCertIdentity::from_verified_subject(
+        "CN=dashboard,OU=viewers".to_owned(),
+        Some("viewers"),
+        Role::Viewer,
+    );
+
+    let _ = std::fs::remove_file(&ca_path);
+    let _ = std::fs::remove_file(&srv_cert_path);
+    let _ = std::fs::remove_file(&srv_key_path);
 
     Ok(())
 }

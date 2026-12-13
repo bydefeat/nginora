@@ -1,28 +1,49 @@
 //! Axum Control Plane HTTP server over Unix Domain Socket (`SO_PEERCRED` / `LOCAL_PEERCRED`,
-//! `0660` permissions) and optional loopback / mTLS / Bearer TCP listener, plus isolated
-//! 2-thread Tokio runtime launcher.
+//! atomic staging `0660` + `group` `chown`) and optional TLS 1.2+ / mTLS / Bearer TCP listener,
+//! plus isolated 2-thread Tokio runtime launcher (`NGN-SEC-001`, `NGN-SEC-033`, `NGN-SEC-039`, `NGN-SEC-075`).
 
+use std::fmt::Write as _;
+use std::fs::OpenOptions;
+use std::io::Read;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::Arc;
 use std::thread::JoinHandle;
+use std::time::Duration;
 
 use axum::Router;
 use axum::body::Body;
 use hyper::Request;
 use hyper::body::Incoming;
 use hyper::service::service_fn;
-use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto::Builder as AutoConnBuilder;
+use nginora_config::AdminApiConfig;
+use openssl::nid::Nid;
+use openssl::pkey::PKey;
+use openssl::ssl::{Ssl, SslAcceptor, SslMethod, SslVerifyMode, SslVersion};
+use openssl::x509::{X509, X509NameRef, X509VerifyResult};
 use tokio::net::{TcpListener, UnixListener};
-use tokio::sync::watch;
+use tokio::sync::{Semaphore, watch};
+use tokio_openssl::SslStream;
 use tower::ServiceExt;
 use tracing::{error, info, warn};
+use zeroize::Zeroizing;
 
-use crate::auth::{ClientCertIdentity, ConnectionPeer, UnixPeerCredInfo};
+use crate::auth::{AuthConfig, ClientCertIdentity, ConnectionPeer, UnixPeerCredInfo};
 use crate::coordinator::ControlPlaneCoordinator;
 use crate::error::AdminError;
 use crate::routes::build_router;
+
+/// Maximum concurrent active Control Plane HTTP connections (`NGN-SEC-039`).
+pub const MAX_CONCURRENT_ADMIN_CONNECTIONS: usize = 128;
+
+/// HTTP/1.1 header read and TLS handshake timeout (`10s`, `NGN-SEC-039`).
+pub const ADMIN_HEADER_AND_TLS_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Maximum concurrent HTTP/2 streams per Control Plane connection (`NGN-SEC-039`).
+pub const ADMIN_HTTP2_MAX_CONCURRENT_STREAMS: u32 = 64;
 
 /// Parsed bind target for [`AdminServer`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -44,9 +65,11 @@ pub enum AdminBindTarget {
 }
 
 impl AdminBindTarget {
-    /// Parses `admin_api.listen` and enforces `NGN-E0140` (non-loopback plaintext HTTP forbidden).
+    /// Parses `admin_api.listen`, normalizes `localhost:<port>` -> `127.0.0.1:<port>` (`NGN-SEC-075`),
+    /// and enforces `NGN-E0140` (non-loopback plaintext HTTP forbidden).
     pub fn from_config(listen: &str, mode: Option<u32>, ssl: bool) -> Result<Self, AdminError> {
-        if let Some(sock) = listen.strip_prefix("unix:") {
+        let trimmed_listen = listen.trim();
+        if let Some(sock) = trimmed_listen.strip_prefix("unix:") {
             let trimmed = sock.trim();
             if trimmed.is_empty() {
                 return Err(AdminError::validation(
@@ -61,7 +84,14 @@ impl AdminBindTarget {
             });
         }
 
-        let addr: SocketAddr = listen.parse().map_err(|err| {
+        // NGN-SEC-075: Normalize `localhost:<port>` consistently with `nginora-config`'s `is_loopback_listen_addr`.
+        let normalized = if let Some(port_str) = trimmed_listen.strip_prefix("localhost:") {
+            format!("127.0.0.1:{port_str}")
+        } else {
+            trimmed_listen.to_owned()
+        };
+
+        let addr: SocketAddr = normalized.parse().map_err(|err| {
             AdminError::validation(
                 "NGN-E0103",
                 format!("invalid admin_api listen address '{listen}': {err}"),
@@ -126,7 +156,7 @@ impl IsolatedAdminRuntime {
     }
 }
 
-/// Axum Control Plane HTTP server serving `/v1/*` over UDS or TCP.
+/// Axum Control Plane HTTP server serving `/v1/*` over UDS or TCP/TLS.
 pub struct AdminServer {
     coordinator: Arc<ControlPlaneCoordinator>,
     router: Router,
@@ -149,8 +179,8 @@ impl AdminServer {
     }
 
     /// Serves a single accepted async byte stream (`UnixStream`, `TcpStream`, TLS stream, or
-    /// `tokio::io::DuplexStream`) using Hyper's HTTP/1.1 + HTTP/2 auto connection builder with
-    /// `peer` credentials injected into Axum request extensions.
+    /// `tokio::io::DuplexStream`) using Hyper's hardened HTTP/1.1 + HTTP/2 auto connection builder
+    /// with `peer` credentials injected into Axum request extensions.
     pub async fn serve_io<S>(&self, stream: S, peer: ConnectionPeer)
     where
         S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
@@ -158,47 +188,51 @@ impl AdminServer {
         serve_connection(stream, peer, self.router.clone()).await;
     }
 
-    /// Binds and serves over the Unix Domain Socket at `path` with `mode` permissions (`0660`).
-    ///
-    /// Extracts kernel peer credentials (`SO_PEERCRED` / `LOCAL_PEERCRED`) on every accepted
-    /// connection and attaches [`ConnectionPeer::Unix`] to Axum request extensions.
+    /// Performs a real OpenSSL TLS 1.2+ / mTLS server handshake over `stream`, extracts the
+    /// verified `ClientCertIdentity` from the peer X.509 certificate, and serves HTTP/1.1 or
+    /// HTTP/2 over the encrypted channel (`NGN-SEC-001`).
+    pub async fn serve_tls_io<S>(&self, stream: S, remote_addr: String, acceptor: &SslAcceptor)
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    {
+        serve_tls_stream(
+            stream,
+            remote_addr,
+            acceptor,
+            self.coordinator.auth(),
+            self.router.clone(),
+        )
+        .await;
+    }
+
+    /// Binds and serves over the Unix Domain Socket at `path` with `mode` permissions (`0660`)
+    /// and optional `admin_api.group` ownership, eliminating the `bind()`-then-`chmod()` TOCTOU
+    /// race via a `0o700` staging directory + atomic `rename()` (`NGN-SEC-033`).
     pub async fn spawn_unix(
         self,
         path: PathBuf,
         mode: u32,
     ) -> Result<AdminServerHandle, AdminError> {
-        let path_for_prep = path.clone();
-        tokio::task::spawn_blocking(move || prepare_unix_socket_dir(&path_for_prep))
-            .await
-            .map_err(|err| AdminError::internal(format!("socket setup worker failed: {err}")))?
-            .map_err(|err| {
-                AdminError::internal(format!(
-                    "failed to prepare unix socket '{}': {err}",
-                    path.display()
-                ))
-            })?;
+        let configured_group = self.coordinator.admin_config().group.clone();
+        let path_for_bind = path.clone();
 
-        let listener = UnixListener::bind(&path).map_err(|err| {
+        let std_listener = tokio::task::spawn_blocking(move || {
+            bind_unix_socket_atomic(&path_for_bind, mode, configured_group.as_deref())
+        })
+        .await
+        .map_err(|err| AdminError::internal(format!("socket setup worker failed: {err}")))??;
+
+        let listener = UnixListener::from_std(std_listener).map_err(|err| {
             AdminError::internal(format!(
-                "failed to bind admin unix socket '{}': {err}",
+                "failed to register async unix listener '{}': {err}",
                 path.display()
             ))
         })?;
 
-        let path_for_chmod = path.clone();
-        tokio::task::spawn_blocking(move || set_unix_socket_mode(&path_for_chmod, mode))
-            .await
-            .map_err(|err| AdminError::internal(format!("socket chmod worker failed: {err}")))?
-            .map_err(|err| {
-                AdminError::internal(format!(
-                    "failed to set permissions {mode:04o} on '{}': {err}",
-                    path.display()
-                ))
-            })?;
-
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
         let router = self.router;
         let sock_cleanup = path.clone();
+        let conn_gate = Arc::new(Semaphore::new(MAX_CONCURRENT_ADMIN_CONNECTIONS));
 
         tokio::spawn(async move {
             info!(path = %sock_cleanup.display(), "nginora-admin listening on unix socket");
@@ -212,6 +246,10 @@ impl AdminServer {
                     accept_res = listener.accept() => {
                         match accept_res {
                             Ok((stream, _addr)) => {
+                                let Ok(permit) = Arc::clone(&conn_gate).try_acquire_owned() else {
+                                    warn!("admin UDS connection limit reached; dropping excess connection");
+                                    continue;
+                                };
                                 let peer_info = match stream.peer_cred() {
                                     Ok(cred) => UnixPeerCredInfo {
                                         uid: cred.uid(),
@@ -226,6 +264,7 @@ impl AdminServer {
                                 let peer = ConnectionPeer::Unix(peer_info);
                                 let app = router.clone();
                                 tokio::spawn(async move {
+                                    let _permit = permit;
                                     serve_connection(stream, peer, app).await;
                                 });
                             }
@@ -236,7 +275,11 @@ impl AdminServer {
                     }
                 }
             }
-            let _ = std::fs::remove_file(&sock_cleanup);
+            // NGN-SEC-075: Offload filesystem unlink on shutdown off async Tokio workers.
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = std::fs::remove_file(&sock_cleanup);
+            })
+            .await;
         });
 
         Ok(AdminServerHandle {
@@ -246,15 +289,15 @@ impl AdminServer {
         })
     }
 
-    /// Binds and serves over a TCP listener, enforcing `NGN-E0140` (non-loopback plaintext blocked).
+    /// Binds and serves over a TCP listener, enforcing `NGN-E0140` (non-loopback plaintext blocked)
+    /// and performing real OpenSSL TLS 1.2+ / mTLS handshakes whenever `ssl == true` (`NGN-SEC-001`).
     ///
-    /// `mtls_identity` may optionally inject a verified [`ClientCertIdentity`] when fronted by a
-    /// TLS terminator or in mTLS integration tests.
+    /// Verified `ClientCertIdentity` is derived strictly from the post-handshake TLS peer
+    /// certificate (`ssl.peer_certificate()`), never from caller-supplied static parameters.
     pub async fn spawn_tcp(
         self,
         addr: SocketAddr,
         ssl: bool,
-        mtls_identity: Option<ClientCertIdentity>,
     ) -> Result<AdminServerHandle, AdminError> {
         if !ssl && !addr.ip().is_loopback() {
             return Err(AdminError::validation(
@@ -266,6 +309,19 @@ impl AdminServer {
             ));
         }
 
+        let tls_acceptor: Option<Arc<SslAcceptor>> = if ssl {
+            let cfg_clone = self.coordinator.admin_config().clone();
+            let acceptor =
+                tokio::task::spawn_blocking(move || build_admin_ssl_acceptor(&cfg_clone))
+                    .await
+                    .map_err(|err| {
+                        AdminError::internal(format!("admin TLS builder task failed: {err}"))
+                    })??;
+            Some(Arc::new(acceptor))
+        } else {
+            None
+        };
+
         let listener = TcpListener::bind(addr).await.map_err(|err| {
             AdminError::internal(format!("failed to bind admin TCP listener '{addr}': {err}"))
         })?;
@@ -275,6 +331,8 @@ impl AdminServer {
 
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
         let router = self.router;
+        let auth_cfg = self.coordinator.auth().clone();
+        let conn_gate = Arc::new(Semaphore::new(MAX_CONCURRENT_ADMIN_CONNECTIONS));
 
         tokio::spawn(async move {
             info!(addr = %local_addr, ssl, "nginora-admin listening on TCP");
@@ -288,13 +346,34 @@ impl AdminServer {
                     accept_res = listener.accept() => {
                         match accept_res {
                             Ok((stream, remote)) => {
-                                let peer = ConnectionPeer::Tcp {
-                                    remote_addr: remote.to_string(),
-                                    mtls_client: mtls_identity.clone(),
+                                let Ok(permit) = Arc::clone(&conn_gate).try_acquire_owned() else {
+                                    warn!(remote = %remote, "admin TCP connection limit reached; dropping connection");
+                                    continue;
                                 };
                                 let app = router.clone();
+                                let maybe_acceptor = tls_acceptor.clone();
+                                let auth_for_conn = auth_cfg.clone();
                                 tokio::spawn(async move {
-                                    serve_connection(stream, peer, app).await;
+                                    let _permit = permit;
+                                    match maybe_acceptor {
+                                        Some(acceptor) => {
+                                            serve_tls_stream(
+                                                stream,
+                                                remote.to_string(),
+                                                &acceptor,
+                                                &auth_for_conn,
+                                                app,
+                                            )
+                                            .await;
+                                        }
+                                        None => {
+                                            let peer = ConnectionPeer::Tcp {
+                                                remote_addr: remote.to_string(),
+                                                mtls_client: None,
+                                            };
+                                            serve_connection(stream, peer, app).await;
+                                        }
+                                    }
                                 });
                             }
                             Err(err) => {
@@ -319,7 +398,7 @@ impl AdminServer {
         let target = AdminBindTarget::from_config(&cfg.listen, cfg.mode, cfg.ssl)?;
         match target {
             AdminBindTarget::UnixSocket { path, mode } => self.spawn_unix(path, mode).await,
-            AdminBindTarget::Tcp { addr, ssl } => self.spawn_tcp(addr, ssl, None).await,
+            AdminBindTarget::Tcp { addr, ssl } => self.spawn_tcp(addr, ssl).await,
         }
     }
 }
@@ -330,8 +409,11 @@ pub fn spawn_isolated_admin_runtime(
     coordinator: Arc<ControlPlaneCoordinator>,
 ) -> Result<IsolatedAdminRuntime, AdminError> {
     let cfg = coordinator.admin_config();
-    // Validate bind target eagerly (including NGN-E0140) before spawning the thread.
-    let _target = AdminBindTarget::from_config(&cfg.listen, cfg.mode, cfg.ssl)?;
+    let target = AdminBindTarget::from_config(&cfg.listen, cfg.mode, cfg.ssl)?;
+    // Eagerly validate TLS acceptor configuration before spawning the background thread (`NGN-SEC-001`).
+    if matches!(target, AdminBindTarget::Tcp { ssl: true, .. }) {
+        let _acceptor = build_admin_ssl_acceptor(cfg)?;
+    }
 
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
     let thread = std::thread::Builder::new()
@@ -373,6 +455,348 @@ pub fn spawn_isolated_admin_runtime(
     })
 }
 
+async fn serve_tls_stream<S>(
+    stream: S,
+    remote_addr: String,
+    acceptor: &SslAcceptor,
+    auth_cfg: &AuthConfig,
+    router: Router,
+) where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let ssl = match Ssl::new(acceptor.context()) {
+        Ok(s) => s,
+        Err(err) => {
+            warn!(remote = %remote_addr, error = %err, "failed to allocate OpenSSL session for admin TCP");
+            return;
+        }
+    };
+    let mut tls_stream = match SslStream::new(ssl, stream) {
+        Ok(s) => s,
+        Err(err) => {
+            warn!(remote = %remote_addr, error = %err, "failed to initialize SslStream for admin TCP");
+            return;
+        }
+    };
+
+    match tokio::time::timeout(
+        ADMIN_HEADER_AND_TLS_TIMEOUT,
+        Pin::new(&mut tls_stream).accept(),
+    )
+    .await
+    {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => {
+            warn!(remote = %remote_addr, error = %err, "admin TLS/mTLS handshake rejected");
+            return;
+        }
+        Err(_) => {
+            warn!(remote = %remote_addr, "admin TLS handshake timed out");
+            return;
+        }
+    }
+
+    let mtls_client = extract_verified_client_identity(tls_stream.ssl(), auth_cfg);
+    let peer = ConnectionPeer::Tcp {
+        remote_addr,
+        mtls_client,
+    };
+    serve_connection(tls_stream, peer, router).await;
+}
+
+fn extract_verified_client_identity(
+    ssl: &openssl::ssl::SslRef,
+    auth_cfg: &AuthConfig,
+) -> Option<ClientCertIdentity> {
+    if ssl.verify_result() != X509VerifyResult::OK {
+        return None;
+    }
+    let cert = ssl.peer_certificate()?;
+    let subject_name = cert.subject_name();
+    let subject_dn = format_x509_subject_dn(subject_name);
+    let ou = first_nid_string(subject_name, Nid::ORGANIZATIONALUNITNAME);
+    Some(auth_cfg.resolve_mtls_identity(subject_dn, ou.as_deref()))
+}
+
+fn format_x509_subject_dn(name: &X509NameRef) -> String {
+    let cn = first_nid_string(name, Nid::COMMONNAME);
+    let ou = first_nid_string(name, Nid::ORGANIZATIONALUNITNAME);
+    let org = first_nid_string(name, Nid::ORGANIZATIONNAME);
+
+    let mut parts = Vec::with_capacity(3);
+    if let Some(cn_val) = cn {
+        parts.push(format!("CN={cn_val}"));
+    }
+    if let Some(ou_val) = ou {
+        parts.push(format!("OU={ou_val}"));
+    }
+    if let Some(o_val) = org {
+        parts.push(format!("O={o_val}"));
+    }
+    if parts.is_empty() {
+        "CN=verified-mtls-client".to_owned()
+    } else {
+        parts.join(",")
+    }
+}
+
+fn first_nid_string(name: &X509NameRef, nid: Nid) -> Option<String> {
+    name.entries_by_nid(nid)
+        .next()
+        .and_then(|entry| entry.data().to_string().ok())
+        .filter(|s| !s.contains('\0'))
+}
+
+/// Builds a real OpenSSL [`SslAcceptor`] for remote/TLS `admin_api` listeners (`NGN-SEC-001`, `NGN-SEC-054`).
+pub fn build_admin_ssl_acceptor(cfg: &AdminApiConfig) -> Result<SslAcceptor, AdminError> {
+    let cert_path_str = cfg.ssl_certificate.as_deref().ok_or_else(|| {
+        AdminError::validation(
+            "NGN-E0103",
+            "admin_api with 'ssl on;' requires 'ssl_certificate'",
+            Vec::new(),
+        )
+    })?;
+    let key_secret = cfg.ssl_certificate_key.as_ref().ok_or_else(|| {
+        AdminError::validation(
+            "NGN-E0103",
+            "admin_api with 'ssl on;' requires 'ssl_certificate_key'",
+            Vec::new(),
+        )
+    })?;
+
+    let cert_bytes =
+        read_regular_non_symlink_file(Path::new(cert_path_str), false, "ssl_certificate")?;
+    let key_bytes = Zeroizing::new(read_regular_non_symlink_file(
+        Path::new(key_secret.expose()),
+        true,
+        "ssl_certificate_key",
+    )?);
+
+    let cert_chain = X509::stack_from_pem(&cert_bytes).map_err(|err| {
+        AdminError::validation(
+            "NGN-E0103",
+            format!("invalid admin_api ssl_certificate PEM: {err}"),
+            Vec::new(),
+        )
+    })?;
+    let mut chain_iter = cert_chain.into_iter();
+    let leaf = chain_iter.next().ok_or_else(|| {
+        AdminError::validation(
+            "NGN-E0103",
+            "admin_api ssl_certificate contains no X.509 certificates",
+            Vec::new(),
+        )
+    })?;
+    let pkey = PKey::private_key_from_pem(&key_bytes).map_err(|err| {
+        AdminError::validation(
+            "NGN-E0103",
+            format!("invalid admin_api ssl_certificate_key PEM: {err}"),
+            Vec::new(),
+        )
+    })?;
+
+    let leaf_pub = leaf.public_key().map_err(|err| {
+        AdminError::validation(
+            "NGN-E0103",
+            format!("failed to extract public key from admin_api ssl_certificate: {err}"),
+            Vec::new(),
+        )
+    })?;
+    if !leaf_pub.public_eq(&pkey) {
+        return Err(AdminError::validation(
+            "NGN-E0103",
+            "admin_api ssl_certificate public key does not match ssl_certificate_key",
+            Vec::new(),
+        ));
+    }
+
+    let mut builder =
+        SslAcceptor::mozilla_intermediate_v5(SslMethod::tls_server()).map_err(|err| {
+            AdminError::internal(format!("failed to initialize OpenSSL SslAcceptor: {err}"))
+        })?;
+    builder
+        .set_min_proto_version(Some(SslVersion::TLS1_2))
+        .map_err(|err| AdminError::internal(format!("failed to set TLS 1.2 floor: {err}")))?;
+    builder.set_certificate(&leaf).map_err(|err| {
+        AdminError::validation(
+            "NGN-E0103",
+            format!("failed to configure admin_api leaf certificate: {err}"),
+            Vec::new(),
+        )
+    })?;
+    for intermediate in chain_iter {
+        builder.add_extra_chain_cert(intermediate).map_err(|err| {
+            AdminError::validation(
+                "NGN-E0103",
+                format!("failed to attach intermediate certificate: {err}"),
+                Vec::new(),
+            )
+        })?;
+    }
+    builder.set_private_key(&pkey).map_err(|err| {
+        AdminError::validation(
+            "NGN-E0103",
+            format!("failed to configure admin_api private key: {err}"),
+            Vec::new(),
+        )
+    })?;
+    builder.check_private_key().map_err(|err| {
+        AdminError::validation(
+            "NGN-E0103",
+            format!("admin_api private key verification failed: {err}"),
+            Vec::new(),
+        )
+    })?;
+
+    if cfg.ssl_verify_client {
+        let ca_path_str = cfg.ssl_client_certificate.as_deref().ok_or_else(|| {
+            AdminError::validation(
+                "NGN-E0103",
+                "admin_api 'ssl_verify_client on;' requires 'ssl_client_certificate'",
+                Vec::new(),
+            )
+        })?;
+        let ca_bytes =
+            read_regular_non_symlink_file(Path::new(ca_path_str), false, "ssl_client_certificate")?;
+        let ca_certs = X509::stack_from_pem(&ca_bytes).map_err(|err| {
+            AdminError::validation(
+                "NGN-E0103",
+                format!("invalid admin_api ssl_client_certificate PEM: {err}"),
+                Vec::new(),
+            )
+        })?;
+        if ca_certs.is_empty() {
+            return Err(AdminError::validation(
+                "NGN-E0103",
+                "admin_api ssl_client_certificate contains no CA certificates",
+                Vec::new(),
+            ));
+        }
+        for ca in ca_certs {
+            let _ = builder.add_client_ca(&ca);
+            builder.cert_store_mut().add_cert(ca).map_err(|err| {
+                AdminError::validation(
+                    "NGN-E0103",
+                    format!("failed to add client CA to trust store: {err}"),
+                    Vec::new(),
+                )
+            })?;
+        }
+        builder.set_verify(SslVerifyMode::PEER | SslVerifyMode::FAIL_IF_NO_PEER_CERT);
+    } else if let Some(ca_path_str) = cfg.ssl_client_certificate.as_deref() {
+        let ca_bytes =
+            read_regular_non_symlink_file(Path::new(ca_path_str), false, "ssl_client_certificate")?;
+        let ca_certs = X509::stack_from_pem(&ca_bytes).map_err(|err| {
+            AdminError::validation(
+                "NGN-E0103",
+                format!("invalid admin_api ssl_client_certificate PEM: {err}"),
+                Vec::new(),
+            )
+        })?;
+        for ca in ca_certs {
+            let _ = builder.add_client_ca(&ca);
+            builder.cert_store_mut().add_cert(ca).map_err(|err| {
+                AdminError::validation(
+                    "NGN-E0103",
+                    format!("failed to add client CA to trust store: {err}"),
+                    Vec::new(),
+                )
+            })?;
+        }
+        builder.set_verify(SslVerifyMode::PEER);
+    } else {
+        builder.set_verify(SslVerifyMode::NONE);
+    }
+
+    Ok(builder.build())
+}
+
+fn read_regular_non_symlink_file(
+    path: &Path,
+    require_private_0600: bool,
+    label: &str,
+) -> Result<Vec<u8>, AdminError> {
+    let meta = std::fs::symlink_metadata(path).map_err(|err| {
+        AdminError::validation(
+            "NGN-E0103",
+            format!("failed to access admin_api {label}: {err}"),
+            Vec::new(),
+        )
+    })?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(AdminError::validation(
+            "NGN-E0103",
+            format!("admin_api {label} must be a regular non-symlink file"),
+            Vec::new(),
+        ));
+    }
+
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK);
+    }
+    let file = opts.open(path).map_err(|err| {
+        AdminError::validation(
+            "NGN-E0103",
+            format!("failed to open admin_api {label}: {err}"),
+            Vec::new(),
+        )
+    })?;
+    let fd_meta = file.metadata().map_err(|err| {
+        AdminError::validation(
+            "NGN-E0103",
+            format!("failed to inspect admin_api {label}: {err}"),
+            Vec::new(),
+        )
+    })?;
+    if !fd_meta.is_file() {
+        return Err(AdminError::validation(
+            "NGN-E0103",
+            format!("admin_api {label} is not a regular file"),
+            Vec::new(),
+        ));
+    }
+    #[cfg(unix)]
+    if require_private_0600 {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fd_meta.permissions().mode() & 0o777;
+        if (mode & 0o077) != 0 {
+            return Err(AdminError::validation(
+                "NGN-E0103",
+                format!(
+                    "admin_api {label} has insecure permissions {:04o}; group/other bits must be 0 (e.g. 0600)",
+                    mode
+                ),
+                Vec::new(),
+            ));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = require_private_0600;
+
+    let mut buf = Vec::with_capacity(usize::try_from(fd_meta.len().min(1024 * 1024)).unwrap_or(0));
+    file.take(1024 * 1024 + 1)
+        .read_to_end(&mut buf)
+        .map_err(|err| {
+            AdminError::validation(
+                "NGN-E0103",
+                format!("failed to read admin_api {label}: {err}"),
+                Vec::new(),
+            )
+        })?;
+    if buf.len() > 1024 * 1024 {
+        return Err(AdminError::validation(
+            "NGN-E0103",
+            format!("admin_api {label} exceeds 1 MiB PEM limit"),
+            Vec::new(),
+        ));
+    }
+    Ok(buf)
+}
+
 async fn serve_connection<S>(stream: S, peer: ConnectionPeer, router: Router)
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
@@ -388,36 +812,173 @@ where
         }
     });
 
-    if let Err(err) = AutoConnBuilder::new(TokioExecutor::new())
-        .serve_connection(io, svc)
-        .await
-    {
+    // NGN-SEC-039: Enforce 10s HTTP/1.1 header read timeout and 64-stream HTTP/2 concurrency cap.
+    let mut builder = AutoConnBuilder::new(TokioExecutor::new());
+    builder
+        .http1()
+        .timer(TokioTimer::new())
+        .header_read_timeout(ADMIN_HEADER_AND_TLS_TIMEOUT);
+    builder
+        .http2()
+        .timer(TokioTimer::new())
+        .max_concurrent_streams(ADMIN_HTTP2_MAX_CONCURRENT_STREAMS);
+
+    if let Err(err) = builder.serve_connection(io, svc).await {
         warn!(error = %err, "admin HTTP connection closed with error");
     }
 }
 
-fn prepare_unix_socket_dir(path: &Path) -> std::io::Result<()> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent)?;
-    }
-    if path.exists() {
-        std::fs::remove_file(path)?;
-    }
-    Ok(())
-}
+/// Atomically binds, permissions (`mode`), optionally group-owns (`group`), and renames a Unix
+/// Domain Socket inside a private `0o700` staging directory so no unprivileged local process can
+/// race the `bind()` -> `chmod()` window (`NGN-SEC-033`).
+fn bind_unix_socket_atomic(
+    target_path: &Path,
+    mode: u32,
+    group_name: Option<&str>,
+) -> Result<std::os::unix::net::UnixListener, AdminError> {
+    let parent = match target_path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
 
-fn set_unix_socket_mode(path: &Path, mode: u32) -> std::io::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let perms = std::fs::Permissions::from_mode(mode);
-        std::fs::set_permissions(path, perms)?;
+    // Verify or create parent directory (`0o750`, never following a symlink parent).
+    match std::fs::symlink_metadata(parent) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(AdminError::internal(format!(
+                    "admin unix socket parent '{}' must be a non-symlink directory",
+                    parent.display()
+                )));
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                let mut builder = std::fs::DirBuilder::new();
+                builder.recursive(true).mode(0o750);
+                builder.create(parent).map_err(|e| {
+                    AdminError::internal(format!(
+                        "failed to create admin socket directory '{}': {e}",
+                        parent.display()
+                    ))
+                })?;
+            }
+        }
+        Err(err) => {
+            return Err(AdminError::internal(format!(
+                "failed to stat admin socket directory '{}': {err}",
+                parent.display()
+            )));
+        }
     }
-    #[cfg(not(unix))]
-    {
-        let _ = (path, mode);
+
+    // Reject symlinks or regular directories at `target_path` using `symlink_metadata` (never `path.exists()`).
+    match std::fs::symlink_metadata(target_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || meta.is_dir() {
+                return Err(AdminError::internal(format!(
+                    "refusing to replace symlink or directory at admin socket '{}'",
+                    target_path.display()
+                )));
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(AdminError::internal(format!(
+                "failed to inspect existing admin socket '{}': {err}",
+                target_path.display()
+            )));
+        }
     }
-    Ok(())
+
+    // Create a short private `0o700` staging directory inside `parent` (`<parent>/.s-<8hex>/s`)
+    // keeping total `sun_path` well within macOS's 104-byte `AF_UNIX` limit.
+    let mut rand_bytes = [0u8; 4];
+    getrandom::fill(&mut rand_bytes).map_err(|err| {
+        AdminError::internal(format!(
+            "CSPRNG getrandom failed for UDS staging dir: {err}"
+        ))
+    })?;
+    let mut rand_hex = String::with_capacity(8);
+    for b in rand_bytes {
+        let _ = write!(rand_hex, "{b:02x}");
+    }
+
+    let staging_dir = parent.join(format!(".s-{rand_hex}"));
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        let mut builder = std::fs::DirBuilder::new();
+        builder.mode(0o700);
+        builder.create(&staging_dir).map_err(|err| {
+            AdminError::internal(format!(
+                "failed to create 0700 UDS staging directory '{}': {err}",
+                staging_dir.display()
+            ))
+        })?;
+    }
+
+    let staging_sock = staging_dir.join("s");
+    let bind_result = (|| -> Result<std::os::unix::net::UnixListener, AdminError> {
+        let listener = std::os::unix::net::UnixListener::bind(&staging_sock).map_err(|err| {
+            AdminError::internal(format!(
+                "failed to bind staged admin unix socket '{}': {err}",
+                staging_sock.display()
+            ))
+        })?;
+
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&staging_sock, std::fs::Permissions::from_mode(mode))
+                .map_err(|err| {
+                    AdminError::internal(format!(
+                        "failed to set permissions {mode:04o} on staged socket: {err}"
+                    ))
+                })?;
+        }
+
+        if let Some(grp_name) = group_name {
+            let trimmed_grp = grp_name.trim();
+            if !trimmed_grp.is_empty() {
+                let grp = nix::unistd::Group::from_name(trimmed_grp)
+                    .map_err(|err| {
+                        AdminError::internal(format!(
+                            "failed to look up admin_api group '{trimmed_grp}': {err}"
+                        ))
+                    })?
+                    .ok_or_else(|| {
+                        AdminError::validation(
+                            "NGN-E0103",
+                            format!("configured admin_api group '{trimmed_grp}' does not exist"),
+                            Vec::new(),
+                        )
+                    })?;
+                nix::unistd::chown(&staging_sock, None, Some(grp.gid)).map_err(|err| {
+                    AdminError::internal(format!(
+                        "failed to chown admin unix socket to group '{trimmed_grp}' (gid {}): {err}",
+                        grp.gid
+                    ))
+                })?;
+            }
+        }
+
+        std::fs::rename(&staging_sock, target_path).map_err(|err| {
+            AdminError::internal(format!(
+                "failed to atomically rename staged admin socket to '{}': {err}",
+                target_path.display()
+            ))
+        })?;
+
+        listener.set_nonblocking(true).map_err(|err| {
+            AdminError::internal(format!(
+                "failed to set nonblocking mode on admin unix socket: {err}"
+            ))
+        })?;
+
+        Ok(listener)
+    })();
+
+    let _ = std::fs::remove_file(&staging_sock);
+    let _ = std::fs::remove_dir(&staging_dir);
+    bind_result
 }
