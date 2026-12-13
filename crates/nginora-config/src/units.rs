@@ -406,6 +406,66 @@ pub fn validate_upstream_peer_addr(raw: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Validates a `grpc_pass` target (`grpc://...`, `grpcs://...`, bare upstream name, `host:port`,
+/// `unix:/path`, or `$var`).
+pub fn validate_grpc_pass_target(raw: &str) -> Result<(), String> {
+    let s = raw.trim();
+    if s.is_empty() || s.len() != raw.len() {
+        return Err(
+            "grpc_pass target cannot be empty or contain leading/trailing whitespace".to_owned(),
+        );
+    }
+    if s.chars().any(|c| {
+        c.is_control() || c.is_whitespace() || matches!(c, ';' | '{' | '}' | '#' | '"' | '\'')
+    }) {
+        return Err(
+            "grpc_pass target contains forbidden whitespace, control, or '.conf' metacharacters"
+                .to_owned(),
+        );
+    }
+    if let Some((scheme, rest)) = s.split_once("://") {
+        if !matches!(scheme, "grpc" | "grpcs") {
+            return Err(format!(
+                "invalid grpc_pass scheme '{scheme}://': expected 'grpc://', 'grpcs://', or bare upstream/host[:port]"
+            ));
+        }
+        if rest.is_empty() {
+            return Err(format!(
+                "invalid grpc_pass target '{raw}': missing upstream host after '{scheme}://'"
+            ));
+        }
+        return Ok(());
+    }
+    validate_upstream_peer_addr(s)
+}
+
+/// Validates an Nginx `listen ... so_keepalive=<val>` value (`on`, `off`, or `keepidle:keepintvl:keepcnt`).
+pub fn validate_so_keepalive(raw: &str) -> Result<(), String> {
+    if matches!(raw, "on" | "off") {
+        return Ok(());
+    }
+    let parts: Vec<&str> = raw.split(':').collect();
+    if parts.len() != 3 || parts.iter().all(|p| p.is_empty()) {
+        return Err(format!(
+            "invalid so_keepalive '{raw}': expected 'on', 'off', or 'keepidle:keepintvl:keepcnt'"
+        ));
+    }
+    for (idx, part) in parts.iter().enumerate() {
+        if part.is_empty() {
+            continue;
+        }
+        if idx < 2 {
+            DurationSpec::parse(part)
+                .map_err(|_| format!("invalid so_keepalive duration '{part}' in '{raw}'"))?;
+        } else if part.parse::<u32>().is_err() {
+            return Err(format!(
+                "invalid so_keepalive probe count '{part}' in '{raw}'"
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Extracts `(key, value)` from an AST [`Argument`], handling both `ArgKind::KvQuoted`
 /// (`key="val"`) and unquoted `key=val` arguments seamlessly.
 #[must_use]
