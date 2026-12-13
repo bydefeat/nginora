@@ -31,6 +31,7 @@ http = "1"
 # libfuzzer-sys = { version = "0.4", optional = true }
 nginora-ast = { path = "../crates/nginora-ast" }
 nginora-config = { path = "../crates/nginora-config" }
+nginora-fastcgi = { path = "../crates/nginora-fastcgi" }
 nginora-router = { path = "../crates/nginora-router" }
 nginora-waf = { path = "../crates/nginora-waf" }
 
@@ -58,6 +59,13 @@ bench = false
 [[bin]]
 name = "var_expansion"
 path = "fuzz_targets/var_expansion.rs"
+test = true
+doc = false
+bench = false
+
+[[bin]]
+name = "fastcgi_codec"
+path = "fuzz_targets/fastcgi_codec.rs"
 test = true
 doc = false
 bench = false
