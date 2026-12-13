@@ -102,6 +102,10 @@ pub struct AccessLogRecord {
     pub tls_proto: Option<String>,
     /// Negotiated TLS cipher suite (`$ssl_cipher`).
     pub ssl_cipher: Option<String>,
+    /// JA3 TLS client fingerprint, MD5 hex (`$ssl_ja3`).
+    pub ssl_ja3: Option<String>,
+    /// JA4 TLS client fingerprint (`$ssl_ja4`).
+    pub ssl_ja4: Option<String>,
     /// Incoming `Referer` header (`$http_referer`).
     pub referer: Option<String>,
     /// Incoming `User-Agent` header (`$http_user_agent`).
@@ -134,6 +138,8 @@ impl AccessLogRecord {
             .saturating_add(self.cache_status.as_ref().map_or(0, String::len))
             .saturating_add(self.tls_proto.as_ref().map_or(0, String::len))
             .saturating_add(self.ssl_cipher.as_ref().map_or(0, String::len))
+            .saturating_add(self.ssl_ja3.as_ref().map_or(0, String::len))
+            .saturating_add(self.ssl_ja4.as_ref().map_or(0, String::len))
             .saturating_add(self.referer.as_ref().map_or(0, String::len))
             .saturating_add(self.user_agent.as_ref().map_or(0, String::len))
             .saturating_add(self.x_forwarded_for.as_ref().map_or(0, String::len));
@@ -178,6 +184,8 @@ impl Default for AccessLogRecord {
             waf_score: 0,
             tls_proto: None,
             ssl_cipher: None,
+            ssl_ja3: None,
+            ssl_ja4: None,
             referer: None,
             user_agent: None,
             x_forwarded_for: None,
@@ -208,6 +216,8 @@ struct JsonAccessLogView<'a> {
     waf_action: &'a str,
     waf_score: u32,
     tls_proto: Option<&'a str>,
+    ja3: Option<&'a str>,
+    ja4: Option<&'a str>,
 }
 
 #[inline]
@@ -322,6 +332,8 @@ enum CompiledLogVar {
     UpstreamCacheStatus,
     SslProtocol,
     SslCipher,
+    SslJa3,
+    SslJa4,
     WafAction,
     WafScore,
     SnapshotEpoch,
@@ -363,6 +375,8 @@ impl CompiledLogVar {
             "upstream_cache_status" => Self::UpstreamCacheStatus,
             "ssl_protocol" => Self::SslProtocol,
             "ssl_cipher" => Self::SslCipher,
+            "ssl_ja3" => Self::SslJa3,
+            "ssl_ja4" => Self::SslJa4,
             "nginora_waf_action" => Self::WafAction,
             "nginora_waf_score" => Self::WafScore,
             "nginora_epoch" => Self::SnapshotEpoch,
@@ -547,6 +561,8 @@ impl AccessLogFormatter {
                     waf_action: &record.waf_action,
                     waf_score: record.waf_score,
                     tls_proto: record.tls_proto.as_deref(),
+                    ja3: record.ssl_ja3.as_deref(),
+                    ja4: record.ssl_ja4.as_deref(),
                 };
                 serde_json::to_writer(&mut *out, &view)?;
                 out.push(b'\n');
@@ -707,6 +723,8 @@ fn render_nginx_var(var: &CompiledLogVar, record: &AccessLogRecord, out: &mut Ve
         }
         CompiledLogVar::SslProtocol => write_opt_nginx_escaped(out, record.tls_proto.as_deref()),
         CompiledLogVar::SslCipher => write_opt_nginx_escaped(out, record.ssl_cipher.as_deref()),
+        CompiledLogVar::SslJa3 => write_opt_nginx_escaped(out, record.ssl_ja3.as_deref()),
+        CompiledLogVar::SslJa4 => write_opt_nginx_escaped(out, record.ssl_ja4.as_deref()),
         CompiledLogVar::WafAction => write_nginx_escaped(out, &record.waf_action),
         CompiledLogVar::WafScore => {
             out.extend_from_slice(record.waf_score.to_string().as_bytes());

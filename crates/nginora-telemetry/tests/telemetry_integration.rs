@@ -483,6 +483,8 @@ fn structured_json_and_nginx_access_log_formatting_and_escaping() -> TestResult 
         waf_score: 0,
         tls_proto: Some("TLSv1.3".to_owned()),
         ssl_cipher: Some("TLS_AES_256_GCM_SHA384".to_owned()),
+        ssl_ja3: Some("ada70206e40642a3e4461f35503241d5".to_owned()),
+        ssl_ja4: Some("t13d1516h2_8daaf6152771_e5627efa2ab1".to_owned()),
         referer: Some("https://app.example.com/".to_owned()),
         user_agent: Some("Mozilla/5.0".to_owned()),
         x_forwarded_for: None,
@@ -577,6 +579,20 @@ fn structured_json_and_nginx_access_log_formatting_and_escaping() -> TestResult 
     assert_eq!(
         val.get("tls_proto").and_then(serde_json::Value::as_str),
         Some("TLSv1.3")
+    );
+    assert_eq!(
+        val.get("ja4").and_then(serde_json::Value::as_str),
+        Some("t13d1516h2_8daaf6152771_e5627efa2ab1")
+    );
+    assert_eq!(
+        val.get("ja3").and_then(serde_json::Value::as_str),
+        Some("ada70206e40642a3e4461f35503241d5")
+    );
+    let mut fp_map = BTreeMap::new();
+    fp_map.insert("fp".to_owned(), "$ssl_ja4 $ssl_ja3".to_owned());
+    assert_eq!(
+        AccessLogFormatter::compile("fp", &fp_map)?.format_line(&record)?,
+        "t13d1516h2_8daaf6152771_e5627efa2ab1 ada70206e40642a3e4461f35503241d5\n"
     );
 
     // 2. Classic Nginx `combined` format verification

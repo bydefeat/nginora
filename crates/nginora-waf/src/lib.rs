@@ -18,6 +18,7 @@ pub mod crs;
 pub mod engine;
 pub mod ip_acl;
 pub mod rate_limit;
+pub mod tls_fingerprint;
 
 pub use nginora_config::{
     AccessRule, IpBanEntry, JsChallengeConfig, LimitConnDirective, LimitConnZoneConfig,
@@ -53,6 +54,9 @@ pub use rate_limit::{
     BoxRateLimitFuture, ConnGuard, ConnLimitZoneRegistry, ConnLimiter, DistributedRateLimitClient,
     FloodDecision, FloodDetectorConfig, FloodGuard, GcraDecision, GcraTable, REDIS_GCRA_LUA_SCRIPT,
     RateLimitZoneRegistry, VolumetricFloodDetector, format_distributed_rate_limit_key,
+};
+pub use tls_fingerprint::{
+    ClientHello, ClientHelloScan, TlsFingerprint, parse_client_hello, scan_client_hello,
 };
 
 /// Errors emitted while compiling WAF configurations, CIDR tables, CRS signatures, or secrets.

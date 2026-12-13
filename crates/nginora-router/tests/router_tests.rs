@@ -1549,3 +1549,44 @@ fn virtual_host_router_exact_and_family_wildcard_precedence() -> TestResult {
     assert!(router.virtual_host_router("10.0.0.5:9999").is_none());
     Ok(())
 }
+
+#[test]
+fn ssl_ja3_ja4_variables_render_and_drive_map() -> TestResult {
+    let maps = vec![MapConfig {
+        source: "$ssl_ja4".to_owned(),
+        target: "ja4_class".to_owned(),
+        default_value: Some("unknown".to_owned()),
+        hostnames: false,
+        entries: vec![
+            (
+                "t13d1516h2_8daaf6152771_e5627efa2ab1".to_owned(),
+                "chrome".to_owned(),
+            ),
+            ("~^t13d.*_000000000000$".to_owned(), "odd".to_owned()),
+        ],
+    }];
+    let tables = VarTables::compile(&maps, &[], &[])?;
+    let ctx = RequestVarContext {
+        ssl_ja3: "ada70206e40642a3e4461f35503241d5",
+        ssl_ja3_string: "771,4865,0-10,29,0",
+        ssl_ja4: "t13d1516h2_8daaf6152771_e5627efa2ab1",
+        ssl_ja4_r: "t13d1516h2_1301_000a",
+        ..RequestVarContext::default()
+    };
+    let mut bag = LazyVarBag::new();
+    let mut engine = VarEngine::new(&tables, &ctx, &mut bag);
+    assert_eq!(engine.get("$ja4_class"), "chrome");
+    let tpl = TemplateString::compile("$ssl_ja4|${ssl_ja3}|$ssl_ja3_string|$ssl_ja4_r");
+    assert_eq!(
+        engine.render_string(&tpl),
+        "t13d1516h2_8daaf6152771_e5627efa2ab1|ada70206e40642a3e4461f35503241d5|771,4865,0-10,29,0|t13d1516h2_1301_000a"
+    );
+
+    // Plain HTTP / no fingerprint: variables are empty, map falls back to default.
+    let empty = RequestVarContext::default();
+    let mut bag2 = LazyVarBag::new();
+    let mut engine2 = VarEngine::new(&tables, &empty, &mut bag2);
+    assert_eq!(engine2.get("$ssl_ja4"), "");
+    assert_eq!(engine2.get("$ja4_class"), "unknown");
+    Ok(())
+}

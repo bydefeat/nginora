@@ -10,6 +10,13 @@ as defined in [docs/BUILD_AND_RELEASE.md](docs/BUILD_AND_RELEASE.md#9-versioning
 
 ## [Unreleased]
 
+### Added
+- Passive TLS client fingerprinting: JA3 and JA4 computed from the raw `ClientHello` by a pre-TLS hook on every TLS listener (OpenSSL and rustls backends), exposed as `$ssl_ja3`, `$ssl_ja3_string`, `$ssl_ja4`, `$ssl_ja4_r` and as `ja3`/`ja4` in the JSON access log. Usable in `map`, `if`, `proxy_set_header`, `log_format` and `limit_req_zone` keys.
+- `tls_client_hello` fuzz target and a Wireshark-verified regression corpus of real `ClientHello`s (`crates/nginora-waf/tests/fixtures/client_hello/`).
+
+### Fixed
+- Workspace manifests no longer fail to load on recent Cargo (`default-features = false` on `nginora-proxy`/`nginora-admin` members could not override the workspace dependency's implicit defaults).
+
 ### Planned
 - Phase 4 L4 TCP/TLS `stream {}` proxying with SNI passthrough and `PROXY protocol` v1/v2.
 - Native `auth_basic` / `auth_basic_user_file` htpasswd verification (currently rejected fail-closed `NGN-E0199` in `0.1.0`).

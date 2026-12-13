@@ -16,7 +16,7 @@ http.workspace = true
 hyper.workspace = true
 nginora-cli.workspace = true
 nginora-config.workspace = true
-nginora-proxy.workspace = true
+nginora-proxy = { workspace = true, features = ["default"] }
 nginora-router.workspace = true
 reqwest.workspace = true
 serde.workspace = true

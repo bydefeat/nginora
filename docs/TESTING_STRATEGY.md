@@ -53,12 +53,13 @@ Every single test case below MUST have deterministic unit + `insta` snapshot tes
 3. **`ConfigDiff` Monotonicity**: Generate random config mutations; assert that mutating any non-listener directive ALWAYS classifies as `Tier1Soft`, and adding/removing/altering any `listen` socket ALWAYS classifies as `Tier2Upgrade`.
 
 ### 2.3 Continuous Fuzzing (`fuzz/fuzz_targets/`)
-Five mandatory `cargo-fuzz` (libFuzzer) targets seeded from real-world `nginx.conf` repositories, `nginx-tests`, OWASP CRS, and FastCGI wire corpora:
+Six mandatory `cargo-fuzz` (libFuzzer) targets seeded from real-world `nginx.conf` repositories, `nginx-tests`, OWASP CRS, and FastCGI wire corpora:
 1. `conf_parser`: Feeds arbitrary bytes to `nginora_ast::parse_str` + `nginora_ast::format_config` + `nginora_config::compile_from_str`.
 2. `uri_proxy_pass`: Feeds arbitrary raw HTTP request targets + `location`/`proxy_pass` configs to URI normalizer & `ProxyPassRewriter`.
 3. `waf_engine`: Feeds arbitrary headers, URIs, and bounded bodies into `nginora-waf` — asserts zero panics, zero OOM, and bounded execution time (`< 5 ms` worst-case on 64 KiB adversarial input to prove ReDoS immunity).
 4. `var_expansion`: Feeds arbitrary variable templates and request headers into `VarEngine`.
 5. `fastcgi_codec`: Feeds arbitrary binary FastCGI v1.0 record streams and name-value parameter frames into `nginora-fastcgi` — asserts zero panics, bounded allocations, and strict protocol error handling.
+6. `tls_client_hello`: Feeds arbitrary bytes into the JA3/JA4 `ClientHello` scanner/parser (`nginora_waf::tls_fingerprint`) that runs before every downstream TLS handshake — asserts zero panics, exact declared-length reassembly, fixed fingerprint shape, and fragmentation invariance. Seeded with the real-client captures in `crates/nginora-waf/tests/fixtures/client_hello/`.
 
 ---
 

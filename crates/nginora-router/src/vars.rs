@@ -698,6 +698,14 @@ pub struct RequestVarContext<'a> {
     pub ssl_protocol: &'a str,
     /// `$ssl_cipher`.
     pub ssl_cipher: &'a str,
+    /// `$ssl_ja3`.
+    pub ssl_ja3: &'a str,
+    /// `$ssl_ja3_string`.
+    pub ssl_ja3_string: &'a str,
+    /// `$ssl_ja4`.
+    pub ssl_ja4: &'a str,
+    /// `$ssl_ja4_r`.
+    pub ssl_ja4_r: &'a str,
     /// `$ssl_server_name`.
     pub ssl_server_name: &'a str,
     /// `$ssl_session_reused`.
@@ -1198,6 +1206,10 @@ impl<'a> VarEngine<'a> {
             VarId::GeoipAsn => state.push_bytes(out, self.ctx.geoip_asn.as_bytes()),
             VarId::SslProtocol => state.push_bytes(out, self.ctx.ssl_protocol.as_bytes()),
             VarId::SslCipher => state.push_bytes(out, self.ctx.ssl_cipher.as_bytes()),
+            VarId::SslJa3 => state.push_bytes(out, self.ctx.ssl_ja3.as_bytes()),
+            VarId::SslJa3String => state.push_bytes(out, self.ctx.ssl_ja3_string.as_bytes()),
+            VarId::SslJa4 => state.push_bytes(out, self.ctx.ssl_ja4.as_bytes()),
+            VarId::SslJa4R => state.push_bytes(out, self.ctx.ssl_ja4_r.as_bytes()),
             VarId::SslServerName => state.push_bytes(out, self.ctx.ssl_server_name.as_bytes()),
             VarId::SslSessionReused => {
                 state.push_bytes(out, self.ctx.ssl_session_reused.as_bytes());

@@ -83,6 +83,14 @@ pub enum VarId {
     SslProtocol,
     /// `$ssl_cipher`
     SslCipher,
+    /// `$ssl_ja3` (MD5 hex of the JA3 string)
+    SslJa3,
+    /// `$ssl_ja3_string`
+    SslJa3String,
+    /// `$ssl_ja4`
+    SslJa4,
+    /// `$ssl_ja4_r` (JA4 with raw sorted lists)
+    SslJa4R,
     /// `$ssl_server_name`
     SslServerName,
     /// `$ssl_session_reused`
@@ -165,6 +173,10 @@ impl VarId {
             "geoip_asn" => Some(Self::GeoipAsn),
             "ssl_protocol" => Some(Self::SslProtocol),
             "ssl_cipher" => Some(Self::SslCipher),
+            "ssl_ja3" => Some(Self::SslJa3),
+            "ssl_ja3_string" => Some(Self::SslJa3String),
+            "ssl_ja4" => Some(Self::SslJa4),
+            "ssl_ja4_r" => Some(Self::SslJa4R),
             "ssl_server_name" => Some(Self::SslServerName),
             "ssl_session_reused" => Some(Self::SslSessionReused),
             "ssl_client_verify" => Some(Self::SslClientVerify),

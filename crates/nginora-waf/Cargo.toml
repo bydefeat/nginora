@@ -19,6 +19,7 @@ crossbeam-utils.workspace = true
 flate2.workspace = true
 getrandom.workspace = true
 hex.workspace = true
+md-5.workspace = true
 hmac.workspace = true
 ipnet.workspace = true
 nginora-config.workspace = true

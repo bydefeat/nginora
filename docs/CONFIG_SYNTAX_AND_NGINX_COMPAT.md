@@ -199,7 +199,7 @@ All variables are resolved via a zero-allocation `VarId` enum compiled at config
 | **Request** | `$request`, `$request_method`, `$scheme`, `$host`, `$http_host`, `$uri`, `$request_uri`, `$args`, `$query_string`, `$is_args`, `$arg_<name>`, `$server_protocol`, `$content_type`, `$content_length`, `$request_length`, `$request_time`, `$time_local`, `$time_iso8601`, `$remote_user`, `$request_id` |
 | **Headers & Cookies** | `$http_<name>` (lowercase, `-` → `_`), `$cookie_<name>`, `$sent_http_<name>` |
 | **Network, Real IP & Geo** | `$remote_addr`, `$binary_remote_addr`, `$remote_port`, `$realip_remote_addr`, `$server_addr`, `$server_port`, `$server_name`, `$proxy_add_x_forwarded_for`, `$proxy_protocol_addr`, `$proxy_protocol_port`, `$geoip_country_code`, `$geoip_asn` |
-| **TLS / mTLS** | `$ssl_protocol`, `$ssl_cipher`, `$ssl_server_name`, `$ssl_session_reused`, `$ssl_client_verify`, `$ssl_client_s_dn`, `$ssl_client_i_dn`, `$ssl_client_serial` |
+| **TLS / mTLS** | `$ssl_protocol`, `$ssl_cipher`, `$ssl_server_name`, `$ssl_session_reused`, `$ssl_client_verify`, `$ssl_client_s_dn`, `$ssl_client_i_dn`, `$ssl_client_serial`, plus Nginora TLS client fingerprints `$ssl_ja3`, `$ssl_ja3_string`, `$ssl_ja4`, `$ssl_ja4_r` (see `docs/WAF_ACME_AND_ADMIN_API.md` §1.6) |
 | **Upstream & Cache** | `$upstream_addr`, `$upstream_status`, `$upstream_response_time`, `$upstream_connect_time`, `$upstream_header_time`, `$upstream_http_<name>`, `$upstream_cache_status` |
 | **Response** | `$status`, `$body_bytes_sent`, `$bytes_sent` |
 | **Static & FastCGI** | `$document_root`, `$realpath_root`, `$fastcgi_script_name`, `$fastcgi_path_info` |

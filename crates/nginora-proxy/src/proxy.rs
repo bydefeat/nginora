@@ -233,6 +233,22 @@ macro_rules! make_var_ctx {
                 .as_ref()
                 .map_or("", |m| m.protocol_version.as_str()),
             ssl_cipher: $ctx.tls_meta.as_ref().map_or("", |m| m.cipher.as_str()),
+            ssl_ja3: $ctx
+                .tls_fingerprint
+                .as_deref()
+                .map_or("", |f| f.ja3.as_str()),
+            ssl_ja3_string: $ctx
+                .tls_fingerprint
+                .as_deref()
+                .map_or("", |f| f.ja3_string.as_str()),
+            ssl_ja4: $ctx
+                .tls_fingerprint
+                .as_deref()
+                .map_or("", |f| f.ja4.as_str()),
+            ssl_ja4_r: $ctx
+                .tls_fingerprint
+                .as_deref()
+                .map_or("", |f| f.ja4_r.as_str()),
             ssl_server_name: $ctx
                 .tls_meta
                 .as_ref()
@@ -399,6 +415,8 @@ pub struct NginoraCtx {
     pub tracestate_out: Option<String>,
     /// TLS handshake metadata extracted from Pingora `SslDigest`.
     pub tls_meta: Option<TlsConnectionMeta>,
+    /// JA3/JA4 fingerprint of the downstream `ClientHello` (`$ssl_ja3`, `$ssl_ja4`, ...).
+    pub tls_fingerprint: Option<Arc<nginora_waf::TlsFingerprint>>,
     /// Status code emitted by a local `Ok(true)` short-circuit response.
     pub local_status: Option<u16>,
     /// Payload bytes emitted by a local `Ok(true)` response or streamed proxied response.
@@ -1453,6 +1471,7 @@ impl ProxyHttp for NginoraProxy {
             traceparent_out: None,
             tracestate_out: None,
             tls_meta: None,
+            tls_fingerprint: None,
             local_status: None,
             response_bytes_sent: 0,
             stream_compressor: None,
@@ -1523,6 +1542,11 @@ impl ProxyHttp for NginoraProxy {
         }
         ctx.tls_meta = if self.is_tls {
             extract_tls_meta(session.digest())
+        } else {
+            None
+        };
+        ctx.tls_fingerprint = if self.is_tls {
+            crate::tls::extract_tls_fingerprint(session.digest())
         } else {
             None
         };
@@ -3989,6 +4013,8 @@ impl ProxyHttp for NginoraProxy {
             waf_score: ctx.waf_score,
             tls_proto: ctx.tls_meta.as_ref().map(|m| m.protocol_version.clone()),
             ssl_cipher: ctx.tls_meta.as_ref().map(|m| m.cipher.clone()),
+            ssl_ja3: ctx.tls_fingerprint.as_ref().map(|f| f.ja3.clone()),
+            ssl_ja4: ctx.tls_fingerprint.as_ref().map(|f| f.ja4.clone()),
             referer: session
                 .req_header()
                 .headers
@@ -4267,6 +4293,12 @@ impl ProxyRuntimeEngine {
                 group_key.max_header_bytes,
             );
 
+            // JA3/JA4: Pingora only runs pre-TLS hooks on TLS stacks, so plaintext listeners in
+            // the same service are unaffected.
+            if group_key.is_ssl {
+                svc.endpoints()
+                    .set_pre_tls_callback(Arc::new(crate::tls::ClientHelloFingerprinter));
+            }
             for (addr, spec) in endpoints {
                 let sock_opts = build_tcp_socket_options(&addr, spec.reuseport, &ipv4_ports);
                 if spec.is_ssl {

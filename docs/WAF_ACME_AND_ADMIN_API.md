@@ -78,6 +78,51 @@ Designed for **browser-facing HTML `GET`/`HEAD` routes** (programmatic JSON/mobi
    - Server verifies: (a) `challenge_token` HMAC in constant time, `now - ts_unix <= 120s`, and `ip_hash` matches `$remote_addr`, (b) SHA-256 meets `difficulty`, (c) `nonce_random` has NOT been redeemed before via a bounded lock-free 120s anti-replay cache (preventing offline precomputation and replay attacks!), and (d) `return_to` is a safe relative path (`starts_with('/') && !starts_with("//")` preventing open redirects).
    - Sets the `HttpOnly; Secure; SameSite=Lax` `__nginora_clearance` cookie and redirects (`303 See Other`) back to `return_to`.
 
+### 1.6 Passive TLS Client Fingerprinting (JA3 / JA4)
+Every downstream TLS listener fingerprints the client's raw `ClientHello` with no configuration needed:
+- A Pingora pre-TLS hook (`ClientHelloFingerprinter`) reads the `ClientHello` record(s) from the TCP stream, computes the fingerprints and **rewinds every byte**, so OpenSSL/BoringSSL/rustls see the untouched stream. It never rejects a connection: plaintext on a TLS port, PROXY protocol headers, malformed or oversized (`> 32 KiB`) hellos simply get no fingerprint. Slow clients are covered by Pingora's 60 s handshake timeout.
+- The parser (`nginora_waf::tls_fingerprint`) is pure safe Rust (`forbid(unsafe_code)`) and bounds-checked. It is tested against the published JA3 (Salesforce) and JA4 (FoxIO) reference vectors and a corpus of real `ClientHello`s (Chromium, Go, Java, Node, OpenSSL 3.5 incl. ML-KEM, Python, rustls, Windows Schannel) whose values were cross-checked with Wireshark's independent implementation. It is also covered by fragmentation, truncation, extension-shuffle and mutation tests and by the `tls_client_hello` fuzz target. Cost: roughly 8–15 µs per handshake.
+- GREASE is ignored everywhere, **including the signature-algorithm list**, as the JA4 spec requires. Current Chromium puts a random GREASE value there on every connection. Tools that keep it (Wireshark 4.6, FoxIO's Wireshark plugin) therefore report a different JA4 *suffix* for Chrome on each connection, while Nginora's stays stable. For hellos without sigalg GREASE (Firefox, Safari, curl, Go, Java, OpenSSL, rustls...) the values are identical to those tools'.
+
+| Variable | Example | Meaning |
+| :--- | :--- | :--- |
+| `$ssl_ja4` | `t13d1516h2_8daaf6152771_e5627efa2ab1` | JA4: protocol + TLS version + SNI + cipher/extension counts + ALPN, then truncated SHA-256 of the **sorted** cipher list and of the sorted extensions + signature algorithms. Stable across Chrome's extension-order randomization. |
+| `$ssl_ja4_r` | `t13d1516h2_002f,0035,..._0005,000a,..._0403,...` | JA4 with the raw lists instead of hashes (debugging, building allowlists). |
+| `$ssl_ja3` | `ada70206e40642a3e4461f35503241d5` | JA3: MD5 of `$ssl_ja3_string`. Kept for compatibility with existing JA3 feeds; changes per connection for modern Chrome. |
+| `$ssl_ja3_string` | `771,4865-4866-...,0-23-...,29-23-24,0` | Raw JA3 string (`Version,Ciphers,Extensions,Groups,PointFormats`, GREASE removed). |
+
+They are empty for plaintext requests and work wherever variables do: `log_format` (`$ssl_ja3`/`$ssl_ja4`; the JSON access log adds `ja3`/`ja4` fields), `proxy_set_header`, `map`, `if`, and `limit_req_zone` keys:
+
+```nginx
+http {
+    # Fill with fingerprints observed in your own logs; never block on JA4 alone.
+    map $ssl_ja4 $ja4_blocked {
+        default 0;
+        "~_000000000000$" 1;   # ClientHello with no extensions: raw scripts / scanners
+    }
+
+    # Rate limit per client IP *and* TLS stack: one IP running many bots gets separate buckets,
+    # thousands of real Chrome users behind one NAT do not share a single tiny bucket.
+    limit_req_zone $remote_addr$ssl_ja4 zone=per_ip_stack:10m rate=20r/s;
+
+    log_format fp '$remote_addr "$request" $status ja4=$ssl_ja4 ja3=$ssl_ja3';
+
+    server {
+        listen 443 ssl http2;
+        access_log /var/log/nginora/fp.log fp;
+
+        location / {
+            if ($ja4_blocked) { return 403; }
+            limit_req zone=per_ip_stack burst=40 nodelay;
+            proxy_set_header X-JA4 $ssl_ja4;
+            proxy_pass http://app;
+        }
+    }
+}
+```
+
+Caveats: a fingerprint identifies the **TLS library and its settings**, not a user. Millions of browsers share one JA4, and tools such as uTLS or curl-impersonate can mimic a browser's hello. Use it as one WAF/rate-limit signal next to IP, ASN and behaviour. Behind a CDN or L4 load balancer that terminates TLS, the fingerprint is the CDN's, not the client's. Only the TLS-client JA4 is implemented; the other JA4+ methods (JA4S/JA4H/JA4T/...) are under the FoxIO License 1.1 and are deliberately excluded.
+
 ---
 
 ## 2. Automated TLS / ACME Engine (`nginora-acme`)

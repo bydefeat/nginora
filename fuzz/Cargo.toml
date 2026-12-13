@@ -70,5 +70,12 @@ test = true
 doc = false
 bench = false
 
+[[bin]]
+name = "tls_client_hello"
+path = "fuzz_targets/tls_client_hello.rs"
+test = true
+doc = false
+bench = false
+
 [workspace]
 members = ["."]

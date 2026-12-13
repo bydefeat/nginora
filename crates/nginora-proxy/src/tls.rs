@@ -1633,6 +1633,83 @@ pub fn build_tls_settings(
     build_tls_settings_for_listener(cert_store, None, enable_h2)
 }
 
+/// Pingora pre-TLS hook that reads the raw `ClientHello`, computes JA3/JA4
+/// ([`nginora_waf::TlsFingerprint`]) and rewinds every byte it read, so the TLS backend sees
+/// the untouched stream. Works for both `tls-openssl` and `tls-rustls`.
+///
+/// The fingerprint travels to the HTTP layer as `Arc<TlsFingerprint>` in the L4 stream's
+/// `ProxyDigest::user_data` (Pingora forwards it through `SslStream`/`TlsStream` into the
+/// session `Digest` for H1 and H2). Read it back with [`extract_tls_fingerprint`].
+///
+/// It never rejects a connection: non-TLS prefixes (plaintext, PROXY protocol), malformed or
+/// oversized hellos and read errors simply yield no fingerprint. Slow clients are bounded by
+/// Pingora's 60 s handshake timeout, which also covers this hook.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct ClientHelloFingerprinter;
+
+#[async_trait::async_trait]
+impl pingora_core::listeners::PreTlsProcess for ClientHelloFingerprinter {
+    async fn process(
+        &self,
+        stream: &mut pingora_core::protocols::l4::stream::Stream,
+    ) -> pingora_error::Result<()> {
+        use nginora_waf::tls_fingerprint::{
+            ClientHelloScan, MAX_CLIENT_HELLO_BYTES, TlsFingerprint, parse_client_hello,
+            scan_client_hello,
+        };
+        use pingora_core::protocols::GetProxyDigest as _;
+        use tokio::io::AsyncReadExt as _;
+
+        let mut buf = Vec::with_capacity(2048);
+        let mut chunk = vec![0_u8; 4096];
+        let fingerprint = loop {
+            match scan_client_hello(&buf) {
+                ClientHelloScan::Complete(msg) => {
+                    break parse_client_hello(&msg)
+                        .ok()
+                        .map(|hello| TlsFingerprint::compute(&hello, 't'));
+                }
+                ClientHelloScan::Invalid => break None,
+                ClientHelloScan::NeedMore if buf.len() > MAX_CLIENT_HELLO_BYTES + 1024 => {
+                    break None;
+                }
+                ClientHelloScan::NeedMore => {}
+            }
+            match stream.read(&mut chunk).await {
+                Ok(n) if n > 0 => buf.extend_from_slice(chunk.get(..n).unwrap_or_default()),
+                _ => break None,
+            }
+        };
+        stream.rewind(&buf);
+
+        if let Some(fp) = fingerprint {
+            // ponytail: `ProxyDigest` is the only per-connection slot Pingora forwards from L4 to
+            // the HTTP `Digest`; `response` is a required dummy. `user_data` holds one value, so a
+            // future pre-TLS PROXY-protocol hook must share it (one struct with both fields).
+            let placeholder = pingora_http::ResponseHeader::build(200, Some(0))?;
+            stream.set_proxy_digest(pingora_core::protocols::raw_connect::ProxyDigest::new(
+                Box::new(placeholder),
+                Some(Box::new(Arc::new(fp))),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Returns the JA3/JA4 fingerprint captured by [`ClientHelloFingerprinter`] for this connection.
+#[must_use]
+pub fn extract_tls_fingerprint(
+    digest: Option<&pingora_core::protocols::Digest>,
+) -> Option<Arc<nginora_waf::TlsFingerprint>> {
+    digest?
+        .proxy_digest
+        .as_ref()?
+        .user_data
+        .as_ref()?
+        .downcast_ref::<Arc<nginora_waf::TlsFingerprint>>()
+        .cloned()
+}
+
 /// Safely scans an RFC 7301 length-prefixed ALPN wire buffer for `wanted` without unchecked indexing.
 #[cfg(feature = "tls-openssl")]
 fn select_wire_alpn<'a>(mut wire: &'a [u8], wanted: &[u8]) -> Option<&'a [u8]> {

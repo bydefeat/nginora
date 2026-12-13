@@ -25,13 +25,13 @@ http.workspace = true
 hyper.workspace = true
 ipnet.workspace = true
 nginora-acme.workspace = true
-nginora-admin.workspace = true
+nginora-admin = { workspace = true, features = ["default"] }
 nginora-ast.workspace = true
 nginora-cli.workspace = true
 nginora-config.workspace = true
 nginora-conformance = { path = "crates/nginora-conformance" }
 nginora-fastcgi.workspace = true
-nginora-proxy.workspace = true
+nginora-proxy = { workspace = true, features = ["default"] }
 nginora-router.workspace = true
 nginora-telemetry.workspace = true
 nginora-waf.workspace = true
@@ -105,8 +105,8 @@ nginora-waf = { path = "crates/nginora-waf" }
 nginora-acme = { path = "crates/nginora-acme" }
 nginora-fastcgi = { path = "crates/nginora-fastcgi" }
 nginora-telemetry = { path = "crates/nginora-telemetry" }
-nginora-proxy = { path = "crates/nginora-proxy" }
-nginora-admin = { path = "crates/nginora-admin" }
+nginora-proxy = { path = "crates/nginora-proxy", default-features = false }
+nginora-admin = { path = "crates/nginora-admin", default-features = false }
 nginora-cli = { path = "crates/nginora-cli" }
 
 # Cloudflare Pingora (>= 0.9.1 security floor)
@@ -148,6 +148,7 @@ crossbeam-utils = "0.8"
 getrandom = "0.3"
 hmac = "0.12"
 sha2 = "0.10"
+md-5 = "0.10"
 subtle = "2"
 hex = "0.4"
 base64 = "0.22"

@@ -137,7 +137,9 @@ Enabled with `access_log /var/log/nginora/access.jsonl format=json buffer=64k fl
   "cache_status": "MISS",
   "waf_action": "allow",
   "waf_score": 0,
-  "tls_proto": "TLSv1.3"
+  "tls_proto": "TLSv1.3",
+  "ja3": "ada70206e40642a3e4461f35503241d5",
+  "ja4": "t13d1516h2_8daaf6152771_e5627efa2ab1"
 }
 ```
 
