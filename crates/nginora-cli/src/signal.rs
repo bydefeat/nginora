@@ -3,7 +3,8 @@
 //! Translates Nginx-standard POSIX signals (`SIGHUP`, `SIGUSR1`, `SIGUSR2`, `SIGQUIT`, `SIGTERM`,
 //! `SIGINT`) into Nginora's Dual-Tier Zero-Downtime Reload state machine and Pingora's
 //! [`ShutdownSignal`] variants—preventing Pingora's default `UnixShutdownSignalWatch` (`SIGQUIT` =
-//! upgrade) collision (`docs/HOT_RELOAD_AND_LIFECYCLE.md` §5).
+//! upgrade) collision (`docs/HOT_RELOAD_AND_LIFECYCLE.md` §5) while sharing a single unified
+//! Control Plane state with `nginora-admin`'s [`ControlPlaneCoordinator`] (`NGN-SEC-015`).
 
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command as ProcessCommand, Stdio};
@@ -13,9 +14,10 @@ use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
+use nginora_admin::{ActorIdentity, AdminError, ControlPlaneCoordinator, DiagnosticItem};
 use nginora_config::{
     CompileOptions, CompileOutput, CompileReport, ConfigDiff, Diagnostic, DiagnosticCode,
-    NginoraConfig, ReloadTier, RuntimeOverlay, ShutdownSignalMode, render_diagnostics,
+    NginoraConfig, ReloadTier, RuntimeOverlay, Severity, ShutdownSignalMode, render_diagnostics,
     validate_file_with_options,
 };
 use nginora_proxy::RuntimeSnapshot;
@@ -29,7 +31,10 @@ use crate::diagnostics::{
     apply_strict_mode, has_fatal_diagnostics, render_diagnostics_graphical,
     verify_configured_cert_files,
 };
-use crate::lifecycle::{LifecycleError, OverlayHandoff, RollbackRingBuffer, SdNotify};
+use crate::lifecycle::{
+    LifecycleError, OverlayHandoff, RollbackRingBuffer, SdNotify, apply_global_directives,
+    validate_runtime_security_paths,
+};
 
 /// POSIX and synthetic lifecycle events handled by [`SignalOrchestrator`] and
 /// [`NginoraSignalWatch`].
@@ -71,10 +76,16 @@ impl SnapshotBuilder for DefaultSnapshotBuilder {
         &self,
         epoch: u64,
         base_config: &NginoraConfig,
-        _overlay: &RuntimeOverlay,
+        overlay: &RuntimeOverlay,
         _previous: Option<&RuntimeSnapshot>,
     ) -> Result<RuntimeSnapshot, Vec<Diagnostic>> {
-        Ok(RuntimeSnapshot::bootstrap(epoch, base_config.clone()))
+        let now_unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let effective = overlay.apply(base_config, now_unix);
+        let mut snap = RuntimeSnapshot::bootstrap(epoch, effective);
+        snap.overlay = Arc::new(overlay.clone());
+        Ok(snap)
     }
 }
 
@@ -150,13 +161,23 @@ pub enum ReloadError {
     JoinError(String),
 }
 
-/// Mutable Control Plane state protected by a single-flight async mutex so concurrent `SIGHUP`
-/// and Admin API reload/rollback mutations never race `ArcSwap::store`.
-struct ControlPlaneState {
+/// Local Control Plane state used when [`SignalOrchestrator`] runs standalone without an attached
+/// [`ControlPlaneCoordinator`].
+struct LocalControlPlaneState {
     next_epoch: u64,
     current_base_config: Arc<NginoraConfig>,
     current_overlay: RuntimeOverlay,
     rollback_ring: RollbackRingBuffer,
+}
+
+enum OrchestratorBackend {
+    /// Unified single-flight state shared 1-for-1 with `nginora-admin` (`NGN-SEC-015`).
+    SharedCoordinator(Arc<ControlPlaneCoordinator>),
+    /// Standalone in-memory state used in isolated unit tests.
+    Local {
+        state: AsyncMutex<LocalControlPlaneState>,
+        builder: Arc<dyn SnapshotBuilder>,
+    },
 }
 
 /// Options configuring [`SignalOrchestrator`].
@@ -192,12 +213,11 @@ impl OrchestratorOptions {
 }
 
 /// Central Control Plane lifecycle & reload coordinator shared between [`NginoraSignalWatch`] and
-/// the Admin API.
+/// the Admin API (`NGN-SEC-015`).
 pub struct SignalOrchestrator {
     options: OrchestratorOptions,
     snapshot: Arc<ArcSwap<RuntimeSnapshot>>,
-    state: AsyncMutex<ControlPlaneState>,
-    builder: Arc<dyn SnapshotBuilder>,
+    backend: OrchestratorBackend,
     log_reopen: Arc<dyn LogReopenHandler>,
     sd_notify: SdNotify,
     pid_handoff_flag: Arc<AtomicBool>,
@@ -210,6 +230,31 @@ pub struct SignalOrchestrator {
 pub type ReloadCoordinator = SignalOrchestrator;
 
 impl SignalOrchestrator {
+    /// Bootstraps a [`SignalOrchestrator`] backed by a shared [`ControlPlaneCoordinator`] so
+    /// `SIGHUP`, `SIGUSR2`, and all `/v1/*` Admin API mutations share one serialized
+    /// `ControlPlaneState` (`NGN-SEC-015`).
+    #[must_use]
+    pub fn with_admin_coordinator(
+        options: OrchestratorOptions,
+        coordinator: Arc<ControlPlaneCoordinator>,
+        sd_notify: SdNotify,
+        pid_handoff_flag: Arc<AtomicBool>,
+        log_reopen: Arc<dyn LogReopenHandler>,
+    ) -> Arc<Self> {
+        let snapshot = coordinator.snapshot_handle();
+        Arc::new(Self {
+            options,
+            snapshot,
+            backend: OrchestratorBackend::SharedCoordinator(coordinator),
+            log_reopen,
+            sd_notify,
+            pid_handoff_flag,
+            reopen_count: AtomicU64::new(0),
+            reload_ok_count: AtomicU64::new(0),
+            reload_err_count: AtomicU64::new(0),
+        })
+    }
+
     /// Bootstraps a [`SignalOrchestrator`] from an already-validated initial `(config, overlay)`
     /// pair at Epoch `1`.
     pub fn bootstrap(
@@ -266,7 +311,7 @@ impl SignalOrchestrator {
             initial_overlay.clone(),
         );
 
-        let cp_state = ControlPlaneState {
+        let cp_state = LocalControlPlaneState {
             next_epoch: initial_epoch.saturating_add(1),
             current_base_config: base_arc,
             current_overlay: initial_overlay,
@@ -276,8 +321,10 @@ impl SignalOrchestrator {
         Ok(Arc::new(Self {
             options,
             snapshot: snap.into_shared(),
-            state: AsyncMutex::new(cp_state),
-            builder,
+            backend: OrchestratorBackend::Local {
+                state: AsyncMutex::new(cp_state),
+                builder,
+            },
             log_reopen,
             sd_notify,
             pid_handoff_flag,
@@ -288,7 +335,7 @@ impl SignalOrchestrator {
     }
 
     /// Bootstraps a [`SignalOrchestrator`] wrapping an externally created
-    /// `Arc<ArcSwap<RuntimeSnapshot>>` (e.g. from `nginora-proxy` / `nginora-admin`).
+    /// `Arc<ArcSwap<RuntimeSnapshot>>`.
     pub fn from_existing_snapshot(
         options: OrchestratorOptions,
         snapshot: Arc<ArcSwap<RuntimeSnapshot>>,
@@ -313,7 +360,7 @@ impl SignalOrchestrator {
             initial_overlay.clone(),
         );
 
-        let cp_state = ControlPlaneState {
+        let cp_state = LocalControlPlaneState {
             next_epoch: initial_epoch.saturating_add(1),
             current_base_config: Arc::clone(&loaded.config),
             current_overlay: initial_overlay,
@@ -323,8 +370,10 @@ impl SignalOrchestrator {
         Arc::new(Self {
             options,
             snapshot,
-            state: AsyncMutex::new(cp_state),
-            builder,
+            backend: OrchestratorBackend::Local {
+                state: AsyncMutex::new(cp_state),
+                builder,
+            },
             log_reopen,
             sd_notify,
             pid_handoff_flag,
@@ -332,6 +381,15 @@ impl SignalOrchestrator {
             reload_ok_count: AtomicU64::new(0),
             reload_err_count: AtomicU64::new(0),
         })
+    }
+
+    /// Returns the attached shared [`ControlPlaneCoordinator`], if configured (`NGN-SEC-015`).
+    #[must_use]
+    pub fn admin_coordinator(&self) -> Option<&Arc<ControlPlaneCoordinator>> {
+        match &self.backend {
+            OrchestratorBackend::SharedCoordinator(coord) => Some(coord),
+            OrchestratorBackend::Local { .. } => None,
+        }
     }
 
     /// Returns a clone of the shared lock-free `Arc<ArcSwap<RuntimeSnapshot>>` handle read by
@@ -345,6 +403,14 @@ impl SignalOrchestrator {
     #[must_use]
     pub fn active_snapshot(&self) -> Arc<RuntimeSnapshot> {
         self.snapshot.load_full()
+    }
+
+    /// Returns the active [`RuntimeOverlay`] from the unified Control Plane state.
+    pub async fn current_overlay(&self) -> RuntimeOverlay {
+        match &self.backend {
+            OrchestratorBackend::SharedCoordinator(coord) => coord.current_overlay().await,
+            OrchestratorBackend::Local { state, .. } => state.lock().await.current_overlay.clone(),
+        }
     }
 
     /// Returns the number of times `SIGUSR1` log reopen has executed.
@@ -362,75 +428,188 @@ impl SignalOrchestrator {
         )
     }
 
+    /// Formats the replacement child CLI argument vector for a Tier-2 graceful upgrade
+    /// (`-u -c <conf> -p <prefix> [-g <globals>] [--strict]`, preserving `--strict` per `NGN-SEC-032`).
+    #[must_use]
+    pub fn build_tier2_upgrade_args(&self) -> Vec<std::ffi::OsString> {
+        let mut args = vec![
+            std::ffi::OsString::from("-u"),
+            std::ffi::OsString::from("-c"),
+            self.options.config_path.as_os_str().to_owned(),
+            std::ffi::OsString::from("-p"),
+            self.options.prefix.as_os_str().to_owned(),
+        ];
+        if let Some(g) = &self.options.global_directives {
+            args.push(std::ffi::OsString::from("-g"));
+            args.push(std::ffi::OsString::from(g));
+        }
+        if self.options.strict {
+            args.push(std::ffi::OsString::from("--strict"));
+        }
+        args
+    }
+
     /// Updates the in-memory [`RuntimeOverlay`] and recompiles a new Tier-1 epoch atomically.
     pub async fn apply_overlay(
         &self,
         overlay: RuntimeOverlay,
     ) -> Result<ReloadOutcome, ReloadError> {
-        let started = Instant::now();
-        let mut guard = self.state.lock().await;
-        let prev_snap = self.snapshot.load_full();
-        let prev_epoch = prev_snap.epoch;
-        let target_epoch = guard.next_epoch;
-        let base_cfg = Arc::clone(&guard.current_base_config);
-        let builder = Arc::clone(&self.builder);
-        let overlay_clone = overlay.clone();
-        let config_name = self.options.config_path.to_string_lossy().into_owned();
-
-        let new_snap = tokio::task::spawn_blocking(move || {
-            builder.build_snapshot(target_epoch, &base_cfg, &overlay_clone, Some(&prev_snap))
-        })
-        .await
-        .map_err(|e| ReloadError::JoinError(e.to_string()))?
-        .map_err(|diagnostics| {
-            self.reload_err_count.fetch_add(1, Ordering::AcqRel);
-            ReloadError::ValidationFailed {
-                rendered: render_diagnostics_graphical(&config_name, None, &diagnostics),
-                diagnostics,
+        match &self.backend {
+            OrchestratorBackend::SharedCoordinator(coord) => {
+                // Synchronize overlay changes directly through the unified coordinator when used
+                // programmatically, preserving monotonic epochs and audit history.
+                let prev_epoch = coord.current_snapshot().epoch;
+                let actor = ActorIdentity::local_signal("OVERLAY");
+                let mut last_epoch = prev_epoch;
+                let mut total_ms = 0.0_f64;
+                let started = Instant::now();
+                for (scope, mode) in &overlay.waf_mode_overrides {
+                    let ack = coord
+                        .patch_waf_mode(
+                            &actor,
+                            None,
+                            nginora_admin::PatchWafModeRequest {
+                                scope: scope.clone(),
+                                mode: *mode,
+                            },
+                        )
+                        .await
+                        .map_err(|err| {
+                            self.reload_err_count.fetch_add(1, Ordering::AcqRel);
+                            map_admin_error_to_reload(err)
+                        })?;
+                    last_epoch = ack.epoch;
+                }
+                for entry in overlay.ip_bans.values() {
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |d| d.as_secs());
+                    let ttl_seconds = entry
+                        .expires_at_unix
+                        .map(|exp| exp.saturating_sub(now).max(1));
+                    let ack = coord
+                        .create_waf_ban(
+                            &actor,
+                            None,
+                            nginora_admin::CreateWafBanRequest {
+                                cidr: entry.cidr.to_string(),
+                                ttl_seconds,
+                                reason: entry.reason.clone(),
+                            },
+                        )
+                        .await
+                        .map_err(|err| {
+                            self.reload_err_count.fetch_add(1, Ordering::AcqRel);
+                            map_admin_error_to_reload(err)
+                        })?;
+                    last_epoch = ack.epoch;
+                }
+                total_ms += started.elapsed().as_secs_f64() * 1000.0;
+                self.reload_ok_count.fetch_add(1, Ordering::AcqRel);
+                Ok(ReloadOutcome {
+                    epoch: last_epoch,
+                    previous_epoch: prev_epoch,
+                    tier: ReloadTier::Tier1Soft,
+                    duration_ms: total_ms,
+                    warnings: Vec::new(),
+                })
             }
-        })?;
+            OrchestratorBackend::Local { state, builder } => {
+                let started = Instant::now();
+                let mut guard = state.lock().await;
+                let prev_snap = self.snapshot.load_full();
+                let prev_epoch = prev_snap.epoch;
+                let target_epoch = guard.next_epoch;
+                let base_cfg = Arc::clone(&guard.current_base_config);
+                let builder = Arc::clone(builder);
+                let overlay_clone = overlay.clone();
+                let config_name = self.options.config_path.to_string_lossy().into_owned();
 
-        self.snapshot.store(Arc::new(new_snap));
-        guard.next_epoch = target_epoch.saturating_add(1);
-        guard.current_overlay = overlay.clone();
-        let base_for_ring = Arc::clone(&guard.current_base_config);
-        guard
-            .rollback_ring
-            .push(target_epoch, ReloadTier::Tier1Soft, base_for_ring, overlay);
-        self.reload_ok_count.fetch_add(1, Ordering::AcqRel);
+                let new_snap = tokio::task::spawn_blocking(move || {
+                    builder.build_snapshot(
+                        target_epoch,
+                        &base_cfg,
+                        &overlay_clone,
+                        Some(&prev_snap),
+                    )
+                })
+                .await
+                .map_err(|e| ReloadError::JoinError(e.to_string()))?
+                .map_err(|diagnostics| {
+                    self.reload_err_count.fetch_add(1, Ordering::AcqRel);
+                    ReloadError::ValidationFailed {
+                        rendered: render_diagnostics_graphical(&config_name, None, &diagnostics),
+                        diagnostics,
+                    }
+                })?;
 
-        Ok(ReloadOutcome {
-            epoch: target_epoch,
-            previous_epoch: prev_epoch,
-            tier: ReloadTier::Tier1Soft,
-            duration_ms: started.elapsed().as_secs_f64() * 1000.0,
-            warnings: Vec::new(),
-        })
+                self.snapshot.store(Arc::new(new_snap));
+                guard.next_epoch = target_epoch.saturating_add(1);
+                guard.current_overlay = overlay.clone();
+                let base_for_ring = Arc::clone(&guard.current_base_config);
+                guard.rollback_ring.push(
+                    target_epoch,
+                    ReloadTier::Tier1Soft,
+                    base_for_ring,
+                    overlay,
+                );
+                self.reload_ok_count.fetch_add(1, Ordering::AcqRel);
+
+                Ok(ReloadOutcome {
+                    epoch: target_epoch,
+                    previous_epoch: prev_epoch,
+                    tier: ReloadTier::Tier1Soft,
+                    duration_ms: started.elapsed().as_secs_f64() * 1000.0,
+                    warnings: Vec::new(),
+                })
+            }
+        }
     }
 
     /// Executes a single-flight Tier-1 Soft Reload from disk (`SIGHUP` or `POST /v1/config/reload`).
     ///
+    /// - When wired to [`ControlPlaneCoordinator`], executes inside the shared `MutationQueue` so
+    ///   active Admin API WAF IP bans, emergency WAF mode overrides, and upstream server drains
+    ///   are never wiped (`NGN-SEC-015`).
     /// - Emits `sd_notify("RELOADING=1")` before compilation and `sd_notify("READY=1")` upon
-    ///   completion (even if validation fails, so `systemd` never marks the still-serving daemon
-    ///   stuck in reloading state!).
-    /// - Offloads all file I/O, parsing, cert checking, and snapshot compilation onto
-    ///   `tokio::task::spawn_blocking`.
-    /// - Never mutates `ArcSwap` if validation fails or if `ConfigDiff::classify` requires Tier-2
-    ///   upgrade (`NGN-E0401`).
+    ///   completion.
     pub async fn reload_from_disk(
         &self,
         reset_overlay: bool,
     ) -> Result<ReloadOutcome, ReloadError> {
-        let started = Instant::now();
-        let mut guard = self.state.lock().await;
         let _ = self.sd_notify.notify_reloading();
 
-        let result = self
-            .reload_from_disk_locked(&mut guard, reset_overlay, started)
-            .await;
+        let result = match &self.backend {
+            OrchestratorBackend::SharedCoordinator(coord) => {
+                let prev_epoch = coord.current_snapshot().epoch;
+                let admin_res = if reset_overlay {
+                    let actor = ActorIdentity::local_signal("SIGHUP");
+                    coord.reload_config(&actor, None, true, None).await
+                } else {
+                    coord
+                        .reload_from_disk_signal()
+                        .await
+                        .map(|(resp, _diff)| resp)
+                };
+                match admin_res {
+                    Ok(resp) => Ok(ReloadOutcome {
+                        epoch: resp.epoch,
+                        previous_epoch: prev_epoch,
+                        tier: resp.tier,
+                        duration_ms: resp.duration_ms,
+                        warnings: Vec::new(),
+                    }),
+                    Err(err) => Err(map_admin_error_to_reload(err)),
+                }
+            }
+            OrchestratorBackend::Local { state, builder } => {
+                let started = Instant::now();
+                let mut guard = state.lock().await;
+                self.reload_from_disk_local_locked(&mut guard, builder, reset_overlay, started)
+                    .await
+            }
+        };
 
-        // Always restore systemd state to READY=1 since either Epoch N+1 is live or Epoch N is
-        // still serving healthy traffic!
         let _ = self.sd_notify.notify_ready();
 
         match &result {
@@ -444,9 +623,10 @@ impl SignalOrchestrator {
         result
     }
 
-    async fn reload_from_disk_locked(
+    async fn reload_from_disk_local_locked(
         &self,
-        guard: &mut ControlPlaneState,
+        guard: &mut LocalControlPlaneState,
+        builder: &Arc<dyn SnapshotBuilder>,
         reset_overlay: bool,
         started: Instant,
     ) -> Result<ReloadOutcome, ReloadError> {
@@ -481,7 +661,7 @@ impl SignalOrchestrator {
         let new_base = Arc::new(compile_output.config);
         let new_base_for_build = Arc::clone(&new_base);
         let overlay_for_build = effective_overlay.clone();
-        let builder = Arc::clone(&self.builder);
+        let builder = Arc::clone(builder);
         let config_label = self.options.config_path.to_string_lossy().into_owned();
 
         let compiled_snapshot = tokio::task::spawn_blocking(move || {
@@ -499,7 +679,6 @@ impl SignalOrchestrator {
             diagnostics,
         })?;
 
-        // Atomic < 1 µs pointer swap!
         self.snapshot.store(Arc::new(compiled_snapshot));
 
         guard.next_epoch = target_epoch.saturating_add(1);
@@ -531,65 +710,84 @@ impl SignalOrchestrator {
     }
 
     /// Deterministically rolls back to the previous (or explicit `target_epoch`) compact IR entry
-    /// in [`RollbackRingBuffer`], recompiling on `spawn_blocking` and swapping via `ArcSwap::store`.
+    /// in the unified rollback history, recompiling on `spawn_blocking` and swapping via `ArcSwap`.
     pub async fn rollback(&self, target_epoch: Option<u64>) -> Result<ReloadOutcome, ReloadError> {
-        let started = Instant::now();
-        let mut guard = self.state.lock().await;
-        let target_entry = guard.rollback_ring.resolve_rollback_target(target_epoch)?;
+        match &self.backend {
+            OrchestratorBackend::SharedCoordinator(coord) => {
+                let prev_epoch = coord.current_snapshot().epoch;
+                let resp = coord
+                    .rollback_signal(target_epoch)
+                    .await
+                    .map_err(map_admin_rollback_error)?;
+                self.reload_ok_count.fetch_add(1, Ordering::AcqRel);
+                Ok(ReloadOutcome {
+                    epoch: resp.epoch,
+                    previous_epoch: prev_epoch,
+                    tier: resp.tier,
+                    duration_ms: resp.duration_ms,
+                    warnings: Vec::new(),
+                })
+            }
+            OrchestratorBackend::Local { state, builder } => {
+                let started = Instant::now();
+                let mut guard = state.lock().await;
+                let target_entry = guard.rollback_ring.resolve_rollback_target(target_epoch)?;
 
-        let prev_snap = self.snapshot.load_full();
-        let prev_epoch = prev_snap.epoch;
-        let new_epoch = guard.next_epoch;
-        let restored_base = Arc::clone(&target_entry.base_config);
-        let restored_overlay = target_entry.overlay.clone();
-        let builder = Arc::clone(&self.builder);
-        let config_label = self.options.config_path.to_string_lossy().into_owned();
+                let prev_snap = self.snapshot.load_full();
+                let prev_epoch = prev_snap.epoch;
+                let new_epoch = guard.next_epoch;
+                let restored_base = Arc::clone(&target_entry.base_config);
+                let restored_overlay = target_entry.overlay.clone();
+                let builder = Arc::clone(builder);
+                let config_label = self.options.config_path.to_string_lossy().into_owned();
 
-        let base_for_build = Arc::clone(&restored_base);
-        let overlay_for_build = restored_overlay.clone();
-        let compiled_snapshot = tokio::task::spawn_blocking(move || {
-            builder.build_snapshot(
-                new_epoch,
-                &base_for_build,
-                &overlay_for_build,
-                Some(&prev_snap),
-            )
-        })
-        .await
-        .map_err(|e| ReloadError::JoinError(e.to_string()))?
-        .map_err(|diagnostics| ReloadError::ValidationFailed {
-            rendered: render_diagnostics_graphical(&config_label, None, &diagnostics),
-            diagnostics,
-        })?;
+                let base_for_build = Arc::clone(&restored_base);
+                let overlay_for_build = restored_overlay.clone();
+                let compiled_snapshot = tokio::task::spawn_blocking(move || {
+                    builder.build_snapshot(
+                        new_epoch,
+                        &base_for_build,
+                        &overlay_for_build,
+                        Some(&prev_snap),
+                    )
+                })
+                .await
+                .map_err(|e| ReloadError::JoinError(e.to_string()))?
+                .map_err(|diagnostics| ReloadError::ValidationFailed {
+                    rendered: render_diagnostics_graphical(&config_label, None, &diagnostics),
+                    diagnostics,
+                })?;
 
-        self.snapshot.store(Arc::new(compiled_snapshot));
-        guard.next_epoch = new_epoch.saturating_add(1);
-        guard.current_base_config = Arc::clone(&restored_base);
-        guard.current_overlay = restored_overlay.clone();
-        guard.rollback_ring.push(
-            new_epoch,
-            ReloadTier::Tier1Soft,
-            restored_base,
-            restored_overlay,
-        );
-        self.reload_ok_count.fetch_add(1, Ordering::AcqRel);
+                self.snapshot.store(Arc::new(compiled_snapshot));
+                guard.next_epoch = new_epoch.saturating_add(1);
+                guard.current_base_config = Arc::clone(&restored_base);
+                guard.current_overlay = restored_overlay.clone();
+                guard.rollback_ring.push(
+                    new_epoch,
+                    ReloadTier::Tier1Soft,
+                    restored_base,
+                    restored_overlay,
+                );
+                self.reload_ok_count.fetch_add(1, Ordering::AcqRel);
 
-        let duration_ms = started.elapsed().as_secs_f64() * 1000.0;
-        tracing::info!(
-            new_epoch,
-            rolled_back_from = prev_epoch,
-            restored_source_epoch = target_entry.meta.epoch,
-            duration_ms,
-            "committed deterministic configuration rollback"
-        );
+                let duration_ms = started.elapsed().as_secs_f64() * 1000.0;
+                tracing::info!(
+                    new_epoch,
+                    rolled_back_from = prev_epoch,
+                    restored_source_epoch = target_entry.meta.epoch,
+                    duration_ms,
+                    "committed deterministic configuration rollback"
+                );
 
-        Ok(ReloadOutcome {
-            epoch: new_epoch,
-            previous_epoch: prev_epoch,
-            tier: ReloadTier::Tier1Soft,
-            duration_ms,
-            warnings: Vec::new(),
-        })
+                Ok(ReloadOutcome {
+                    epoch: new_epoch,
+                    previous_epoch: prev_epoch,
+                    tier: ReloadTier::Tier1Soft,
+                    duration_ms,
+                    warnings: Vec::new(),
+                })
+            }
+        }
     }
 
     /// Handles `SIGUSR1` (`nginora -s reopen`) to reopen log file descriptors atomically.
@@ -604,37 +802,47 @@ impl SignalOrchestrator {
         Ok(())
     }
 
-    /// Pre-validates configuration, atomically snapshots `RuntimeOverlay` (`0600`), spawns the
-    /// replacement `nginora -u` binary, verifies the new child does not fail immediately, and
-    /// returns the appropriate Pingora [`ShutdownSignal`] to transfer FDs and drain old traffic.
-    ///
-    /// If validation fails OR the spawned replacement exits non-zero during early startup, emits
-    /// `NGN-E0402` and preserves the running process completely untouched!
+    /// Pre-validates configuration, atomically snapshots the unified `RuntimeOverlay` (`0600`),
+    /// spawns the replacement `nginora -u` binary (preserving `--strict` per `NGN-SEC-032`),
+    /// verifies the new child does not fail immediately, and returns the Pingora [`ShutdownSignal`]
+    /// to transfer FDs and drain old traffic.
     pub async fn initiate_tier2_upgrade(&self) -> Result<ShutdownSignal, ReloadError> {
-        let guard = self.state.lock().await;
-        let config_path = self.options.config_path.clone();
-        let prefix = self.options.prefix.clone();
-        let globals = self.options.global_directives.clone();
-        let strict = self.options.strict;
+        let (validated_cfg, active_overlay) = match &self.backend {
+            OrchestratorBackend::SharedCoordinator(coord) => {
+                let (cfg, ov, _diff) = coord.prepare_tier2_upgrade().await.map_err(|err| {
+                    ReloadError::UpgradeFailed {
+                        code: DiagnosticCode::E0402,
+                        reason: format!("pre-upgrade configuration validation failed: {err}"),
+                    }
+                })?;
+                (cfg, ov)
+            }
+            OrchestratorBackend::Local { state, .. } => {
+                let guard = state.lock().await;
+                let config_path = self.options.config_path.clone();
+                let prefix = self.options.prefix.clone();
+                let globals = self.options.global_directives.clone();
+                let strict = self.options.strict;
 
-        // 1. Pre-flight config & cert validation before spawning replacement process
-        let validated = tokio::task::spawn_blocking(move || {
-            load_and_validate_blocking(&config_path, &prefix, globals.as_deref(), strict)
-        })
-        .await
-        .map_err(|e| ReloadError::JoinError(e.to_string()))?
-        .map_err(|err| ReloadError::UpgradeFailed {
-            code: DiagnosticCode::E0402,
-            reason: format!("pre-upgrade configuration validation failed: {err}"),
-        })?;
+                let validated = tokio::task::spawn_blocking(move || {
+                    load_and_validate_blocking(&config_path, &prefix, globals.as_deref(), strict)
+                })
+                .await
+                .map_err(|e| ReloadError::JoinError(e.to_string()))?
+                .map_err(|err| ReloadError::UpgradeFailed {
+                    code: DiagnosticCode::E0402,
+                    reason: format!("pre-upgrade configuration validation failed: {err}"),
+                })?;
+                (validated.config, guard.current_overlay.clone())
+            }
+        };
 
-        // 2. Atomically snapshot RuntimeOverlay (`0600`) for the replacement `-u` process
+        // 2. Atomically snapshot RuntimeOverlay (`0600`, CSPRNG `O_EXCL | O_NOFOLLOW`)
         let handoff_path =
-            OverlayHandoff::resolve_handoff_path(&validated.config, &self.options.prefix);
-        let overlay_clone = guard.current_overlay.clone();
+            OverlayHandoff::resolve_handoff_path(&validated_cfg, &self.options.prefix);
         let handoff_for_write = handoff_path.clone();
         tokio::task::spawn_blocking(move || {
-            OverlayHandoff::write_atomic_0600(&handoff_for_write, &overlay_clone)
+            OverlayHandoff::write_atomic_0600(&handoff_for_write, &active_overlay)
         })
         .await
         .map_err(|e| ReloadError::JoinError(e.to_string()))?
@@ -643,7 +851,7 @@ impl SignalOrchestrator {
             reason: format!("failed to write upgrade overlay snapshot: {err}"),
         })?;
 
-        // 3. Resolve replacement binary executable and spawn with `-u`
+        // 3. Resolve replacement binary executable and spawn with `-u` (+ `--strict` per NGN-SEC-032)
         let exe = match &self.options.binary_path {
             Some(p) => p.clone(),
             None => std::env::current_exe().map_err(|err| ReloadError::UpgradeFailed {
@@ -653,15 +861,8 @@ impl SignalOrchestrator {
         };
 
         let mut cmd = ProcessCommand::new(&exe);
-        cmd.arg("-u")
-            .arg("-c")
-            .arg(&self.options.config_path)
-            .arg("-p")
-            .arg(&self.options.prefix)
+        cmd.args(self.build_tier2_upgrade_args())
             .stdin(Stdio::null());
-        if let Some(g) = &self.options.global_directives {
-            cmd.arg("-g").arg(g);
-        }
 
         let mut child: Child = cmd.spawn().map_err(|err| ReloadError::UpgradeFailed {
             code: DiagnosticCode::E0402,
@@ -819,20 +1020,95 @@ impl SignalOrchestrator {
     }
 }
 
-/// Blocking configuration loader + `-g` applier + certificate readability verifier returning the
-/// full [`CompileReport`] (with multi-file `SourceMap` and `-T` expanded redacted `.conf`).
+fn map_admin_error_to_reload(err: AdminError) -> ReloadError {
+    match err {
+        AdminError::Validation {
+            code,
+            message,
+            diagnostics,
+        } => {
+            if code == "NGN-E0401" {
+                return ReloadError::Tier2Required {
+                    code: DiagnosticCode::E0401,
+                    reasons: vec![message],
+                };
+            }
+            let converted: Vec<Diagnostic> = diagnostics
+                .into_iter()
+                .map(diagnostic_from_admin_item)
+                .collect();
+            let diags = if converted.is_empty() {
+                vec![Diagnostic::error(
+                    DiagnosticCode::E0103,
+                    message.clone(),
+                    None,
+                    None,
+                )]
+            } else {
+                converted
+            };
+            ReloadError::ValidationFailed {
+                diagnostics: diags,
+                rendered: message,
+            }
+        }
+        other => ReloadError::JoinError(other.to_string()),
+    }
+}
+
+fn map_admin_rollback_error(err: AdminError) -> ReloadError {
+    match err {
+        AdminError::NotFound { message, .. } | AdminError::Validation { message, .. } => {
+            ReloadError::Lifecycle(LifecycleError::RollbackUnavailable(message))
+        }
+        other => map_admin_error_to_reload(other),
+    }
+}
+
+fn diagnostic_from_admin_item(item: DiagnosticItem) -> Diagnostic {
+    let severity = match item.severity.as_str() {
+        "warning" => Severity::Warning,
+        "info" => Severity::Info,
+        _ => Severity::Error,
+    };
+    Diagnostic {
+        code: DiagnosticCode::E0103,
+        severity,
+        message: item.message,
+        span: None,
+        help: item.hint,
+    }
+}
+
+/// Blocking configuration loader + `-g` guard + `0600` certificate/secret-key verifier + runtime
+/// directory verifier returning the full [`CompileReport`] (`NGN-SEC-032`, `NGN-SEC-054`).
 pub fn load_and_validate_report_blocking(
     config_path: &Path,
     prefix: &Path,
     global_directives: Option<&str>,
     strict: bool,
 ) -> Result<CompileReport, ReloadError> {
+    // NGN-SEC-032: Pre-verify that `-g` contains only simple main-context directives (no blocks
+    // or `include` statements) before invoking `validate_file_with_options`.
+    if let Some(g) = global_directives {
+        let mut scratch_cfg = NginoraConfig::default();
+        if let Err(diags) = apply_global_directives(&mut scratch_cfg, g) {
+            let rendered =
+                render_diagnostics_graphical(&config_path.to_string_lossy(), None, &diags);
+            return Err(ReloadError::ValidationFailed {
+                diagnostics: diags,
+                rendered,
+            });
+        }
+    }
+
     let opts = CompileOptions {
         strict,
         ignore_unknown_directives: false,
         prefix_dir: Some(prefix.to_path_buf()),
         global_directives: global_directives.map(str::to_owned),
         base_dir: config_path.parent().map(Path::to_path_buf),
+        ..CompileOptions::default()
     };
 
     let mut report = validate_file_with_options(config_path, &opts).map_err(|failure| {
@@ -845,6 +1121,10 @@ pub fn load_and_validate_report_blocking(
 
     let cert_errors = verify_configured_cert_files(&report.output.config, prefix);
     report.output.diagnostics.extend(cert_errors);
+
+    let runtime_path_errors = validate_runtime_security_paths(&report.output.config, prefix);
+    report.output.diagnostics.extend(runtime_path_errors);
+
     apply_strict_mode(&mut report.output.diagnostics, strict);
 
     if has_fatal_diagnostics(&report.output.diagnostics, strict) {
@@ -858,8 +1138,8 @@ pub fn load_and_validate_report_blocking(
     Ok(report)
 }
 
-/// Blocking configuration loader + `-g` applier + certificate readability verifier used by
-/// startup, `-t`, Tier-1 reload, and pre-upgrade validation.
+/// Blocking configuration loader + `-g` applier + certificate/runtime verifier used by startup,
+/// `-t`, Tier-1 reload, Admin API `validate_disk_config`, and pre-upgrade validation.
 pub fn load_and_validate_blocking(
     config_path: &Path,
     prefix: &Path,

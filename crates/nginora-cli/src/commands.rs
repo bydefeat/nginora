@@ -410,8 +410,8 @@ pub async fn execute_reload<WOut: Write, WErr: Write>(
         &cli.prefix,
     ) {
         let endpoint_ready = match &endpoint {
-            AdminEndpoint::Unix(sock) => sock.exists(),
-            AdminEndpoint::Tcp(_) => true,
+            AdminEndpoint::Unix(sock) => std::fs::symlink_metadata(sock).is_ok(),
+            AdminEndpoint::Tcp(_) | AdminEndpoint::Https(_) => true,
         };
 
         if endpoint_ready {
@@ -557,6 +557,7 @@ pub async fn execute_acme<W: Write>(
 
             let mut results = Vec::with_capacity(domains.len());
             for dom in &domains {
+                validate_cli_acme_domain(dom)?;
                 let path = format!("/v1/certs/{dom}/renew");
                 let resp = client.post_json(&path, Some("{}")).await?;
                 if !resp.is_success() {
@@ -603,6 +604,30 @@ fn collect_acme_domains(cfg: &NginoraConfig) -> Vec<String> {
         }
     }
     domains
+}
+
+/// Validates an ACME domain argument before interpolating it into `/v1/certs/{domain}/renew`
+/// (`NGN-SEC-051` request-target & CRLF injection defense).
+fn validate_cli_acme_domain(domain: &str) -> Result<(), CliError> {
+    if domain.is_empty() || domain.len() > 253 || domain.contains("..") {
+        return Err(CliError::Validation(format!(
+            "invalid ACME domain '{domain}'"
+        )));
+    }
+    let body = domain.strip_prefix("*.").unwrap_or(domain);
+    if body.is_empty()
+        || body.starts_with('.')
+        || body.ends_with('.')
+        || !body.contains('.')
+        || !body
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
+    {
+        return Err(CliError::Validation(format!(
+            "invalid ACME domain '{domain}' (expected RFC 1123 hostname)"
+        )));
+    }
+    Ok(())
 }
 
 /// Executes `nginora api <health|status|reload|rollback|upstreams|bans|certs|metrics>`.

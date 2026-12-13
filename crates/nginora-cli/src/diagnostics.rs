@@ -6,10 +6,10 @@ use std::fmt;
 use std::path::Path;
 
 use miette::{GraphicalReportHandler, GraphicalTheme, LabeledSpan, NamedSource};
-use nginora_ast::{ArgKind, ConfigFile, QuoteStyle, Statement};
+use nginora_ast::{ArgKind, ConfigFile, FileId, QuoteStyle, Statement};
 use nginora_config::{
-    CompileOutput, Diagnostic, DiagnosticCode, HeaderDirective, LocationModifier, NginoraConfig,
-    Severity,
+    CompileOutput, Diagnostic, DiagnosticCode, HeaderDirective, LocationConfig, LocationModifier,
+    NginoraConfig, ProxySslConfig, SecretString, Severity, WafConfig,
 };
 
 /// Wrapper adapting [`nginora_config::Diagnostic`] into a graphical [`miette::Diagnostic`] with
@@ -64,6 +64,9 @@ impl miette::Diagnostic for RichDiagnostic {
 
 /// Renders a slice of [`Diagnostic`]s using `miette`'s graphical report handler (unicode carets,
 /// code, severity, and help hints).
+///
+/// Any attached `source_text` is redacted in-place preserving exact byte offsets (`NGN-SEC-053`)
+/// so adjacent plaintext secrets never leak into terminal or log snippets.
 #[must_use]
 pub fn render_diagnostics_graphical(
     source_name: &str,
@@ -71,10 +74,11 @@ pub fn render_diagnostics_graphical(
     diagnostics: &[Diagnostic],
 ) -> String {
     let handler = GraphicalReportHandler::new_themed(GraphicalTheme::unicode_nocolor());
+    let redacted_source = source_text.map(redact_source_preserving_byte_offsets);
     let mut out = String::new();
 
     for diag in diagnostics {
-        let named_source = source_text.and_then(|src| {
+        let named_source = redacted_source.as_deref().and_then(|src| {
             // Only attach the root file buffer when file_id == 0 and the span fits within `src`.
             let fits = diag.span.is_some_and(|sp| {
                 sp.file_id.0 == 0 && sp.offset.saturating_add(sp.len) <= src.len()
@@ -330,51 +334,254 @@ fn literal_regex_prefix(pattern: &str) -> Option<&str> {
     }
 }
 
-/// Checks certificate readability on disk for any explicitly configured `ssl_certificate` /
-/// `ssl_certificate_key` files when running `nginora -t`.
+/// Checks certificate readability and strict `0600` non-symlink private-key / secret-file
+/// permissions (`NGN-SEC-054`) on disk when running `nginora -t`, startup, or reload validation.
 ///
-/// Relative certificate paths are resolved against `prefix`. If a path does not exist, an
-/// `NGN-E0103` error diagnostic is returned so operators catch unreadable certs before reload!
+/// Relative paths are resolved against `prefix`. Missing files, symlinks, non-regular files, or
+/// private keys / secret files with group/world permissions (`mode & 0o077 != 0`) emit `NGN-E0103`.
 pub fn verify_configured_cert_files(cfg: &NginoraConfig, prefix: &Path) -> Vec<Diagnostic> {
     let mut errs = Vec::new();
-    for (idx, server) in cfg.http.servers.iter().enumerate() {
-        let label = server
-            .server_names
-            .first()
-            .map_or("default", String::as_str);
-        if let Some(cert_path) = &server.ssl.certificate {
-            let resolved = resolve_against_prefix(prefix, cert_path);
-            if let Err(err) = std::fs::metadata(&resolved) {
-                errs.push(Diagnostic::error(
-                    DiagnosticCode::E0103,
-                    format!(
-                        "cannot read ssl_certificate '{}' for server '{label}' (#{idx}): {err}",
-                        resolved.display()
-                    ),
-                    None,
-                    Some("verify certificate path and read permissions".to_owned()),
-                ));
-            }
+
+    verify_waf_secret_file(cfg.http.waf.as_ref(), prefix, "http", &mut errs);
+
+    if let Some(admin) = &cfg.admin_api {
+        if let Some(cert_path) = &admin.ssl_certificate {
+            verify_public_cert_file(
+                &resolve_against_prefix(prefix, cert_path),
+                "admin_api ssl_certificate",
+                "admin_api",
+                &mut errs,
+            );
         }
-        if let Some(key_secret) = &server.ssl.certificate_key {
-            let key_path = key_secret.expose();
-            if !key_path.is_empty() {
-                let resolved = resolve_against_prefix(prefix, key_path);
-                if let Err(err) = std::fs::metadata(&resolved) {
-                    errs.push(Diagnostic::error(
-                        DiagnosticCode::E0103,
-                        format!(
-                            "cannot read ssl_certificate_key '{}' for server '{label}' (#{idx}): {err}",
-                            resolved.display()
-                        ),
-                        None,
-                        Some("verify private key path and read permissions".to_owned()),
-                    ));
-                }
-            }
+        if let Some(ca_path) = &admin.ssl_client_certificate {
+            verify_public_cert_file(
+                &resolve_against_prefix(prefix, ca_path),
+                "admin_api ssl_client_certificate",
+                "admin_api",
+                &mut errs,
+            );
+        }
+        if let Some(key_secret) = &admin.ssl_certificate_key {
+            verify_secret_key_secret(
+                key_secret,
+                prefix,
+                "admin_api ssl_certificate_key",
+                "admin_api",
+                &mut errs,
+            );
         }
     }
+
+    for (idx, server) in cfg.http.servers.iter().enumerate() {
+        let label = format!(
+            "server '{}' (#{idx})",
+            server
+                .server_names
+                .first()
+                .map_or("default", String::as_str)
+        );
+        if let Some(cert_path) = &server.ssl.certificate {
+            verify_public_cert_file(
+                &resolve_against_prefix(prefix, cert_path),
+                "ssl_certificate",
+                &label,
+                &mut errs,
+            );
+        }
+        if let Some(ca_path) = &server.ssl.client_certificate {
+            verify_public_cert_file(
+                &resolve_against_prefix(prefix, ca_path),
+                "ssl_client_certificate",
+                &label,
+                &mut errs,
+            );
+        }
+        if let Some(key_secret) = &server.ssl.certificate_key {
+            verify_secret_key_secret(key_secret, prefix, "ssl_certificate_key", &label, &mut errs);
+        }
+
+        verify_waf_secret_file(server.waf.as_ref(), prefix, &label, &mut errs);
+        verify_location_secret_files(&server.locations, prefix, &label, 0, &mut errs);
+    }
     errs
+}
+
+fn verify_location_secret_files(
+    locations: &[LocationConfig],
+    prefix: &Path,
+    server_label: &str,
+    depth: usize,
+    errs: &mut Vec<Diagnostic>,
+) {
+    if depth > 128 {
+        return;
+    }
+    for loc in locations {
+        let loc_label = format!("location '{}' in {server_label}", loc.pattern);
+        verify_proxy_ssl_files(&loc.proxy_ssl, prefix, &loc_label, errs);
+        verify_waf_secret_file(loc.waf.as_ref(), prefix, &loc_label, errs);
+        if !loc.nested_locations.is_empty() {
+            verify_location_secret_files(
+                &loc.nested_locations,
+                prefix,
+                server_label,
+                depth.saturating_add(1),
+                errs,
+            );
+        }
+    }
+}
+
+fn verify_proxy_ssl_files(
+    proxy_ssl: &ProxySslConfig,
+    prefix: &Path,
+    scope_label: &str,
+    errs: &mut Vec<Diagnostic>,
+) {
+    if let Some(trusted_ca) = &proxy_ssl.trusted_certificate {
+        verify_public_cert_file(
+            &resolve_against_prefix(prefix, trusted_ca),
+            "proxy_ssl_trusted_certificate",
+            scope_label,
+            errs,
+        );
+    }
+    if let Some(client_cert) = &proxy_ssl.certificate {
+        verify_public_cert_file(
+            &resolve_against_prefix(prefix, client_cert),
+            "proxy_ssl_certificate",
+            scope_label,
+            errs,
+        );
+    }
+    if let Some(client_key) = &proxy_ssl.certificate_key {
+        verify_secret_key_secret(
+            client_key,
+            prefix,
+            "proxy_ssl_certificate_key",
+            scope_label,
+            errs,
+        );
+    }
+}
+
+fn verify_waf_secret_file(
+    waf: Option<&WafConfig>,
+    prefix: &Path,
+    scope_label: &str,
+    errs: &mut Vec<Diagnostic>,
+) {
+    if let Some(waf_cfg) = waf
+        && let Some(challenge) = &waf_cfg.js_challenge
+        && let Some(secret_file) = &challenge.secret_file
+    {
+        verify_secret_key_secret(secret_file, prefix, "secret_file", scope_label, errs);
+    }
+}
+
+fn verify_public_cert_file(
+    resolved: &Path,
+    directive_name: &str,
+    scope_label: &str,
+    errs: &mut Vec<Diagnostic>,
+) {
+    match std::fs::metadata(resolved) {
+        Ok(meta) if !meta.is_file() => {
+            errs.push(Diagnostic::error(
+                DiagnosticCode::E0103,
+                format!(
+                    "{directive_name} '{}' for {scope_label} is not a regular file",
+                    resolved.display()
+                ),
+                None,
+                Some("point directive to a regular PEM certificate file".to_owned()),
+            ));
+        }
+        Ok(_) => {}
+        Err(err) => {
+            errs.push(Diagnostic::error(
+                DiagnosticCode::E0103,
+                format!(
+                    "cannot read {directive_name} '{}' for {scope_label}: {err}",
+                    resolved.display()
+                ),
+                None,
+                Some("verify certificate path and read permissions".to_owned()),
+            ));
+        }
+    }
+}
+
+fn verify_secret_key_secret(
+    secret: &SecretString,
+    prefix: &Path,
+    directive_name: &str,
+    scope_label: &str,
+    errs: &mut Vec<Diagnostic>,
+) {
+    let raw_path = secret.expose();
+    if raw_path.is_empty() {
+        return;
+    }
+    let resolved = resolve_against_prefix(prefix, raw_path);
+    let lmeta = match std::fs::symlink_metadata(&resolved) {
+        Ok(m) => m,
+        Err(err) => {
+            errs.push(Diagnostic::error(
+                DiagnosticCode::E0103,
+                format!(
+                    "cannot read {directive_name} '{}' for {scope_label}: {err}",
+                    resolved.display()
+                ),
+                None,
+                Some("verify private key / secret file path and permissions".to_owned()),
+            ));
+            return;
+        }
+    };
+
+    if lmeta.file_type().is_symlink() {
+        errs.push(Diagnostic::error(
+            DiagnosticCode::E0103,
+            format!(
+                "refusing to load {directive_name} '{}' for {scope_label}: symbolic links are forbidden for secret key files",
+                resolved.display()
+            ),
+            None,
+            Some("point directive directly to a regular 0600 key file".to_owned()),
+        ));
+        return;
+    }
+    if !lmeta.is_file() {
+        errs.push(Diagnostic::error(
+            DiagnosticCode::E0103,
+            format!(
+                "{directive_name} '{}' for {scope_label} is not a regular file",
+                resolved.display()
+            ),
+            None,
+            Some("point directive to a regular 0600 key file".to_owned()),
+        ));
+        return;
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = lmeta.permissions().mode() & 0o777;
+        if (mode & 0o077) != 0 {
+            errs.push(Diagnostic::error(
+                DiagnosticCode::E0103,
+                format!(
+                    "{directive_name} '{}' for {scope_label} has insecure permissions {:04o} (group/world access forbidden; expected 0600)",
+                    resolved.display(),
+                    mode
+                ),
+                None,
+                Some("restrict permissions with 'chmod 0600'".to_owned()),
+            ));
+        }
+    }
 }
 
 fn resolve_against_prefix(prefix: &Path, raw: &str) -> std::path::PathBuf {
@@ -390,14 +597,15 @@ fn resolve_against_prefix(prefix: &Path, raw: &str) -> std::path::PathBuf {
 // Canonical `.conf` Formatter & Expanded Redacted Config Dumper (`fmt`, `-T`, `dump`)
 // ============================================================================
 
-/// Sensitive directive names whose argument values MUST be redacted in `nginora -T` and
-/// `nginora dump --format conf`.
+/// Sensitive directive names whose argument values MUST be redacted in `nginora -T`,
+/// `nginora dump --format conf`, and `miette` source snippets (`NGN-SEC-053`).
 const SENSITIVE_DIRECTIVES: &[&str] = &[
     "ssl_certificate_key",
     "proxy_ssl_certificate_key",
     "bearer_token",
     "dns_token",
     "secret",
+    "secret_file",
     "rate_limit_backend",
 ];
 
@@ -647,7 +855,8 @@ fn wildcard_match(pattern: &str, text: &str) -> bool {
     pattern == text
 }
 
-/// Redacts inline sensitive directives on a raw `.conf` line while preserving indentation.
+/// Redacts inline sensitive directives on a raw `.conf` line while preserving indentation and
+/// handling trailing `# comments` after `;` (`NGN-SEC-053`).
 #[must_use]
 pub fn redact_conf_line(line: &str) -> String {
     let trimmed = line.trim_start();
@@ -657,27 +866,158 @@ pub fn redact_conf_line(line: &str) -> String {
     let leading_ws_len = line.len().saturating_sub(trimmed.len());
     let leading_ws = line.get(..leading_ws_len).unwrap_or("");
 
+    let (code_part, comment_part) = split_unquoted_comment(trimmed);
+    let code_trimmed = code_part.trim_end();
+    if code_trimmed.is_empty() {
+        return line.to_owned();
+    }
+
+    let comment_suffix = match comment_part {
+        Some(c) => format!(" {c}"),
+        None => String::new(),
+    };
+
     for &directive in SENSITIVE_DIRECTIVES {
-        if let Some(rest) = trimmed.strip_prefix(directive)
+        if let Some(rest) = strip_prefix_ignore_ascii_case(code_trimmed, directive)
             && rest.chars().next().is_some_and(char::is_whitespace)
-            && trimmed.trim_end().ends_with(';')
+            && code_trimmed.ends_with(';')
         {
-            if directive == "rate_limit_backend" {
-                // Keep non-URL parameters after the redacted URL
+            if directive.eq_ignore_ascii_case("rate_limit_backend") {
                 let args_part = rest.trim().strip_suffix(';').unwrap_or(rest.trim());
                 let mut tokens = args_part.split_whitespace();
                 let _url = tokens.next();
-                let remaining: Vec<&str> = tokens.collect();
+                let remaining: Vec<&str> = tokens
+                    .filter(|tok| !tok.contains("://") && !tok.contains('@'))
+                    .collect();
                 if remaining.is_empty() {
-                    return format!("{leading_ws}{directive} \"[REDACTED]\";");
+                    return format!("{leading_ws}{directive} \"[REDACTED]\";{comment_suffix}");
                 }
                 return format!(
-                    "{leading_ws}{directive} \"[REDACTED]\" {};",
+                    "{leading_ws}{directive} \"[REDACTED]\" {};{comment_suffix}",
                     remaining.join(" ")
                 );
             }
-            return format!("{leading_ws}{directive} \"[REDACTED]\";");
+            return format!("{leading_ws}{directive} \"[REDACTED]\";{comment_suffix}");
         }
     }
     line.to_owned()
+}
+
+fn strip_prefix_ignore_ascii_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    let candidate = s.get(..prefix.len())?;
+    if candidate.eq_ignore_ascii_case(prefix) {
+        s.get(prefix.len()..)
+    } else {
+        None
+    }
+}
+
+/// Splits `s` at the first unquoted `#` comment delimiter.
+fn split_unquoted_comment(s: &str) -> (&str, Option<&str>) {
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    let mut prev_was_delim = true;
+
+    for (byte_idx, ch) in s.char_indices() {
+        if escaped {
+            escaped = false;
+            prev_was_delim = false;
+            continue;
+        }
+        if (in_single || in_double) && ch == '\\' {
+            escaped = true;
+            continue;
+        }
+        if !in_double && ch == '\'' {
+            in_single = !in_single;
+            prev_was_delim = false;
+            continue;
+        }
+        if !in_single && ch == '"' {
+            in_double = !in_double;
+            prev_was_delim = false;
+            continue;
+        }
+        if !in_single && !in_double && ch == '#' && prev_was_delim {
+            let code = s.get(..byte_idx).unwrap_or(s);
+            let comment = s.get(byte_idx..);
+            return (code, comment);
+        }
+        prev_was_delim = ch.is_whitespace() || matches!(ch, ';' | '{' | '}');
+    }
+    (s, None)
+}
+
+/// Redacts sensitive argument values inside `src` with equal-byte-length `*` masks so `miette`
+/// diagnostic caret byte spans remain 100% aligned while plaintext secrets never appear.
+fn redact_source_preserving_byte_offsets(src: &str) -> String {
+    let mut masked = src.as_bytes().to_vec();
+    if let Ok(ast) = nginora_ast::parse_str(FileId(0), src) {
+        mask_sensitive_ast_spans(&ast.statements, 0, &mut masked);
+    } else {
+        mask_sensitive_lines_fallback(src, &mut masked);
+    }
+    String::from_utf8(masked).unwrap_or_default()
+}
+
+fn mask_sensitive_ast_spans(statements: &[Statement], depth: usize, buf: &mut [u8]) {
+    if depth > 128 {
+        return;
+    }
+    for stmt in statements {
+        let is_sensitive = SENSITIVE_DIRECTIVES
+            .iter()
+            .any(|&name| name.eq_ignore_ascii_case(stmt.name()));
+        if is_sensitive {
+            for (arg_idx, arg) in stmt.args.iter().enumerate() {
+                if should_redact_arg(stmt.name(), arg_idx, arg.as_str()) {
+                    let start = arg.span.offset;
+                    let end = start.saturating_add(arg.span.len).min(buf.len());
+                    if let Some(slice) = buf.get_mut(start..end) {
+                        for b in slice {
+                            if !b.is_ascii_whitespace() {
+                                *b = b'*';
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(children) = &stmt.block {
+            mask_sensitive_ast_spans(children, depth.saturating_add(1), buf);
+        }
+    }
+}
+
+fn mask_sensitive_lines_fallback(src: &str, buf: &mut [u8]) {
+    let mut offset = 0_usize;
+    for raw_line in src.split_inclusive('\n') {
+        let line_no_nl = raw_line.trim_end_matches(['\r', '\n']);
+        let trimmed = line_no_nl.trim_start();
+        let leading_ws = line_no_nl.len().saturating_sub(trimmed.len());
+        let (code_part, _) = split_unquoted_comment(trimmed);
+        for &directive in SENSITIVE_DIRECTIVES {
+            if let Some(rest) = strip_prefix_ignore_ascii_case(code_part, directive)
+                && rest.chars().next().is_some_and(char::is_whitespace)
+            {
+                let arg_start = offset
+                    .saturating_add(leading_ws)
+                    .saturating_add(directive.len());
+                let arg_end = offset
+                    .saturating_add(leading_ws)
+                    .saturating_add(code_part.len())
+                    .min(buf.len());
+                if let Some(slice) = buf.get_mut(arg_start..arg_end) {
+                    for b in slice {
+                        if !b.is_ascii_whitespace() && *b != b';' {
+                            *b = b'*';
+                        }
+                    }
+                }
+                break;
+            }
+        }
+        offset = offset.saturating_add(raw_line.len());
+    }
 }

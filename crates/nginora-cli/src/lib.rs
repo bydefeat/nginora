@@ -23,7 +23,9 @@ use std::ffi::OsString;
 
 pub use nginora_config::{CONFIG_SCHEMA_VERSION, NginoraConfig};
 
-pub use admin_client::{AdminClient, AdminClientError, AdminEndpoint, AdminHttpResponse};
+pub use admin_client::{
+    AdminClient, AdminClientError, AdminEndpoint, AdminHttpResponse, is_loopback_tcp_authority,
+};
 pub use args::{
     AcmeAction, AcmeArgs, ApiAction, ApiArgs, AuditArgs, Cli, Command, DiffArgs, DumpArgs,
     DumpFormat, ExplainRouteArgs, FmtArgs, OutputFormat, ReloadArgs, SignalAction, UpgradeArgs,
@@ -31,15 +33,24 @@ pub use args::{
 };
 pub use commands::{CliError, dispatch_cli};
 pub use lifecycle::{
-    EpochHistoryEntry, EpochMeta, LifecycleError, OverlayHandoff, PidFileGuard, PrivilegeOutcome,
-    RollbackRingBuffer, SdNotify, apply_global_directives, build_pingora_opt,
-    build_pingora_server_conf, posix_signal_for_action, process_is_alive, read_pid_file,
-    resolve_prefix_path, send_posix_signal, verify_or_drop_privileges, write_pid_file_atomic,
+    EpochHistoryEntry, EpochMeta, LifecycleError, MAX_PID_FILE_BYTES, OverlayHandoff, PidFileGuard,
+    PostDropPrivilegeSnapshot, PrivilegeOutcome, ResolvedPrivilegeTarget, RollbackRingBuffer,
+    SdNotify, apply_global_directives, build_pingora_opt, build_pingora_server_conf,
+    check_privilege_id_invariants, ensure_secure_runtime_parent_dir, is_currently_root,
+    posix_signal_for_action, prepare_runtime_dirs_before_drop, process_is_alive, read_pid_file,
+    resolve_prefix_path, resolve_privilege_target, send_posix_signal,
+    validate_runtime_security_paths, verify_or_drop_privileges, verify_post_drop_privilege_state,
+    write_pid_file_atomic,
+};
+pub use runtime::{
+    ProxyAdminHooksInit, ProxyAdminRuntimeHooks, enforce_privilege_drop_or_abort,
+    load_acme_http01_seed_from_env,
 };
 pub use signal::{
     DefaultLogReopenHandler, DefaultSnapshotBuilder, LogReopenHandler, NginoraSignalWatch,
     OrchestratorOptions, ReloadCoordinator, ReloadError, ReloadOutcome, SignalEvent,
     SignalOrchestrator, SnapshotBuilder, load_and_validate_blocking,
+    load_and_validate_report_blocking,
 };
 
 /// Canonical package version string reported by `nginora -v` / `nginora -V`.

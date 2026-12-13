@@ -1,34 +1,46 @@
-//! Process lifecycle management: Pingora `ServerConf` pre-Tokio daemonization mapping, atomic PID
-//! file ownership (`PidFileGuard`), `0600` `RuntimeOverlay` upgrade handoff, pure-Rust `sd_notify`
-//! (`NOTIFY_SOCKET`), safe privilege dropping, and compact IR `RollbackRingBuffer`.
+//! Process lifecycle management: Pingora `ServerConf` pre-Tokio daemonization mapping, CSPRNG
+//! `O_EXCL | O_NOFOLLOW` atomic PID file ownership (`PidFileGuard`), strict `0600`
+//! `RuntimeOverlay` upgrade handoff, pure-Rust `sd_notify` (`NOTIFY_SOCKET`), complete fail-closed
+//! POSIX privilege dropping (`NGN-SEC-012`, `NGN-SEC-014`), and compact IR `RollbackRingBuffer`.
 
 use std::collections::VecDeque;
+use std::fmt::Write as _;
 use std::fs::{self, OpenOptions};
-use std::io::Write;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::io::{Read, Write};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::UnixDatagram;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use nginora_config::units::validate_upstream_peer_addr;
 use nginora_config::{
     Diagnostic, DiagnosticCode, NginoraConfig, ReloadTier, RuntimeOverlay, ShutdownSignalMode,
     WorkerProcesses,
 };
 use nix::sys::signal::{self, Signal};
-use nix::unistd::{Gid, Pid, User, getegid, geteuid, setgid, setuid};
+use nix::unistd::{
+    Gid, Group, Pid, Uid, User, chown, getegid, geteuid, getgid, getuid, setegid, seteuid, setgid,
+    setuid,
+};
 use pingora_core::server::configuration::{Opt, ServerConf};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::args::SignalAction;
 
+/// Maximum byte length permitted for a valid PID file (`NGN-SEC-041`).
+pub const MAX_PID_FILE_BYTES: u64 = 64;
+
+/// Maximum byte length permitted for a persisted/handoff `RuntimeOverlay` JSON file (`10 MiB`).
+const MAX_OVERLAY_FILE_BYTES: u64 = 10 * 1024 * 1024;
+
 /// Errors emitted by process lifecycle primitives (PID files, POSIX signals, overlay handoff,
 /// privilege management, and rollback buffer).
 #[derive(Debug, Error)]
 pub enum LifecycleError {
-    /// Filesystem I/O failure on PID, socket, or overlay state file.
+    /// Filesystem I/O or security check failure on PID, socket, or overlay state file.
     #[error("I/O error on '{path}': {source}")]
     Io {
         /// Affected filesystem path.
@@ -38,12 +50,12 @@ pub enum LifecycleError {
         source: std::io::Error,
     },
 
-    /// Malformed or stale PID file content.
+    /// Malformed, unsafe, or stale PID file content.
     #[error("invalid PID content in '{path}': '{raw}'")]
     InvalidPid {
         /// PID file path.
         path: PathBuf,
-        /// Raw string found inside PID file.
+        /// Raw string or rejection reason found inside PID file.
         raw: String,
     },
 
@@ -91,14 +103,23 @@ pub fn resolve_prefix_path(prefix: &Path, raw: &str) -> PathBuf {
 
 /// Applies CLI `-g "<directives>"` global (`main` context) directive overrides onto `cfg`.
 ///
-/// Supports standard Nginx/Nginora `main`-context operational overrides (`daemon`, `pid`,
-/// `error_log`, `worker_processes`, `user`, `upgrade_sock`, `grace_period_seconds`,
-/// `graceful_shutdown_timeout_seconds`, `auto_upgrade_on_listener_change`,
-/// `shutdown_on_sigterm`).
+/// Strictly permits simple `main`-context operational directives (`daemon`, `pid`, `error_log`,
+/// `worker_processes`, `user`, `upgrade_sock`, `grace_period_seconds`,
+/// `graceful_shutdown_timeout_seconds`, `auto_upgrade_on_listener_change`, `shutdown_on_sigterm`)
+/// and rejects block directives (`{` / `}`) or `include` directives (`NGN-SEC-032`).
 pub fn apply_global_directives(
     cfg: &mut NginoraConfig,
     directives: &str,
 ) -> Result<(), Vec<Diagnostic>> {
+    if directives.contains('{') || directives.contains('}') {
+        return Err(vec![Diagnostic::error(
+            DiagnosticCode::E0104,
+            "block directives are forbidden in CLI -g global overrides".to_owned(),
+            None,
+            Some("pass only simple main-context directives in -g".to_owned()),
+        )]);
+    }
+
     for raw_clause in directives.split(';') {
         let clause = raw_clause.trim();
         if clause.is_empty() || clause.starts_with('#') {
@@ -245,7 +266,7 @@ pub fn apply_global_directives(
                     DiagnosticCode::E0104,
                     format!("unknown or non-main global directive '{unknown}' in -g"),
                     None,
-                    Some("only main-context directives are permitted in -g".to_owned()),
+                    Some("only simple main-context directives are permitted in -g".to_owned()),
                 )]);
             }
         }
@@ -296,11 +317,187 @@ fn parse_u64(directive: &str, raw: &str) -> Result<u64, Vec<Diagnostic>> {
     })
 }
 
+/// Validates runtime filesystem paths (`pid`, `upgrade_sock`) and root privilege-drop user/group
+/// resolution (`NGN-SEC-012`, `NGN-SEC-032`) during `-t`, startup, and reload checks.
+pub fn validate_runtime_security_paths(cfg: &NginoraConfig, prefix: &Path) -> Vec<Diagnostic> {
+    let mut diags = Vec::new();
+
+    let pid_path = resolve_prefix_path(prefix, &cfg.main.pid);
+    check_runtime_target_and_parent(&pid_path, "pid", &mut diags);
+
+    let upgrade_path = resolve_prefix_path(prefix, &cfg.main.upgrade_sock);
+    check_runtime_target_and_parent(&upgrade_path, "upgrade_sock", &mut diags);
+
+    // When invoked as root (`ruid == 0 || euid == 0`), verify `user`, `group`, and
+    // `admin_api.group` exist in the system user/group database up front (`NGN-SEC-012`).
+    if is_currently_root()
+        && let Err(err) = resolve_privilege_target(cfg)
+    {
+        diags.push(Diagnostic::error(
+            DiagnosticCode::E0103,
+            err.to_string(),
+            None,
+            Some(
+                "ensure configured user/group exist on this system before starting as root"
+                    .to_owned(),
+            ),
+        ));
+    }
+
+    diags
+}
+
+fn check_runtime_target_and_parent(path: &Path, directive: &str, diags: &mut Vec<Diagnostic>) {
+    if path.file_name().is_none() {
+        diags.push(Diagnostic::error(
+            DiagnosticCode::E0103,
+            format!(
+                "{directive} path '{}' must include a file name",
+                path.display()
+            ),
+            None,
+            None,
+        ));
+        return;
+    }
+
+    if let Ok(tmeta) = fs::symlink_metadata(path)
+        && tmeta.file_type().is_symlink()
+    {
+        diags.push(Diagnostic::error(
+            DiagnosticCode::E0103,
+            format!(
+                "refusing symbolic link at {directive} path '{}'",
+                path.display()
+            ),
+            None,
+            Some("use a regular path inside a dedicated 0750 runtime directory".to_owned()),
+        ));
+    }
+
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    if let Ok(pmeta) = fs::symlink_metadata(parent) {
+        if pmeta.file_type().is_symlink() || !pmeta.is_dir() {
+            diags.push(Diagnostic::error(
+                DiagnosticCode::E0103,
+                format!(
+                    "{directive} parent '{}' is a symbolic link or not a directory",
+                    parent.display()
+                ),
+                None,
+                Some(
+                    "point runtime files to a non-symlink 0750 directory such as /run/nginora"
+                        .to_owned(),
+                ),
+            ));
+            return;
+        }
+        let mode = pmeta.mode() & 0o7777;
+        if (mode & 0o002) != 0 {
+            diags.push(Diagnostic::error(
+                DiagnosticCode::E0103,
+                format!(
+                    "{directive} parent directory '{}' is world-writable ({mode:04o}); refusing shared directory to prevent socket/PID squatting",
+                    parent.display()
+                ),
+                None,
+                Some("place runtime sockets and PID files in a dedicated 0750 directory (e.g. /run/nginora)".to_owned()),
+            ));
+        }
+    }
+}
+
+/// Ensures `parent` exists as a real non-symlink directory that is NOT world-writable (`mode & 0o002 == 0`).
+pub fn ensure_secure_runtime_parent_dir(
+    parent: &Path,
+    create_mode: u32,
+) -> Result<(), LifecycleError> {
+    if parent.as_os_str().is_empty() {
+        return Ok(());
+    }
+    match fs::symlink_metadata(parent) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(LifecycleError::Io {
+                    path: parent.to_path_buf(),
+                    source: std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "runtime parent path is a symlink or not a directory",
+                    ),
+                });
+            }
+            if (meta.mode() & 0o002) != 0 {
+                return Err(LifecycleError::Io {
+                    path: parent.to_path_buf(),
+                    source: std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        format!(
+                            "refusing world-writable runtime parent directory ({:04o})",
+                            meta.mode() & 0o7777
+                        ),
+                    ),
+                });
+            }
+            Ok(())
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(create_mode)
+                .create(parent)
+                .map_err(|source| LifecycleError::Io {
+                    path: parent.to_path_buf(),
+                    source,
+                })?;
+            let meta = fs::symlink_metadata(parent).map_err(|source| LifecycleError::Io {
+                path: parent.to_path_buf(),
+                source,
+            })?;
+            if meta.file_type().is_symlink() || !meta.is_dir() || (meta.mode() & 0o002) != 0 {
+                return Err(LifecycleError::Io {
+                    path: parent.to_path_buf(),
+                    source: std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "created runtime parent directory failed non-symlink / non-world-writable verification",
+                    ),
+                });
+            }
+            Ok(())
+        }
+        Err(source) => Err(LifecycleError::Io {
+            path: parent.to_path_buf(),
+            source,
+        }),
+    }
+}
+
+fn generate_csprng_hex_16(err_path: &Path) -> Result<String, LifecycleError> {
+    let mut rand_bytes = [0_u8; 16];
+    getrandom::fill(&mut rand_bytes).map_err(|err| LifecycleError::Io {
+        path: err_path.to_path_buf(),
+        source: std::io::Error::other(format!("OS CSPRNG failure: {err}")),
+    })?;
+    let mut hex = String::with_capacity(32);
+    for b in rand_bytes {
+        let _ = write!(hex, "{b:02x}");
+    }
+    Ok(hex)
+}
+
 /// Translates [`NginoraConfig`] `main` settings into Pingora's [`ServerConf`].
 ///
 /// Crucially, `ServerConf::daemon` drives Pingora's pre-Tokio daemonization inside
 /// `Server::run(RunArgs)` so `fork()` NEVER executes after any Tokio runtime or thread pool has
 /// been created (`AGENTS.md` §7, `docs/HOT_RELOAD_AND_LIFECYCLE.md` §5).
+///
+/// Note (`NGN-SEC-012`, `NGN-SEC-014`): `ServerConf.user` and `ServerConf.group` are intentionally
+/// left `None` so Nginora executes its complete, verified fail-closed POSIX privilege drop
+/// (`setgroups` + `setresgid`/`setgid` + `setresuid`/`setuid` + impossible-regain verification)
+/// uniformly across BOTH `daemon on;` and `daemon off;` modes right after Pingora binds privileged
+/// ports and before Control Plane / Telemetry / PID files are created.
 #[must_use]
 pub fn build_pingora_server_conf(cfg: &NginoraConfig, prefix: &Path) -> ServerConf {
     let threads = match cfg.main.worker_processes {
@@ -328,24 +525,14 @@ pub fn build_pingora_server_conf(cfg: &NginoraConfig, prefix: &Path) -> ServerCo
         )
     };
 
-    // Only pass user/group to Pingora's daemonizer when running as root (`euid == 0`) so
-    // unprivileged invocations (e.g. systemd `User=nginora` + `NoNewPrivileges=true` or local dev)
-    // do not fail with `EPERM` inside `daemonix`.
-    let is_root = geteuid().is_root();
-    let (user, group) = if is_root {
-        (cfg.main.user.clone(), cfg.main.group.clone())
-    } else {
-        (None, None)
-    };
-
     ServerConf {
         version: 1,
         daemon: cfg.main.daemon,
         error_log,
         pid_file,
         upgrade_sock,
-        user,
-        group,
+        user: None,
+        group: None,
         threads,
         work_stealing: true,
         grace_period_seconds: Some(cfg.main.grace_period_seconds),
@@ -375,47 +562,83 @@ pub fn build_pingora_opt(upgrade_mode: bool, daemon_override: bool) -> Opt {
 }
 
 // ============================================================================
-// Atomic PID File Management & POSIX Signal Sender
+// Atomic PID File Management & POSIX Signal Sender (`NGN-SEC-031`, `NGN-SEC-041`)
 // ============================================================================
 
-/// Writes `pid` atomically to `path` via `<path>.tmp.<pid>` + `sync_all` + `rename` (`0644`).
+/// Writes `pid` atomically to `path` via CSPRNG `.<name>.tmp.<pid>.<rand>` + `O_EXCL | O_NOFOLLOW`
+/// + open-FD `0644` permissions + `sync_all` + `rename` (`NGN-SEC-031`, `NGN-SEC-032`).
 pub fn write_pid_file_atomic(path: &Path, pid: u32) -> Result<(), LifecycleError> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent).map_err(|source| LifecycleError::Io {
-            path: parent.to_path_buf(),
-            source,
-        })?;
+    if pid <= 1 {
+        return Err(LifecycleError::InvalidPid {
+            path: path.to_path_buf(),
+            raw: pid.to_string(),
+        });
     }
 
-    let tmp_name = format!(
-        "{}.tmp.{pid}",
-        path.file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("nginora.pid")
-    );
-    let tmp_path = path.with_file_name(tmp_name);
+    let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+        return Err(LifecycleError::Io {
+            path: path.to_path_buf(),
+            source: std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "PID file path must include a valid UTF-8 filename",
+            ),
+        });
+    };
 
-    {
-        let mut file = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .mode(0o644)
-            .open(&tmp_path)
-            .map_err(|source| LifecycleError::Io {
-                path: tmp_path.clone(),
+    let parent_dir: PathBuf = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => {
+            ensure_secure_runtime_parent_dir(p, 0o750)?;
+            p.to_path_buf()
+        }
+        _ => {
+            ensure_secure_runtime_parent_dir(Path::new("."), 0o750)?;
+            PathBuf::from(".")
+        }
+    };
+
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(LifecycleError::Io {
+                    path: path.to_path_buf(),
+                    source: std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "refusing to overwrite symbolic link or non-regular file at PID path",
+                    ),
+                });
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(source) => {
+            return Err(LifecycleError::Io {
+                path: path.to_path_buf(),
                 source,
-            })?;
-        writeln!(file, "{pid}").map_err(|source| LifecycleError::Io {
-            path: tmp_path.clone(),
+            });
+        }
+    }
+
+    let rand_hex = generate_csprng_hex_16(path)?;
+    let tmp_path = parent_dir.join(format!(".{file_name}.tmp.{pid}.{rand_hex}"));
+
+    let write_res = (|| -> std::io::Result<()> {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o644)
+            .custom_flags(nix::libc::O_NOFOLLOW)
+            .open(&tmp_path)?;
+        file.set_permissions(fs::Permissions::from_mode(0o644))?;
+        writeln!(file, "{pid}")?;
+        file.sync_all()?;
+        Ok(())
+    })();
+
+    if let Err(source) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(LifecycleError::Io {
+            path: tmp_path,
             source,
-        })?;
-        file.sync_all().map_err(|source| LifecycleError::Io {
-            path: tmp_path.clone(),
-            source,
-        })?;
+        });
     }
 
     fs::rename(&tmp_path, path).map_err(|source| {
@@ -424,35 +647,120 @@ pub fn write_pid_file_atomic(path: &Path, pid: u32) -> Result<(), LifecycleError
             path: path.to_path_buf(),
             source,
         }
-    })
+    })?;
+
+    if let Ok(dir_fd) = fs::File::open(&parent_dir) {
+        let _ = dir_fd.sync_all();
+    }
+
+    Ok(())
 }
 
-/// Reads and parses a positive process ID from `path`.
+/// Reads and validates a target daemon PID (`> 1`, non-self, `<= 64` bytes, non-symlink regular
+/// file opened with `O_NOFOLLOW | O_NONBLOCK`) from `path` (`NGN-SEC-041`).
 pub fn read_pid_file(path: &Path) -> Result<i32, LifecycleError> {
-    let raw = fs::read_to_string(path).map_err(|source| LifecycleError::Io {
+    read_pid_file_internal(path, false)
+}
+
+fn read_pid_file_internal(path: &Path, allow_self: bool) -> Result<i32, LifecycleError> {
+    let lmeta = fs::symlink_metadata(path).map_err(|source| LifecycleError::Io {
         path: path.to_path_buf(),
         source,
     })?;
-    let trimmed = raw.trim();
+
+    if lmeta.file_type().is_symlink() {
+        return Err(LifecycleError::InvalidPid {
+            path: path.to_path_buf(),
+            raw: "symbolic link rejected".to_owned(),
+        });
+    }
+    if !lmeta.is_file() {
+        return Err(LifecycleError::InvalidPid {
+            path: path.to_path_buf(),
+            raw: "non-regular file rejected".to_owned(),
+        });
+    }
+    if lmeta.len() > MAX_PID_FILE_BYTES {
+        return Err(LifecycleError::InvalidPid {
+            path: path.to_path_buf(),
+            raw: format!("exceeds {MAX_PID_FILE_BYTES}-byte PID file cap"),
+        });
+    }
+
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|source| LifecycleError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+
+    let fmeta = file.metadata().map_err(|source| LifecycleError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    if !fmeta.is_file() || (fmeta.dev(), fmeta.ino()) != (lmeta.dev(), lmeta.ino()) {
+        return Err(LifecycleError::InvalidPid {
+            path: path.to_path_buf(),
+            raw: "PID file identity changed during open".to_owned(),
+        });
+    }
+    if fmeta.len() > MAX_PID_FILE_BYTES {
+        return Err(LifecycleError::InvalidPid {
+            path: path.to_path_buf(),
+            raw: format!("exceeds {MAX_PID_FILE_BYTES}-byte PID file cap"),
+        });
+    }
+
+    let mut buf = Vec::with_capacity(32);
+    file.take(MAX_PID_FILE_BYTES.saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|source| LifecycleError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+
+    if (buf.len() as u64) > MAX_PID_FILE_BYTES {
+        return Err(LifecycleError::InvalidPid {
+            path: path.to_path_buf(),
+            raw: format!("exceeds {MAX_PID_FILE_BYTES}-byte PID file cap"),
+        });
+    }
+
+    let raw_str = std::str::from_utf8(&buf).map_err(|_| LifecycleError::InvalidPid {
+        path: path.to_path_buf(),
+        raw: "<non-utf8>".to_owned(),
+    })?;
+    let trimmed = raw_str.trim();
     let pid = trimmed
         .parse::<i32>()
         .map_err(|_| LifecycleError::InvalidPid {
             path: path.to_path_buf(),
             raw: trimmed.to_owned(),
         })?;
-    if pid <= 0 {
+
+    // NGN-SEC-041: Reject 0, negative PIDs (process-group kill hazards), and PID 1 (init/systemd)!
+    if pid <= 1 {
         return Err(LifecycleError::InvalidPid {
             path: path.to_path_buf(),
             raw: trimmed.to_owned(),
         });
     }
+    if !allow_self && u32::try_from(pid).ok() == Some(std::process::id()) {
+        return Err(LifecycleError::InvalidPid {
+            path: path.to_path_buf(),
+            raw: format!("{pid} (refusing self-PID)"),
+        });
+    }
+
     Ok(pid)
 }
 
 /// Checks whether a process with `pid` currently exists (`kill(pid, 0)`).
 #[must_use]
 pub fn process_is_alive(pid: i32) -> bool {
-    if pid <= 0 {
+    if pid <= 1 {
         return false;
     }
     match signal::kill(Pid::from_raw(pid), None) {
@@ -474,14 +782,47 @@ pub const fn posix_signal_for_action(action: SignalAction) -> (Signal, &'static 
     }
 }
 
-/// Delivers the POSIX signal corresponding to `action` to `pid`.
+/// Delivers the POSIX signal corresponding to `action` to `pid` after validating safe PID bounds
+/// and target process identity (`NGN-SEC-041`).
 pub fn send_posix_signal(pid: i32, action: SignalAction) -> Result<(), LifecycleError> {
+    if pid <= 1 || u32::try_from(pid).ok() == Some(std::process::id()) {
+        return Err(LifecycleError::InvalidPid {
+            path: PathBuf::from("<signal-target>"),
+            raw: pid.to_string(),
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    verify_linux_proc_comm(pid)?;
+
     let (sig, sig_name) = posix_signal_for_action(action);
     signal::kill(Pid::from_raw(pid), sig).map_err(|source| LifecycleError::SignalFailed {
         pid,
         signal: sig_name,
         source,
     })
+}
+
+#[cfg(target_os = "linux")]
+fn verify_linux_proc_comm(pid: i32) -> Result<(), LifecycleError> {
+    let comm_path = PathBuf::from(format!("/proc/{pid}/comm"));
+    if let Ok(raw_comm) = fs::read_to_string(&comm_path) {
+        let comm = raw_comm.trim();
+        let expected_stem = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.file_name().and_then(|s| s.to_str()).map(str::to_owned));
+        let matches_nginora = comm.starts_with("nginora")
+            || expected_stem
+                .as_deref()
+                .is_some_and(|exe| comm == exe.get(..exe.len().min(15)).unwrap_or(exe));
+        if !comm.is_empty() && !matches_nginora {
+            return Err(LifecycleError::InvalidPid {
+                path: comm_path,
+                raw: format!("PID {pid} belongs to unrelated process '{comm}'"),
+            });
+        }
+    }
+    Ok(())
 }
 
 /// RAII PID file guard ensuring the PID file is removed on clean shutdown ONLY if it still belongs
@@ -528,8 +869,8 @@ impl Drop for PidFileGuard {
         if self.handed_off.load(Ordering::Acquire) {
             return;
         }
-        // Only unlink if the PID file still points to our own PID!
-        if let Ok(recorded_pid) = read_pid_file(&self.path)
+        // Only unlink if the PID file is a non-symlink regular file still pointing to our own PID!
+        if let Ok(recorded_pid) = read_pid_file_internal(&self.path, true)
             && u32::try_from(recorded_pid).ok() == Some(self.pid)
         {
             let _ = fs::remove_file(&self.path);
@@ -538,7 +879,7 @@ impl Drop for PidFileGuard {
 }
 
 // ============================================================================
-// Atomic `0600` RuntimeOverlay Tier-2 Upgrade Handoff
+// Atomic `0600` RuntimeOverlay Tier-2 Upgrade Handoff (`NGN-SEC-031`)
 // ============================================================================
 
 /// Atomic `0600` persistence and Tier-2 upgrade handoff helper for [`RuntimeOverlay`].
@@ -560,92 +901,182 @@ impl OverlayHandoff {
         sock_path.with_file_name("upgrade-overlay.json")
     }
 
-    /// Atomically writes `overlay` to `path` with strict `0600` permissions (`tmp` + `fsync` + `rename`).
+    /// Atomically writes `overlay` to `path` with strict `0600` permissions, CSPRNG temp suffix,
+    /// `O_EXCL | O_NOFOLLOW`, non-world-writable parent directory verification, and `fsync`
+    /// (`NGN-SEC-031`, `NGN-SEC-032`).
     pub fn write_atomic_0600(path: &Path, overlay: &RuntimeOverlay) -> Result<(), LifecycleError> {
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            fs::create_dir_all(parent).map_err(|source| LifecycleError::Io {
-                path: parent.to_path_buf(),
-                source,
-            })?;
-        }
+        let parent_dir = match path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        ensure_secure_runtime_parent_dir(parent_dir, 0o750)?;
 
-        let payload =
-            serde_json::to_vec_pretty(overlay).map_err(|source| LifecycleError::OverlayJson {
+        overlay
+            .save_atomic(path)
+            .map_err(|source| LifecycleError::Io {
                 path: path.to_path_buf(),
                 source,
-            })?;
-
-        let pid = std::process::id();
-        let tmp_name = format!(
-            "{}.tmp.{pid}",
-            path.file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("upgrade-overlay.json")
-        );
-        let tmp_path = path.with_file_name(tmp_name);
-
-        {
-            let mut file = OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(true)
-                .mode(0o600)
-                .open(&tmp_path)
-                .map_err(|source| LifecycleError::Io {
-                    path: tmp_path.clone(),
-                    source,
-                })?;
-            fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600)).map_err(
-                |source| LifecycleError::Io {
-                    path: tmp_path.clone(),
-                    source,
-                },
-            )?;
-            file.write_all(&payload)
-                .map_err(|source| LifecycleError::Io {
-                    path: tmp_path.clone(),
-                    source,
-                })?;
-            file.sync_all().map_err(|source| LifecycleError::Io {
-                path: tmp_path.clone(),
-                source,
-            })?;
-        }
-
-        fs::rename(&tmp_path, path).map_err(|source| {
-            let _ = fs::remove_file(&tmp_path);
-            LifecycleError::Io {
-                path: path.to_path_buf(),
-                source,
-            }
-        })
+            })
     }
 
-    /// Loads [`RuntimeOverlay`] from `path` if the file exists, optionally unlinking transient
-    /// upgrade handoff files once consumed.
+    /// Loads [`RuntimeOverlay`] from `path` if the file exists, strictly rejecting symbolic links,
+    /// non-regular files, untrusted owners, group/world permissions (`mode & 0o077 != 0`), or
+    /// oversized files (`NGN-SEC-031`), optionally unlinking transient upgrade handoff files once
+    /// consumed.
     pub fn load_optional(
         path: &Path,
         unlink_after_read: bool,
     ) -> Result<Option<RuntimeOverlay>, LifecycleError> {
-        if !path.exists() {
-            return Ok(None);
-        }
-        let bytes = fs::read(path).map_err(|source| LifecycleError::Io {
+        let lmeta = match fs::symlink_metadata(path) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(source) => {
+                return Err(LifecycleError::Io {
+                    path: path.to_path_buf(),
+                    source,
+                });
+            }
+        };
+
+        validate_overlay_file_metadata(path, &lmeta)?;
+
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+            .open(path)
+            .map_err(|source| LifecycleError::Io {
+                path: path.to_path_buf(),
+                source,
+            })?;
+
+        let fmeta = file.metadata().map_err(|source| LifecycleError::Io {
             path: path.to_path_buf(),
             source,
         })?;
+        validate_overlay_file_metadata(path, &fmeta)?;
+        if (fmeta.dev(), fmeta.ino()) != (lmeta.dev(), lmeta.ino()) {
+            return Err(LifecycleError::Io {
+                path: path.to_path_buf(),
+                source: std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "runtime overlay file inode changed during open",
+                ),
+            });
+        }
+
+        let cap = usize::try_from(fmeta.len()).unwrap_or(0).min(1024 * 1024);
+        let mut bytes = Vec::with_capacity(cap);
+        file.take(MAX_OVERLAY_FILE_BYTES.saturating_add(1))
+            .read_to_end(&mut bytes)
+            .map_err(|source| LifecycleError::Io {
+                path: path.to_path_buf(),
+                source,
+            })?;
+        if (bytes.len() as u64) > MAX_OVERLAY_FILE_BYTES {
+            return Err(LifecycleError::Io {
+                path: path.to_path_buf(),
+                source: std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "runtime overlay file exceeds 10 MiB safety limit",
+                ),
+            });
+        }
+
         let overlay: RuntimeOverlay =
             serde_json::from_slice(&bytes).map_err(|source| LifecycleError::OverlayJson {
                 path: path.to_path_buf(),
                 source,
             })?;
-        if unlink_after_read {
+
+        for (up_name, servers) in &overlay.dynamic_servers {
+            for srv in servers {
+                if let Err(msg) = validate_upstream_peer_addr(&srv.addr) {
+                    return Err(LifecycleError::Io {
+                        path: path.to_path_buf(),
+                        source: std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            format!("invalid dynamic server in upstream '{up_name}': {msg}"),
+                        ),
+                    });
+                }
+                if srv.weight == 0 {
+                    return Err(LifecycleError::Io {
+                        path: path.to_path_buf(),
+                        source: std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            format!(
+                                "dynamic server '{}' in upstream '{up_name}' has weight 0",
+                                srv.addr
+                            ),
+                        ),
+                    });
+                }
+            }
+        }
+
+        if unlink_after_read
+            && let Ok(check_meta) = fs::symlink_metadata(path)
+            && !check_meta.file_type().is_symlink()
+            && (check_meta.dev(), check_meta.ino()) == (fmeta.dev(), fmeta.ino())
+        {
             let _ = fs::remove_file(path);
         }
+
         Ok(Some(overlay))
     }
+}
+
+fn validate_overlay_file_metadata(path: &Path, meta: &fs::Metadata) -> Result<(), LifecycleError> {
+    if meta.file_type().is_symlink() {
+        return Err(LifecycleError::Io {
+            path: path.to_path_buf(),
+            source: std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "refusing to load runtime overlay from symbolic link",
+            ),
+        });
+    }
+    if !meta.is_file() {
+        return Err(LifecycleError::Io {
+            path: path.to_path_buf(),
+            source: std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "runtime overlay path is not a regular file",
+            ),
+        });
+    }
+    let mode = meta.mode() & 0o777;
+    if (mode & 0o077) != 0 {
+        return Err(LifecycleError::Io {
+            path: path.to_path_buf(),
+            source: std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("runtime overlay file has insecure permissions {mode:04o} (expected 0600)"),
+            ),
+        });
+    }
+    let owner_uid = meta.uid();
+    let cur_euid = geteuid().as_raw();
+    let cur_uid = getuid().as_raw();
+    if owner_uid != cur_euid && owner_uid != cur_uid && owner_uid != 0 {
+        return Err(LifecycleError::Io {
+            path: path.to_path_buf(),
+            source: std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("runtime overlay file is owned by untrusted UID {owner_uid}"),
+            ),
+        });
+    }
+    if meta.len() > MAX_OVERLAY_FILE_BYTES {
+        return Err(LifecycleError::Io {
+            path: path.to_path_buf(),
+            source: std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "runtime overlay file exceeds 10 MiB safety limit",
+            ),
+        });
+    }
+    Ok(())
 }
 
 // ============================================================================
@@ -738,67 +1169,47 @@ impl SdNotify {
 }
 
 // ============================================================================
-// Safe Privilege Drop & Non-Root Verification
+// Complete Fail-Closed POSIX Privilege Drop (`NGN-SEC-012`, `NGN-SEC-014`)
 // ============================================================================
 
-/// Outcome of evaluating `user <name> [group];` privilege state.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum PrivilegeOutcome {
-    /// No `user` directive configured in `main`.
-    Unconfigured,
-    /// Already running as the configured non-root UID (`systemd` `User=nginora` safe no-op).
-    AlreadyTargetUid(u32),
-    /// Successfully dropped root privileges to `(uid, gid)`.
-    DroppedTo {
-        /// New effective UID.
-        uid: u32,
-        /// New effective GID.
-        gid: u32,
-    },
-    /// Running as an unprivileged non-root developer account; skipped `setuid` safely.
-    SkippedUnprivileged {
-        /// Current effective UID.
-        current_uid: u32,
-        /// Requested username in config.
-        requested_user: String,
-    },
+/// Returns `true` when either the effective UID or real UID of the current process is `0` (`root`).
+#[must_use]
+pub fn is_currently_root() -> bool {
+    geteuid().is_root() || getuid().is_root()
 }
 
-/// Evaluates `cfg.main.user` / `cfg.main.group` safely using `nix::unistd` (zero `unsafe`).
-///
-/// - When started as `root` (`euid == 0`), resolves `user`/`group` and drops `gid` then `uid`.
-/// - When already running as the target UID (`systemd` `User=nginora`), returns
-///   [`PrivilegeOutcome::AlreadyTargetUid`] without failing with `EPERM`.
-/// - When running unprivileged under a different developer UID, logs and returns
-///   [`PrivilegeOutcome::SkippedUnprivileged`].
-pub fn verify_or_drop_privileges(cfg: &NginoraConfig) -> Result<PrivilegeOutcome, LifecycleError> {
+/// Resolved target UID/GID credentials for POSIX privilege dropping.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedPrivilegeTarget {
+    /// Configured target username.
+    pub user_name: String,
+    /// Target unprivileged user ID.
+    pub uid: Uid,
+    /// Target primary group ID.
+    pub gid: Gid,
+    /// Optional supplementary Admin API UDS group ID (`admin_api { group ...; }`).
+    pub admin_gid: Option<Gid>,
+}
+
+/// Resolves `cfg.main.user`, `cfg.main.group`, and `cfg.admin_api.group` against the OS user/group
+/// database without mutating process credentials.
+pub fn resolve_privilege_target(
+    cfg: &NginoraConfig,
+) -> Result<Option<ResolvedPrivilegeTarget>, LifecycleError> {
     let Some(user_name) = &cfg.main.user else {
-        return Ok(PrivilegeOutcome::Unconfigured);
+        return Ok(None);
     };
 
-    let current_euid = geteuid();
-    let resolved_user = User::from_name(user_name).map_err(|err| {
-        LifecycleError::PrivilegeDrop(format!("failed to query user '{user_name}': {err}"))
-    })?;
-
-    if !current_euid.is_root() {
-        if let Some(target) = resolved_user
-            && target.uid == current_euid
-        {
-            return Ok(PrivilegeOutcome::AlreadyTargetUid(current_euid.as_raw()));
-        }
-        return Ok(PrivilegeOutcome::SkippedUnprivileged {
-            current_uid: current_euid.as_raw(),
-            requested_user: user_name.clone(),
-        });
-    }
-
-    let target_user = resolved_user.ok_or_else(|| {
-        LifecycleError::PrivilegeDrop(format!("configured user '{user_name}' does not exist"))
-    })?;
+    let target_user = User::from_name(user_name)
+        .map_err(|err| {
+            LifecycleError::PrivilegeDrop(format!("failed to query user '{user_name}': {err}"))
+        })?
+        .ok_or_else(|| {
+            LifecycleError::PrivilegeDrop(format!("configured user '{user_name}' does not exist"))
+        })?;
 
     let target_gid: Gid = if let Some(group_name) = &cfg.main.group {
-        let group = nix::unistd::Group::from_name(group_name)
+        let group = Group::from_name(group_name)
             .map_err(|err| {
                 LifecycleError::PrivilegeDrop(format!(
                     "failed to query group '{group_name}': {err}"
@@ -814,24 +1225,340 @@ pub fn verify_or_drop_privileges(cfg: &NginoraConfig) -> Result<PrivilegeOutcome
         target_user.gid
     };
 
-    if getegid() != target_gid {
-        setgid(target_gid).map_err(|err| {
+    let admin_gid = if let Some(admin_cfg) = &cfg.admin_api
+        && let Some(admin_group_name) = &admin_cfg.group
+    {
+        let grp = Group::from_name(admin_group_name)
+            .map_err(|err| {
+                LifecycleError::PrivilegeDrop(format!(
+                    "failed to query admin_api group '{admin_group_name}': {err}"
+                ))
+            })?
+            .ok_or_else(|| {
+                LifecycleError::PrivilegeDrop(format!(
+                    "configured admin_api group '{admin_group_name}' does not exist"
+                ))
+            })?;
+        Some(grp.gid)
+    } else {
+        None
+    };
+
+    Ok(Some(ResolvedPrivilegeTarget {
+        user_name: user_name.clone(),
+        uid: target_user.uid,
+        gid: target_gid,
+        admin_gid,
+    }))
+}
+
+/// Pre-creates (`0750` / `0700`) and `chown`s runtime state/socket/log directories to the target
+/// unprivileged UID/GID while still `root`, right before `verify_or_drop_privileges` executes
+/// (`NGN-SEC-012`).
+pub fn prepare_runtime_dirs_before_drop(
+    cfg: &NginoraConfig,
+    prefix: &Path,
+) -> Result<(), LifecycleError> {
+    if !is_currently_root() {
+        return Ok(());
+    }
+    let Some(target) = resolve_privilege_target(cfg)? else {
+        return Ok(());
+    };
+
+    let pid_path = resolve_prefix_path(prefix, &cfg.main.pid);
+    if let Some(p) = pid_path.parent()
+        && !p.as_os_str().is_empty()
+    {
+        ensure_and_chown_dir(p, 0o750, target.uid, target.gid)?;
+    }
+
+    let upgrade_path = resolve_prefix_path(prefix, &cfg.main.upgrade_sock);
+    if let Some(p) = upgrade_path.parent()
+        && !p.as_os_str().is_empty()
+    {
+        ensure_and_chown_dir(p, 0o750, target.uid, target.gid)?;
+    }
+
+    if let Some(admin) = &cfg.admin_api {
+        let admin_dir_gid = target.admin_gid.unwrap_or(target.gid);
+        if let Some(uds_rel) = admin.listen.strip_prefix("unix:") {
+            let uds_path = resolve_prefix_path(prefix, uds_rel.trim());
+            if let Some(p) = uds_path.parent()
+                && !p.as_os_str().is_empty()
+            {
+                ensure_and_chown_dir(p, 0o750, target.uid, admin_dir_gid)?;
+            }
+        }
+        if let Some(ov) = &admin.overlay_state_file {
+            let ov_path = resolve_prefix_path(prefix, ov);
+            if let Some(p) = ov_path.parent()
+                && !p.as_os_str().is_empty()
+            {
+                ensure_and_chown_dir(p, 0o750, target.uid, target.gid)?;
+            }
+        }
+        if let Some(audit) = &admin.audit_log {
+            let audit_path = resolve_prefix_path(prefix, audit);
+            if let Some(p) = audit_path.parent()
+                && !p.as_os_str().is_empty()
+            {
+                ensure_and_chown_dir(p, 0o750, target.uid, target.gid)?;
+            }
+        }
+    }
+
+    if let Some(acme) = &cfg.acme {
+        let acme_dir = resolve_prefix_path(prefix, &acme.storage);
+        ensure_and_chown_dir(&acme_dir, 0o700, target.uid, target.gid)?;
+    }
+
+    Ok(())
+}
+
+fn ensure_and_chown_dir(dir: &Path, mode: u32, uid: Uid, gid: Gid) -> Result<(), LifecycleError> {
+    ensure_secure_runtime_parent_dir(dir, mode)?;
+    chown(dir, Some(uid), Some(gid)).map_err(|err| LifecycleError::Io {
+        path: dir.to_path_buf(),
+        source: std::io::Error::other(format!("chown({}, {}) failed: {err}", uid, gid)),
+    })?;
+    Ok(())
+}
+
+/// Outcome of evaluating `user <name> [group];` privilege state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PrivilegeOutcome {
+    /// No `user` directive configured in `main`.
+    Unconfigured,
+    /// Already running as the configured non-root UID (`systemd` `User=nginora` safe no-op).
+    AlreadyTargetUid(u32),
+    /// Successfully dropped root privileges to `(uid, gid)` with impossible-regain verification.
+    DroppedTo {
+        /// New real & effective UID.
+        uid: u32,
+        /// New real & effective GID.
+        gid: u32,
+    },
+    /// Running as an unprivileged non-root developer account; skipped `setuid` safely.
+    SkippedUnprivileged {
+        /// Current effective UID.
+        current_uid: u32,
+        /// Requested username in config.
+        requested_user: String,
+    },
+}
+
+/// Observed process credential state verified immediately after dropping root privileges
+/// (`NGN-SEC-014`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PostDropPrivilegeSnapshot {
+    /// Expected target UID.
+    pub expected_uid: u32,
+    /// Expected target GID.
+    pub expected_gid: u32,
+    /// Actual real UID (`getuid()`).
+    pub actual_ruid: u32,
+    /// Actual effective UID (`geteuid()`).
+    pub actual_euid: u32,
+    /// Actual real GID (`getgid()`).
+    pub actual_rgid: u32,
+    /// Actual effective GID (`getegid()`).
+    pub actual_egid: u32,
+    /// Whether `setgid(0)` or `setegid(0)` unexpectedly succeeded after drop.
+    pub regained_gid0: bool,
+    /// Whether `setuid(0)` or `seteuid(0)` unexpectedly succeeded after drop.
+    pub regained_uid0: bool,
+}
+
+/// Verifies pure UID/GID post-drop state invariants (`NGN-SEC-014`).
+pub fn check_privilege_id_invariants(
+    snap: PostDropPrivilegeSnapshot,
+) -> Result<(), LifecycleError> {
+    if snap.actual_ruid != snap.expected_uid || snap.actual_euid != snap.expected_uid {
+        return Err(LifecycleError::PrivilegeDrop(format!(
+            "UID verification failed after privilege drop: expected {}, got ruid={} euid={}",
+            snap.expected_uid, snap.actual_ruid, snap.actual_euid
+        )));
+    }
+    if snap.actual_rgid != snap.expected_gid || snap.actual_egid != snap.expected_gid {
+        return Err(LifecycleError::PrivilegeDrop(format!(
+            "GID verification failed after privilege drop: expected {}, got rgid={} egid={}",
+            snap.expected_gid, snap.actual_rgid, snap.actual_egid
+        )));
+    }
+    if snap.expected_gid != 0 && snap.regained_gid0 {
+        return Err(LifecycleError::PrivilegeDrop(
+            "CRITICAL: process was able to regain GID 0 after privilege drop".to_owned(),
+        ));
+    }
+    if snap.expected_uid != 0 && snap.regained_uid0 {
+        return Err(LifecycleError::PrivilegeDrop(
+            "CRITICAL: process was able to regain UID 0 after privilege drop".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// Verifies live kernel UID/GID state and confirms regaining UID/GID `0` fails with `EPERM`
+/// (`NGN-SEC-014`).
+pub fn verify_post_drop_privilege_state(
+    expected_uid: Uid,
+    expected_gid: Gid,
+) -> Result<(), LifecycleError> {
+    let regained_gid0 = if expected_gid.as_raw() != 0 {
+        setgid(Gid::from_raw(0)).is_ok() || setegid(Gid::from_raw(0)).is_ok()
+    } else {
+        false
+    };
+    let regained_uid0 = if !expected_uid.is_root() {
+        setuid(Uid::from_raw(0)).is_ok() || seteuid(Uid::from_raw(0)).is_ok()
+    } else {
+        false
+    };
+
+    check_privilege_id_invariants(PostDropPrivilegeSnapshot {
+        expected_uid: expected_uid.as_raw(),
+        expected_gid: expected_gid.as_raw(),
+        actual_ruid: getuid().as_raw(),
+        actual_euid: geteuid().as_raw(),
+        actual_rgid: getgid().as_raw(),
+        actual_egid: getegid().as_raw(),
+        regained_gid0,
+        regained_uid0,
+    })
+}
+
+/// Evaluates `cfg.main.user` / `cfg.main.group` safely using `nix::unistd` (zero `unsafe`).
+///
+/// - When started with root privileges (`geteuid().is_root() || getuid().is_root()`), resolves
+///   `user`/`group`, clears supplementary root groups (`setgroups`), unconditionally drops real,
+///   effective, and saved GID then UID (`setresgid`/`setresuid` or `setgid`/`setuid`), and
+///   verifies that regaining UID/GID `0` is impossible (`NGN-SEC-012`, `NGN-SEC-014`).
+/// - When already running unprivileged (`ruid != 0 && euid != 0`) as the target UID (`systemd`
+///   `User=nginora`), returns [`PrivilegeOutcome::AlreadyTargetUid`] without failing with `EPERM`.
+/// - When running unprivileged under a different developer UID, returns
+///   [`PrivilegeOutcome::SkippedUnprivileged`].
+pub fn verify_or_drop_privileges(cfg: &NginoraConfig) -> Result<PrivilegeOutcome, LifecycleError> {
+    let Some(user_name) = &cfg.main.user else {
+        return Ok(PrivilegeOutcome::Unconfigured);
+    };
+
+    let current_euid = geteuid();
+    let current_ruid = getuid();
+    let is_privileged = current_euid.is_root() || current_ruid.is_root();
+
+    if !is_privileged {
+        let resolved_user = User::from_name(user_name).map_err(|err| {
+            LifecycleError::PrivilegeDrop(format!("failed to query user '{user_name}': {err}"))
+        })?;
+        if let Some(target) = resolved_user
+            && target.uid == current_euid
+            && target.uid == current_ruid
+        {
+            return Ok(PrivilegeOutcome::AlreadyTargetUid(current_euid.as_raw()));
+        }
+        return Ok(PrivilegeOutcome::SkippedUnprivileged {
+            current_uid: current_euid.as_raw(),
+            requested_user: user_name.clone(),
+        });
+    }
+
+    let target = resolve_privilege_target(cfg)?
+        .ok_or_else(|| LifecycleError::PrivilegeDrop("missing privilege drop target".to_owned()))?;
+
+    // 1. Clear supplementary root groups (`0`/`wheel`/`adm`) while still root (`NGN-SEC-014`).
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "tvos",
+        target_os = "watchos",
+        target_os = "visionos",
+        target_os = "redox",
+        target_os = "haiku"
+    )))]
+    {
+        let supp_groups: Vec<Gid> = match target.admin_gid {
+            Some(agid) if agid != target.gid => vec![target.gid, agid],
+            _ => vec![target.gid],
+        };
+        nix::unistd::setgroups(&supp_groups).map_err(|err| {
             LifecycleError::PrivilegeDrop(format!(
-                "setgid({}) failed for user '{user_name}': {err}",
-                target_gid.as_raw()
+                "setgroups failed for user '{}': {err}",
+                target.user_name
             ))
         })?;
     }
-    setuid(target_user.uid).map_err(|err| {
-        LifecycleError::PrivilegeDrop(format!(
-            "setuid({}) failed for user '{user_name}': {err}",
-            target_user.uid.as_raw()
-        ))
-    })?;
+
+    // 2. Unconditionally drop real, effective, and saved GID (never skip when egid == target_gid!).
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        nix::unistd::setresgid(target.gid, target.gid, target.gid).map_err(|err| {
+            LifecycleError::PrivilegeDrop(format!(
+                "setresgid({}) failed for user '{}': {err}",
+                target.gid.as_raw(),
+                target.user_name
+            ))
+        })?;
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "dragonfly"
+    )))]
+    {
+        setgid(target.gid).map_err(|err| {
+            LifecycleError::PrivilegeDrop(format!(
+                "setgid({}) failed for user '{}': {err}",
+                target.gid.as_raw(),
+                target.user_name
+            ))
+        })?;
+    }
+
+    // 3. Unconditionally drop real, effective, and saved UID.
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        nix::unistd::setresuid(target.uid, target.uid, target.uid).map_err(|err| {
+            LifecycleError::PrivilegeDrop(format!(
+                "setresuid({}) failed for user '{}': {err}",
+                target.uid.as_raw(),
+                target.user_name
+            ))
+        })?;
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "dragonfly"
+    )))]
+    {
+        setuid(target.uid).map_err(|err| {
+            LifecycleError::PrivilegeDrop(format!(
+                "setuid({}) failed for user '{}': {err}",
+                target.uid.as_raw(),
+                target.user_name
+            ))
+        })?;
+    }
+
+    // 4. Verify real/effective UID+GID and confirm regaining UID/GID 0 fails with EPERM.
+    verify_post_drop_privilege_state(target.uid, target.gid)?;
 
     Ok(PrivilegeOutcome::DroppedTo {
-        uid: target_user.uid.as_raw(),
-        gid: target_gid.as_raw(),
+        uid: target.uid.as_raw(),
+        gid: target.gid.as_raw(),
     })
 }
 

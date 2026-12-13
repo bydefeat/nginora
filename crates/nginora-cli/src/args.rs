@@ -356,45 +356,19 @@ impl Cli {
         Self::try_parse_from(iter)
     }
 
-    /// Resolves the effective root `.conf` file path against `-p <prefix>`.
+    /// Resolves the effective root `.conf` file path strictly under `-p <prefix>` (`NGN-SEC-032`).
     ///
-    /// Special handling for developer ergonomics: if `-c` was omitted and `<prefix>/nginora.conf`
-    /// does not exist, but `./examples/nginora.conf` exists in the working directory when `-p` was
-    /// left at `/etc/nginora`, we still honor `/etc/nginora/nginora.conf` unless `./nginora.conf`
-    /// exists? No—Nginx strictly resolves default `-c` as `<prefix>/nginora.conf` (and falls back
-    /// to `examples/nginora.conf` ONLY if explicitly passed `-c examples/nginora.conf`). Wait: what
-    /// if `@verifier-e2e` runs `nginora -T` or `nginora dump` without `-c` in the repo root where
-    /// `/etc/nginora/nginora.conf` doesn't exist?!
-    /// Let's check: if `-c` is `None` and `<prefix>/nginora.conf` does NOT exist on disk, checking
-    /// `./nginora.conf` and `./examples/nginora.conf` as gentle local workspace fallbacks when
-    /// `prefix == /etc/nginora` makes `nginora -T` and `nginora dump` work out-of-the-box in repo
-    /// smoke tests while preserving `/etc/nginora/nginora.conf` whenever `/etc/nginora/nginora.conf`
-    /// exists!
+    /// Relative `-c` paths and omitted `-c` defaults (`<prefix>/nginora.conf`) are resolved
+    /// exclusively against `self.prefix`, never falling back to untrusted `CWD` files.
     #[must_use]
     pub fn resolved_config_path(&self) -> PathBuf {
         if let Some(cfg) = &self.config {
-            if cfg.is_absolute() || cfg.exists() {
+            if cfg.is_absolute() {
                 return cfg.clone();
             }
             return self.prefix.join(cfg);
         }
-
-        let primary = self.prefix.join(DEFAULT_CONF_REL);
-        if primary.exists() || self.prefix != Path::new(DEFAULT_PREFIX) {
-            return primary;
-        }
-
-        let local_conf = PathBuf::from(DEFAULT_CONF_REL);
-        if local_conf.exists() {
-            return local_conf;
-        }
-
-        let example_conf = PathBuf::from("examples/nginora.conf");
-        if example_conf.exists() {
-            return example_conf;
-        }
-
-        primary
+        self.prefix.join(DEFAULT_CONF_REL)
     }
 
     /// Resolves any potentially relative path against `self.prefix`.
