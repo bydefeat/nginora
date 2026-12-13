@@ -24,7 +24,7 @@ case "$1" in
         fi
 
         # Provision FHS runtime, state, and log directories with least-privilege modes
-        install -d -o nginora -g nginora -m 0755 /run/nginora
+        install -d -o nginora -g nginora -m 0750 /run/nginora
         install -d -o nginora -g nginora -m 0700 /var/lib/nginora
         install -d -o nginora -g nginora -m 0700 /var/lib/nginora/acme
         install -d -o nginora -g adm     -m 0750 /var/log/nginora
