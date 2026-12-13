@@ -8,7 +8,8 @@
 
 //! Native in-process Rust WAF, IP/CIDR/ASN radix-trie access control, trusted `real_ip` resolver,
 //! fixed-capacity sharded set-associative GCRA rate limiter, `pingora-limits` Count-Min Sketch
-//! volumetric flood detector, OWASP CRS linear-time engine, and stateless HMAC JS/PoW challenge.
+//! volumetric flood detector, OWASP CRS linear-time engine, multi-codec streaming body
+//! decompressor, and stateless HMAC JS/PoW challenge.
 
 use thiserror::Error;
 
@@ -20,33 +21,38 @@ pub mod rate_limit;
 
 pub use nginora_config::{
     AccessRule, IpBanEntry, JsChallengeConfig, LimitConnDirective, LimitConnZoneConfig,
-    LimitReqDirective, LimitReqZoneConfig, OnBodyLimit, SecretString, WafConfig, WafMode,
-    WafRuleset,
+    LimitExceptConfig, LimitReqDirective, LimitReqZoneConfig, OnBodyLimit, SecretString, WafConfig,
+    WafMode, WafRuleset,
 };
 
 pub use challenge::{
     CHALLENGE_TOKEN_TTL_SECS, CHALLENGE_VERIFY_PATH, CLEARANCE_COOKIE_NAME, ChallengePage,
     JsChallengeEngine, NonceReplayCache, OwnedVerifyChallengeInput, VerifyChallengeOutcome,
-    count_leading_zero_bits, is_safe_return_to, parse_verify_form_body, solve_pow,
+    canonical_challenge_host, count_leading_zero_bits, generate_csprng_secret, is_safe_return_to,
+    parse_verify_form_body, solve_pow,
 };
 pub use crs::{
     BodyGateDecision, CrsEvaluation, CrsRuleSet, CrsSeverity, CustomRuleSpec,
     MAX_DECOMPRESSION_RATIO, MAX_INSPECT_BODY_LIMIT_BYTES, RequestInspectionInput, RuleCategory,
-    RuleMatch, RuleTargets, inspect_body_gate, normalize_payload, validate_decompressed_body,
+    RuleMatch, RuleTargets, decode_json_escapes, decompress_bounded, decompress_bounded_stream,
+    inspect_body_gate, inspect_body_gate_with_te, is_supported_content_encoding,
+    join_cookie_headers, normalize_payload, validate_decompressed_body,
 };
 pub use engine::{
-    CompiledServerWaf, ScopedWafPolicy, Stage1Input, Stage1Outcome, Stage1Reject, Stage2Input,
-    Stage2Outcome, WafEngine, WafStatsCounters, WafStatusReport, merge_inherited_waf_config,
+    CompiledLimitExcept, CompiledServerWaf, ScopedWafPolicy, Stage1Input, Stage1Outcome,
+    Stage1Reject, Stage2Input, Stage2Outcome, WafEngine, WafStatsCounters, WafStatusReport,
+    merge_inherited_waf_config,
 };
 pub use ip_acl::{
     AccessControlList, AccessDecision, ActiveBanInfo, AsnAcl, AsnDecision, AsnGeoMetadata,
     AsnRangeEntry, BanDecision, IpBanTable, IpRadixTrie, RealIpResolver, RealIpSource,
-    canonical_ip, canonical_net, current_unix_secs, parse_ip_or_cidr,
+    canonical_ip, canonical_net, canonical_rate_limit_ip_key, current_unix_secs,
+    normalize_rate_limit_key, parse_ip_or_cidr,
 };
 pub use rate_limit::{
     BoxRateLimitFuture, ConnGuard, ConnLimitZoneRegistry, ConnLimiter, DistributedRateLimitClient,
     FloodDecision, FloodDetectorConfig, FloodGuard, GcraDecision, GcraTable, REDIS_GCRA_LUA_SCRIPT,
-    RateLimitZoneRegistry, VolumetricFloodDetector,
+    RateLimitZoneRegistry, VolumetricFloodDetector, format_distributed_rate_limit_key,
 };
 
 /// Errors emitted while compiling WAF configurations, CIDR tables, CRS signatures, or secrets.
@@ -63,7 +69,7 @@ pub enum WafError {
         /// Explanation of failure.
         reason: String,
     },
-    /// Missing, empty, or unreadable HMAC secret for `js_challenge`.
+    /// Missing, empty, symlinked, or unreadable HMAC secret for `js_challenge`.
     #[error("invalid js_challenge HMAC secret: {0}")]
     InvalidSecret(String),
     /// Internal automaton or backend error.

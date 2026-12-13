@@ -1,6 +1,8 @@
 //! Stateless HMAC-SHA256 JavaScript / Proof-of-Work anti-DDoS challenge generator, constant-time
-//! `__nginora_clearance` cookie verifier (`subtle::ConstantTimeEq`), open-redirect guard, and
-//! bounded lock-free sharded set-associative 120s nonce anti-replay cache.
+//! `__nginora_clearance` cookie verifier (`subtle::ConstantTimeEq`) bound to `(client_ip,
+//! user_agent, canonical_host, difficulty)`, OS CSPRNG fallback secret generator (`NGN-SEC-027`),
+//! open-redirect guard, and bounded lock-free OS-seeded sharded 120s nonce anti-replay cache
+//! (`NGN-SEC-050`).
 
 use std::fmt;
 use std::net::IpAddr;
@@ -16,6 +18,7 @@ use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
 use crate::WafError;
+use crate::crs::strip_host_port;
 use crate::ip_acl::{canonical_ip, current_unix_secs};
 
 type HmacSha256 = Hmac<Sha256>;
@@ -30,8 +33,12 @@ pub const CHALLENGE_VERIFY_PATH: &str = "/.nginora/challenge/verify";
 pub const CHALLENGE_TOKEN_TTL_SECS: u64 = 120;
 
 const REPLAY_BUCKET_WAYS: usize = 4;
-const REPLAY_SHARDS: usize = 32;
-const REPLAY_BUCKETS_PER_SHARD: usize = 64;
+const REPLAY_SHARDS: usize = 64;
+const REPLAY_BUCKETS_PER_SHARD: usize = 128;
+
+/// Sentinel stored in `ReplaySlot::nonce_hash` while a thread holds exclusive ownership of a
+/// reclaimed slot before writing `expires_unix` (`NGN-SEC-050`).
+const LOCKED_SENTINEL: u64 = u64::MAX;
 
 // ============================================================================
 // Bounded Lock-Free Sharded Set-Associative Nonce Anti-Replay Cache
@@ -72,8 +79,12 @@ impl ReplayShard {
     }
 }
 
-/// Lock-free fixed-capacity (`128 KiB`, `8,192` slots) 120-second anti-replay cache preventing
-/// attackers from redeeming a solved PoW `challenge_token` more than once.
+/// Lock-free fixed-capacity (`512 KiB`, `32,768` slots) OS-seeded 120-second anti-replay cache
+/// (`NGN-SEC-050`).
+///
+/// Never evicts unexpired nonces (`expires_unix > now_unix`) and claims reclaimed slots via
+/// `CAS(victim_key -> LOCKED_SENTINEL)` before writing `expires_unix`, eliminating concurrent
+/// expired-slot redemption races.
 #[derive(Debug)]
 pub struct NonceReplayCache {
     hasher: RandomState,
@@ -88,7 +99,7 @@ impl Default for NonceReplayCache {
 }
 
 impl NonceReplayCache {
-    /// Allocates a new fixed-capacity lock-free [`NonceReplayCache`].
+    /// Allocates a new fixed-capacity OS-seeded lock-free [`NonceReplayCache`].
     #[must_use]
     pub fn new() -> Self {
         let mut shards = Vec::with_capacity(REPLAY_SHARDS);
@@ -98,12 +109,8 @@ impl NonceReplayCache {
             s = s.saturating_add(1);
         }
         Self {
-            hasher: RandomState::with_seeds(
-                0x6a09_e667_f3bc_c908,
-                0xbb67_ae85_84ca_a73b,
-                0x3c6e_f372_fe94_f82b,
-                0xa54f_f53a_5f1d_36f1,
-            ),
+            // OS-seeded RandomState prevents targeted 5-way bucket collision floods (NGN-SEC-050).
+            hasher: RandomState::new(),
             shards: shards.into_boxed_slice(),
             shard_mask: REPLAY_SHARDS.saturating_sub(1),
         }
@@ -112,11 +119,11 @@ impl NonceReplayCache {
     /// Atomically marks `nonce` as redeemed until `now_unix + ttl_secs`.
     ///
     /// Returns `true` if this is the **first** redemption, or `false` if `nonce` was already
-    /// redeemed within its active TTL window (replay detected!).
+    /// redeemed within its active TTL window OR if all 4 slots in the target bucket hold active
+    /// unexpired nonces (failing closed against replay under flood, `NGN-SEC-050`).
     #[must_use]
     pub fn try_redeem(&self, nonce: &str, now_unix: u64, ttl_secs: u64) -> bool {
-        let raw_hash = self.hasher.hash_one(nonce);
-        let key_hash = if raw_hash == 0 { 1 } else { raw_hash };
+        let key_hash = self.valid_nonce_hash(nonce);
         let shard_idx = (key_hash as usize) & self.shard_mask;
         let Some(shard) = self.shards.get(shard_idx) else {
             return false;
@@ -132,10 +139,10 @@ impl NonceReplayCache {
         while attempt < 8 {
             attempt = attempt.saturating_add(1);
 
-            let mut victim_way: usize = 0;
-            let mut victim_key: u64 = 0;
-            let mut victim_exp: u64 = u64::MAX;
-            let mut found_empty = false;
+            let mut reclaim_way: Option<usize> = None;
+            let mut reclaim_key: u64 = 0;
+            let mut reclaim_exp: u64 = u64::MAX;
+            let mut saw_locked = false;
 
             let mut way: usize = 0;
             while way < REPLAY_BUCKET_WAYS {
@@ -143,42 +150,82 @@ impl NonceReplayCache {
                     break;
                 };
                 let slot_key = slot.nonce_hash.load(Ordering::Acquire);
-                let slot_exp = slot.expires_unix.load(Ordering::Acquire);
+                if slot_key == LOCKED_SENTINEL {
+                    saw_locked = true;
+                    way = way.saturating_add(1);
+                    continue;
+                }
 
+                let slot_exp = slot.expires_unix.load(Ordering::Acquire);
                 if slot_key == key_hash && slot_exp > now_unix {
                     return false;
                 }
 
-                if !found_empty {
-                    if slot_key == 0 || slot_exp <= now_unix {
-                        found_empty = true;
-                        victim_way = way;
-                        victim_key = slot_key;
-                        victim_exp = slot_exp;
-                    } else if slot_exp < victim_exp {
-                        victim_way = way;
-                        victim_key = slot_key;
-                        victim_exp = slot_exp;
-                    }
+                // ONLY reclaim empty (`slot_key == 0`) or expired (`slot_exp <= now_unix`) slots;
+                // NEVER evict active unexpired nonces (`NGN-SEC-050`)!
+                if slot_key == 0 {
+                    reclaim_way = Some(way);
+                    reclaim_key = 0;
+                    reclaim_exp = 0;
+                } else if slot_exp <= now_unix
+                    && (reclaim_way.is_none() || (reclaim_key != 0 && slot_exp < reclaim_exp))
+                {
+                    reclaim_way = Some(way);
+                    reclaim_key = slot_key;
+                    reclaim_exp = slot_exp;
                 }
                 way = way.saturating_add(1);
             }
 
-            let Some(victim_slot) = bucket.slots.get(victim_way) else {
+            let Some(way_idx) = reclaim_way else {
+                if saw_locked {
+                    std::hint::spin_loop();
+                    continue;
+                }
+                // All 4 ways hold active unexpired nonces: fail closed (`false`)!
                 return false;
             };
-            // Store expiry first, then atomically claim `nonce_hash`.
-            victim_slot.expires_unix.store(expires, Ordering::Release);
+
+            let Some(victim_slot) = bucket.slots.get(way_idx) else {
+                return false;
+            };
+
+            // Claim exclusive ownership via `CAS(reclaim_key -> LOCKED_SENTINEL)` BEFORE mutating
+            // `expires_unix` so two racing threads on an expired `reclaim_key == key_hash` slot
+            // can never both succeed!
             if victim_slot
                 .nonce_hash
-                .compare_exchange(victim_key, key_hash, Ordering::AcqRel, Ordering::Acquire)
+                .compare_exchange(
+                    reclaim_key,
+                    LOCKED_SENTINEL,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
                 .is_ok()
             {
+                // Double-check the slot was not refreshed between our initial read and CAS.
+                let prev_exp = victim_slot.expires_unix.load(Ordering::Acquire);
+                if reclaim_key != 0 && prev_exp > now_unix {
+                    // Restore original key without evicting active nonce and retry/fail closed.
+                    victim_slot.nonce_hash.store(reclaim_key, Ordering::Release);
+                    continue;
+                }
+                victim_slot.expires_unix.store(expires, Ordering::Release);
+                victim_slot.nonce_hash.store(key_hash, Ordering::Release);
                 return true;
             }
         }
 
         false
+    }
+
+    #[inline]
+    fn valid_nonce_hash(&self, nonce: &str) -> u64 {
+        match self.hasher.hash_one(nonce) {
+            0 => 1,
+            LOCKED_SENTINEL => LOCKED_SENTINEL - 1,
+            other => other,
+        }
     }
 }
 
@@ -226,7 +273,7 @@ pub enum VerifyChallengeOutcome {
     },
     /// Rejected due to unsafe open-redirect `return_to` target (`400 Bad Request`).
     InvalidReturnTo,
-    /// Rejected due to malformed, tampered, IP-mismatched, or expired token (`403 Forbidden`).
+    /// Rejected due to malformed, tampered, IP/Host/difficulty-mismatched, or expired token (`403`).
     InvalidOrExpiredToken,
     /// Rejected because `SHA256(token:solution)` did not satisfy `difficulty` (`403 Forbidden`).
     InsufficientWork,
@@ -237,6 +284,30 @@ pub enum VerifyChallengeOutcome {
 // ============================================================================
 // Stateless HMAC-SHA256 JS / Proof-of-Work Challenge Engine
 // ============================================================================
+
+/// Generates a 256-bit cryptographically secure random HMAC secret from the OS CSPRNG
+/// (`getrandom::fill`) wrapped in [`SecretString`] (`NGN-SEC-027`).
+pub fn generate_csprng_secret() -> Result<SecretString, WafError> {
+    let mut random_bytes = [0_u8; 32];
+    getrandom::fill(&mut random_bytes)
+        .map_err(|e| WafError::InvalidSecret(format!("OS CSPRNG entropy failure: {e}")))?;
+    let encoded = hex::encode(random_bytes);
+    random_bytes.fill(0);
+    Ok(SecretString::new(encoded))
+}
+
+/// Canonicalizes a `Host` / `:authority` header value (stripping optional `:port` and trailing
+/// FQDN dot, lowercasing ASCII) for cryptographic challenge & clearance binding (`NGN-SEC-027`).
+#[must_use]
+pub fn canonical_challenge_host(host: Option<&str>) -> String {
+    let raw = host.unwrap_or("").trim();
+    if raw.is_empty() {
+        return String::new();
+    }
+    strip_host_port(raw)
+        .trim_end_matches('.')
+        .to_ascii_lowercase()
+}
 
 /// Stateless HMAC-SHA256 JS / Proof-of-Work anti-bot challenge generator and cookie verifier.
 pub struct JsChallengeEngine {
@@ -258,11 +329,21 @@ impl fmt::Debug for JsChallengeEngine {
 }
 
 impl JsChallengeEngine {
-    /// Compiles a [`JsChallengeEngine`] on the Control Plane (reading `secret_file` if specified,
-    /// never performing file I/O on Tokio worker threads).
+    /// Compiles a [`JsChallengeEngine`] on the Control Plane (generating an OS CSPRNG secret if
+    /// neither `secret` nor `secret_file` is configured).
     pub fn compile(
         cfg: &JsChallengeConfig,
         replay_cache: Option<Arc<NonceReplayCache>>,
+    ) -> Result<Self, WafError> {
+        Self::compile_with_fallback(cfg, replay_cache, None)
+    }
+
+    /// Compiles a [`JsChallengeEngine`] sharing `fallback_secret` across scopes and Tier-1 reloads
+    /// when `cfg.secret` and `cfg.secret_file` are omitted (`NGN-SEC-027`, `NGN-SEC-053`).
+    pub fn compile_with_fallback(
+        cfg: &JsChallengeConfig,
+        replay_cache: Option<Arc<NonceReplayCache>>,
+        fallback_secret: Option<&SecretString>,
     ) -> Result<Self, WafError> {
         let secret = if let Some(inline) = &cfg.secret {
             if inline.is_empty() {
@@ -271,23 +352,31 @@ impl JsChallengeEngine {
                 ));
             }
             inline.clone()
-        } else if let Some(path) = &cfg.secret_file {
-            let raw = std::fs::read_to_string(path).map_err(|e| {
-                WafError::InvalidSecret(format!("failed reading secret_file '{path}': {e}"))
+        } else if let Some(secret_path) = cfg.secret_file.as_ref().map(SecretString::expose) {
+            let meta = std::fs::symlink_metadata(secret_path).map_err(|e| {
+                WafError::InvalidSecret(format!("failed stat on js_challenge secret_file: {e}"))
+            })?;
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(WafError::InvalidSecret(
+                    "js_challenge secret_file must be a regular non-symlink file".to_owned(),
+                ));
+            }
+            let raw = std::fs::read_to_string(secret_path).map_err(|e| {
+                WafError::InvalidSecret(format!("failed reading js_challenge secret_file: {e}"))
             })?;
             let trimmed = raw.trim();
             if trimmed.is_empty() {
-                return Err(WafError::InvalidSecret(format!(
-                    "js_challenge secret_file '{path}' is empty"
-                )));
+                return Err(WafError::InvalidSecret(
+                    "js_challenge secret_file is empty".to_owned(),
+                ));
             }
             SecretString::new(trimmed.to_owned())
+        } else if let Some(shared_fallback) = fallback_secret {
+            shared_fallback.clone()
         } else {
-            // Generate a per-process ephemeral secret derived from high-resolution startup entropy.
-            SecretString::new(derive_ephemeral_secret())
+            generate_csprng_secret()?
         };
 
-        // Difficulty > 32 bits would stall browsers for minutes; cap at 28 bits for safety.
         let difficulty = cfg.difficulty.min(28);
         let cookie_ttl = cfg.cookie_ttl.as_duration().max(Duration::from_secs(10));
 
@@ -313,7 +402,7 @@ impl JsChallengeEngine {
     }
 
     /// Verifies whether `cookie_header` contains an authentic, unexpired `__nginora_clearance`
-    /// cookie bound to `client_ip` and `user_agent` using constant-time HMAC verification.
+    /// cookie bound to `client_ip` and `user_agent` (with empty host context).
     #[must_use]
     pub fn has_valid_clearance_cookie(
         &self,
@@ -321,15 +410,30 @@ impl JsChallengeEngine {
         client_ip: IpAddr,
         user_agent: Option<&str>,
     ) -> bool {
-        self.has_valid_clearance_cookie_at(
+        self.has_valid_clearance_cookie_for_host(cookie_header, client_ip, None, user_agent)
+    }
+
+    /// Verifies whether `cookie_header` contains an authentic, unexpired `__nginora_clearance`
+    /// cookie bound to `(client_ip, host, user_agent)` and `minted_difficulty >= self.difficulty`
+    /// (`NGN-SEC-027`).
+    #[must_use]
+    pub fn has_valid_clearance_cookie_for_host(
+        &self,
+        cookie_header: Option<&str>,
+        client_ip: IpAddr,
+        host: Option<&str>,
+        user_agent: Option<&str>,
+    ) -> bool {
+        self.has_valid_clearance_cookie_for_host_at(
             cookie_header,
             client_ip,
+            host,
             user_agent,
             current_unix_secs(),
         )
     }
 
-    /// Verifies `__nginora_clearance` at an explicit `now_unix` timestamp.
+    /// Verifies `__nginora_clearance` at an explicit `now_unix` timestamp (empty host context).
     #[must_use]
     pub fn has_valid_clearance_cookie_at(
         &self,
@@ -338,16 +442,50 @@ impl JsChallengeEngine {
         user_agent: Option<&str>,
         now_unix: u64,
     ) -> bool {
+        self.has_valid_clearance_cookie_for_host_at(
+            cookie_header,
+            client_ip,
+            None,
+            user_agent,
+            now_unix,
+        )
+    }
+
+    /// Verifies `__nginora_clearance` bound to `(client_ip, host, user_agent, difficulty)` at an
+    /// explicit `now_unix` timestamp (`NGN-SEC-027`).
+    #[must_use]
+    pub fn has_valid_clearance_cookie_for_host_at(
+        &self,
+        cookie_header: Option<&str>,
+        client_ip: IpAddr,
+        host: Option<&str>,
+        user_agent: Option<&str>,
+        now_unix: u64,
+    ) -> bool {
         let Some(raw_cookies) = cookie_header else {
             return false;
         };
-        let Some(val) = extract_cookie_value(raw_cookies, CLEARANCE_COOKIE_NAME) else {
-            return false;
-        };
-        self.verify_clearance_token(val, client_ip, user_agent.unwrap_or(""), now_unix)
+        let canon_host = canonical_challenge_host(host);
+        let ua = user_agent.unwrap_or("");
+        for part in raw_cookies.split(';') {
+            let trimmed = part.trim();
+            let Some((name, val)) = trimmed.split_once('=') else {
+                continue;
+            };
+            if name.trim() == CLEARANCE_COOKIE_NAME {
+                let clean = val.trim().trim_matches('"');
+                if !clean.is_empty()
+                    && self.verify_clearance_token(clean, client_ip, &canon_host, ua, now_unix)
+                {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
-    /// Mints a raw `__nginora_clearance` cookie value bound to `(client_ip, user_agent)`.
+    /// Mints a raw `__nginora_clearance` cookie value bound to `(client_ip, user_agent)` (empty
+    /// host context).
     #[must_use]
     pub fn mint_clearance_cookie_value(
         &self,
@@ -355,19 +493,46 @@ impl JsChallengeEngine {
         user_agent: &str,
         now_unix: u64,
     ) -> String {
+        self.mint_clearance_cookie_value_for_host(client_ip, None, user_agent, now_unix)
+    }
+
+    /// Mints a raw `__nginora_clearance` cookie value bound to `(client_ip, host, user_agent,
+    /// self.difficulty)` (`NGN-SEC-027`).
+    #[must_use]
+    pub fn mint_clearance_cookie_value_for_host(
+        &self,
+        client_ip: IpAddr,
+        host: Option<&str>,
+        user_agent: &str,
+        now_unix: u64,
+    ) -> String {
         let expiry = now_unix.saturating_add(self.cookie_ttl.as_secs().max(1));
         let ip_hash = self.compute_ip_hash(client_ip);
         let ua_hash = self.compute_ua_hash(user_agent);
-        let payload = format!("clearance:v1|{expiry}|{ip_hash}|{ua_hash}");
+        let canon_host = canonical_challenge_host(host);
+        let diff = self.difficulty;
+        let payload = format!("clearance:v1|{expiry}|{ip_hash}|{ua_hash}|{diff}|{canon_host}");
         let mac = self.hmac_bytes(payload.as_bytes());
         let mac_hex = hex::encode(mac);
-        format!("v1.{expiry}.{ip_hash}.{ua_hash}.{mac_hex}")
+        format!("v1.{expiry}.{ip_hash}.{ua_hash}.{diff}.{mac_hex}")
     }
 
-    /// Generates a stateless HMAC-signed PoW [`ChallengePage`] (`< 4 KB`, zero external deps).
+    /// Generates a stateless HMAC-signed PoW [`ChallengePage`] (`< 4 KB`, empty host context).
     #[must_use]
     pub fn generate_challenge(&self, client_ip: IpAddr, return_to: &str) -> ChallengePage {
-        self.generate_challenge_at(client_ip, return_to, 503, current_unix_secs())
+        self.generate_challenge_for_host_at(client_ip, None, return_to, 503, current_unix_secs())
+    }
+
+    /// Generates a stateless HMAC-signed PoW [`ChallengePage`] bound to `(client_ip, host,
+    /// difficulty)` (`NGN-SEC-027`).
+    #[must_use]
+    pub fn generate_challenge_for_host(
+        &self,
+        client_ip: IpAddr,
+        host: Option<&str>,
+        return_to: &str,
+    ) -> ChallengePage {
+        self.generate_challenge_for_host_at(client_ip, host, return_to, 503, current_unix_secs())
     }
 
     /// Generates a stateless HMAC-signed PoW [`ChallengePage`] at an explicit `now_unix` timestamp.
@@ -379,28 +544,49 @@ impl JsChallengeEngine {
         status: u16,
         now_unix: u64,
     ) -> ChallengePage {
+        self.generate_challenge_for_host_at(client_ip, None, return_to, status, now_unix)
+    }
+
+    /// Generates a stateless HMAC-signed PoW [`ChallengePage`] bound to `(client_ip, host,
+    /// difficulty)` at an explicit `now_unix` timestamp (`NGN-SEC-027`).
+    #[must_use]
+    pub fn generate_challenge_for_host_at(
+        &self,
+        client_ip: IpAddr,
+        host: Option<&str>,
+        return_to: &str,
+        status: u16,
+        now_unix: u64,
+    ) -> ChallengePage {
         let safe_return = if is_safe_return_to(return_to) {
             return_to
         } else {
             "/"
         };
+        let canon_host = canonical_challenge_host(host);
         let seq = self.nonce_counter.fetch_add(1, Ordering::Relaxed);
         let ip_canon = canonical_ip(client_ip);
-        let nonce_seed = format!("nonce:v1|{seq}|{now_unix}|{ip_canon}");
+
+        // Mix 64 bits of fresh OS CSPRNG entropy into every challenge nonce alongside the atomic
+        // sequence counter so nonces are unpredictable even across restarts.
+        let mut os_rand = [0_u8; 8];
+        let _ = getrandom::fill(&mut os_rand);
+        let rand_u64 = u64::from_le_bytes(os_rand);
+        let nonce_seed = format!("nonce:v1|{seq}|{rand_u64}|{now_unix}|{ip_canon}|{canon_host}");
         let nonce_full = self.hmac_bytes(nonce_seed.as_bytes());
         let nonce_prefix = nonce_full.get(..16).unwrap_or(&nonce_full);
         let nonce_hex = hex::encode(nonce_prefix);
 
         let ip_hash = self.compute_ip_hash(ip_canon);
         let diff = self.difficulty;
-        let sign_payload = format!("challenge:v1|{now_unix}|{nonce_hex}|{ip_hash}|{diff}");
+        let sign_payload =
+            format!("challenge:v1|{now_unix}|{nonce_hex}|{ip_hash}|{diff}|{canon_host}");
         let mac = self.hmac_bytes(sign_payload.as_bytes());
         let mac_hex = hex::encode(mac);
 
         let challenge_token = format!("{now_unix}.{nonce_hex}.{ip_hash}.{diff}.{mac_hex}");
         let escaped_return = html_escape_attr(safe_return);
 
-        // Compact (< 2.2 KB) standalone HTML5 + WebCrypto SHA-256 Proof-of-Work challenge page.
         let html = format!(
             "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\">\
 <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
@@ -431,7 +617,8 @@ c++;if((c&1023)===0)await new Promise(r=>setTimeout(r,0))}}}})();\
         }
     }
 
-    /// Verifies a `POST /.nginora/challenge/verify` form submission at the current Unix clock.
+    /// Verifies a `POST /.nginora/challenge/verify` submission at the current Unix clock (empty
+    /// host context).
     #[must_use]
     pub fn verify_submission(
         &self,
@@ -440,21 +627,59 @@ c++;if((c&1023)===0)await new Promise(r=>setTimeout(r,0))}}}})();\
         user_agent: Option<&str>,
         is_https: bool,
     ) -> VerifyChallengeOutcome {
-        self.verify_submission_at(
+        self.verify_submission_for_host_at(
             input,
             client_ip,
+            None,
             user_agent.unwrap_or(""),
             is_https,
             current_unix_secs(),
         )
     }
 
-    /// Verifies a `POST /.nginora/challenge/verify` form submission at an explicit `now_unix`.
+    /// Verifies a `POST /.nginora/challenge/verify` submission bound to `(client_ip, host,
+    /// difficulty)` at the current Unix clock (`NGN-SEC-027`).
+    #[must_use]
+    pub fn verify_submission_for_host(
+        &self,
+        input: &OwnedVerifyChallengeInput,
+        client_ip: IpAddr,
+        host: Option<&str>,
+        user_agent: Option<&str>,
+        is_https: bool,
+    ) -> VerifyChallengeOutcome {
+        self.verify_submission_for_host_at(
+            input,
+            client_ip,
+            host,
+            user_agent.unwrap_or(""),
+            is_https,
+            current_unix_secs(),
+        )
+    }
+
+    /// Verifies a `POST /.nginora/challenge/verify` submission at an explicit `now_unix` (empty
+    /// host context).
     #[must_use]
     pub fn verify_submission_at(
         &self,
         input: &OwnedVerifyChallengeInput,
         client_ip: IpAddr,
+        user_agent: &str,
+        is_https: bool,
+        now_unix: u64,
+    ) -> VerifyChallengeOutcome {
+        self.verify_submission_for_host_at(input, client_ip, None, user_agent, is_https, now_unix)
+    }
+
+    /// Verifies a `POST /.nginora/challenge/verify` submission bound to `(client_ip, host,
+    /// difficulty)` at an explicit `now_unix` (`NGN-SEC-027`, `NGN-SEC-050`).
+    #[must_use]
+    pub fn verify_submission_for_host_at(
+        &self,
+        input: &OwnedVerifyChallengeInput,
+        client_ip: IpAddr,
+        host: Option<&str>,
         user_agent: &str,
         is_https: bool,
         now_unix: u64,
@@ -482,11 +707,10 @@ c++;if((c&1023)===0)await new Promise(r=>setTimeout(r,0))}}}})();\
         let Ok(tok_diff) = diff_str.parse::<u8>() else {
             return VerifyChallengeOutcome::InvalidOrExpiredToken;
         };
-        if tok_diff != self.difficulty {
+        if tok_diff < self.difficulty {
             return VerifyChallengeOutcome::InvalidOrExpiredToken;
         }
 
-        // Reject future-dated tokens (allowing 2s minor skew) and tokens older than 120s.
         if ts_unix > now_unix.saturating_add(2)
             || now_unix.saturating_sub(ts_unix) > CHALLENGE_TOKEN_TTL_SECS
         {
@@ -498,8 +722,10 @@ c++;if((c&1023)===0)await new Promise(r=>setTimeout(r,0))}}}})();\
             return VerifyChallengeOutcome::InvalidOrExpiredToken;
         }
 
+        let canon_host = canonical_challenge_host(host);
         let expected_ip_hash = self.compute_ip_hash(client_ip);
-        let sign_payload = format!("challenge:v1|{ts_unix}|{nonce_hex}|{ip_hash_part}|{tok_diff}");
+        let sign_payload =
+            format!("challenge:v1|{ts_unix}|{nonce_hex}|{ip_hash_part}|{tok_diff}|{canon_host}");
         let expected_mac = self.hmac_bytes(sign_payload.as_bytes());
 
         let mac_ok = expected_mac.ct_eq(&provided_mac);
@@ -508,19 +734,19 @@ c++;if((c&1023)===0)await new Promise(r=>setTimeout(r,0))}}}})();\
             return VerifyChallengeOutcome::InvalidOrExpiredToken;
         }
 
-        // (b) Verify SHA-256 Proof-of-Work meets `difficulty` leading zero bits
-        if self.difficulty > 0 {
+        // (b) Verify SHA-256 Proof-of-Work meets `tok_diff` leading zero bits
+        if tok_diff > 0 {
             let mut hasher = Sha256::new();
             hasher.update(input.challenge_token.as_bytes());
             hasher.update(b":");
             hasher.update(input.solution_nonce.as_bytes());
             let digest = hasher.finalize();
-            if count_leading_zero_bits(&digest) < self.difficulty {
+            if count_leading_zero_bits(&digest) < tok_diff {
                 return VerifyChallengeOutcome::InsufficientWork;
             }
         }
 
-        // (c) Bounded lock-free 120s anti-replay check on `nonce_hex`
+        // (c) Bounded lock-free 120s anti-replay check on `nonce_hex` (fail-closed)
         if !self.replay_cache.try_redeem(
             nonce_hex,
             now_unix,
@@ -529,8 +755,13 @@ c++;if((c&1023)===0)await new Promise(r=>setTimeout(r,0))}}}})();\
             return VerifyChallengeOutcome::ReplayDetected;
         }
 
-        // Mint clearance cookie and return 303 See Other redirect
-        let cookie_value = self.mint_clearance_cookie_value(client_ip, user_agent, now_unix);
+        // Mint host- and difficulty-bound clearance cookie and return 303 See Other redirect
+        let cookie_value = self.mint_clearance_cookie_value_for_host(
+            client_ip,
+            Some(&canon_host),
+            user_agent,
+            now_unix,
+        );
         let max_age = self.cookie_ttl.as_secs().max(1);
         let secure_attr = if is_https { " Secure;" } else { "" };
         let set_cookie_header = format!(
@@ -549,11 +780,13 @@ c++;if((c&1023)===0)await new Promise(r=>setTimeout(r,0))}}}})();\
         &self,
         token: &str,
         client_ip: IpAddr,
+        canon_host: &str,
         user_agent: &str,
         now_unix: u64,
     ) -> bool {
-        let mut parts = token.splitn(5, '.');
-        let (Some(ver), Some(exp_str), Some(ip_part), Some(ua_part), Some(mac_hex)) = (
+        let mut parts = token.splitn(6, '.');
+        let (Some(ver), Some(exp_str), Some(ip_part), Some(ua_part), Some(diff_str), Some(mac_hex)) = (
+            parts.next(),
             parts.next(),
             parts.next(),
             parts.next(),
@@ -571,6 +804,13 @@ c++;if((c&1023)===0)await new Promise(r=>setTimeout(r,0))}}}})();\
         if now_unix >= expiry {
             return false;
         }
+        let Ok(minted_diff) = diff_str.parse::<u8>() else {
+            return false;
+        };
+        // Reject cookies minted on a lower-difficulty endpoint (`NGN-SEC-027`)!
+        if minted_diff < self.difficulty {
+            return false;
+        }
 
         let mut provided_mac = [0_u8; 32];
         if hex::decode_to_slice(mac_hex, &mut provided_mac).is_err() {
@@ -579,7 +819,8 @@ c++;if((c&1023)===0)await new Promise(r=>setTimeout(r,0))}}}})();\
 
         let expected_ip = self.compute_ip_hash(client_ip);
         let expected_ua = self.compute_ua_hash(user_agent);
-        let payload = format!("clearance:v1|{expiry}|{ip_part}|{ua_part}");
+        let payload =
+            format!("clearance:v1|{expiry}|{ip_part}|{ua_part}|{minted_diff}|{canon_host}");
         let expected_mac = self.hmac_bytes(payload.as_bytes());
 
         let mac_ok = expected_mac.ct_eq(&provided_mac);
@@ -603,7 +844,6 @@ c++;if((c&1023)===0)await new Promise(r=>setTimeout(r,0))}}}})();\
     }
 
     fn hmac_bytes(&self, message: &[u8]) -> [u8; 32] {
-        // `Hmac::<Sha256>::new_from_slice` accepts keys of ANY length and never fails.
         let Ok(mut mac) = HmacSha256::new_from_slice(self.secret.expose().as_bytes()) else {
             return [0_u8; 32];
         };
@@ -731,22 +971,6 @@ const fn form_hex(b: u8) -> Option<u8> {
     }
 }
 
-fn extract_cookie_value<'a>(cookie_header: &'a str, target_name: &str) -> Option<&'a str> {
-    for part in cookie_header.split(';') {
-        let trimmed = part.trim();
-        let Some((name, val)) = trimmed.split_once('=') else {
-            continue;
-        };
-        if name.trim() == target_name {
-            let clean = val.trim().trim_matches('"');
-            if !clean.is_empty() {
-                return Some(clean);
-            }
-        }
-    }
-    None
-}
-
 fn html_escape_attr(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
@@ -760,18 +984,4 @@ fn html_escape_attr(s: &str) -> String {
         }
     }
     out
-}
-
-fn derive_ephemeral_secret() -> String {
-    let rs = RandomState::new();
-    let h1 = rs.hash_one("nginora-waf-ephemeral-hmac-1");
-    let h2 = rs.hash_one("nginora-waf-ephemeral-hmac-2");
-    let now_ns = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos());
-    let mut sha = Sha256::new();
-    sha.update(h1.to_le_bytes());
-    sha.update(h2.to_le_bytes());
-    sha.update(now_ns.to_le_bytes());
-    hex::encode(sha.finalize())
 }

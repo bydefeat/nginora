@@ -28,6 +28,36 @@ pub const fn canonical_ip(ip: IpAddr) -> IpAddr {
     }
 }
 
+/// Canonicalizes an [`IpAddr`] for rate-limiting and connection-limiting buckets (`NGN-SEC-028`):
+/// - IPv4 and IPv4-mapped IPv6 (`::ffff:a.b.c.d`) map to their exact `/32` IPv4 string.
+/// - Native IPv6 addresses are masked to their `/64` routing prefix (`xxxx:xxxx:xxxx:xxxx::/64`)
+///   so an attacker rotating through $2^{64}$ addresses in a single `/64` allocation cannot evade
+///   per-client `limit_req` or `limit_conn` quotas.
+#[must_use]
+pub fn canonical_rate_limit_ip_key(ip: IpAddr) -> String {
+    match canonical_ip(ip) {
+        IpAddr::V4(v4) => v4.to_string(),
+        IpAddr::V6(v6) => {
+            let masked = u128::from(v6) & 0xffff_ffff_ffff_ffff_0000_0000_0000_0000;
+            let prefix_addr = Ipv6Addr::from(masked);
+            format!("{prefix_addr}/64")
+        }
+    }
+}
+
+/// Normalizes a raw rate/connection-limit key string: if `key` parses as an [`IpAddr`], applies
+/// [`canonical_rate_limit_ip_key`] (`::ffff:` canonicalization + IPv6 `/64` subnet masking);
+/// otherwise returns `Cow::Borrowed(key)` with zero allocation.
+#[must_use]
+pub fn normalize_rate_limit_key(key: &str) -> std::borrow::Cow<'_, str> {
+    if key.contains(':')
+        && let Ok(ip) = key.parse::<IpAddr>()
+    {
+        return std::borrow::Cow::Owned(canonical_rate_limit_ip_key(ip));
+    }
+    std::borrow::Cow::Borrowed(key)
+}
+
 /// Canonicalizes an [`IpNet`] so IPv4-mapped IPv6 networks (`::ffff:a.b.c.0/120`) map cleanly to
 /// IPv4 networks (`a.b.c.0/24`).
 #[must_use]
@@ -377,9 +407,28 @@ impl RealIpResolver {
         })
     }
 
-    /// Returns the configured header name when using header extraction, or `None` for `proxy_protocol`.
+    /// Returns the configured HTTP header name (defaulting to `"X-Real-IP"`), so Data Plane
+    /// callers never diverge on default header selection (`NGN-SEC-020`).
+    ///
+    /// Check [`Self::uses_proxy_protocol`] first when `real_ip_header proxy_protocol;` is active.
     #[must_use]
-    pub fn expected_header_name(&self) -> Option<&str> {
+    pub fn expected_header_name(&self) -> &str {
+        match &self.source {
+            RealIpSource::ProxyProtocol => "X-Real-IP",
+            RealIpSource::Header(name) => name.as_str(),
+        }
+    }
+
+    /// Returns `true` when `real_ip_header proxy_protocol;` is configured.
+    #[must_use]
+    pub const fn uses_proxy_protocol(&self) -> bool {
+        matches!(self.source, RealIpSource::ProxyProtocol)
+    }
+
+    /// Returns `Some(header_name)` when extracting from an HTTP header, or `None` when using
+    /// `proxy_protocol`.
+    #[must_use]
+    pub fn header_source(&self) -> Option<&str> {
         match &self.source {
             RealIpSource::ProxyProtocol => None,
             RealIpSource::Header(name) => Some(name.as_str()),
@@ -395,7 +444,7 @@ impl RealIpResolver {
         self.trusted_proxies.contains_ip(ip)
     }
 
-    /// Resolves the authoritative client [`IpAddr`] for rate limiting, ACLs, and `$remote_addr`.
+    /// Resolves the authoritative client [`IpAddr`] from a single header value (`NGN-SEC-020`).
     #[must_use]
     pub fn resolve(
         &self,
@@ -403,6 +452,24 @@ impl RealIpResolver {
         is_unix_peer: bool,
         proxy_protocol_ip: Option<IpAddr>,
         header_value: Option<&str>,
+    ) -> IpAddr {
+        match header_value {
+            Some(val) => self.resolve_multi(peer_ip, is_unix_peer, proxy_protocol_ip, &[val]),
+            None => self.resolve_multi(peer_ip, is_unix_peer, proxy_protocol_ip, &[]),
+        }
+    }
+
+    /// Resolves the authoritative client [`IpAddr`] across **all** occurrences of the configured
+    /// `real_ip_header` in wire declaration order, traversing header lines from **last to first**
+    /// and tokens from **right to left**, halting immediately (`break`) on the first unparseable
+    /// token (`NGN-SEC-020` anti-spoofing parity with `ngx_http_realip_module`).
+    #[must_use]
+    pub fn resolve_multi(
+        &self,
+        peer_ip: IpAddr,
+        is_unix_peer: bool,
+        proxy_protocol_ip: Option<IpAddr>,
+        header_values_in_order: &[&str],
     ) -> IpAddr {
         let peer_ip = canonical_ip(peer_ip);
         if self.trusted_proxies.is_empty() && !self.trust_unix_domain {
@@ -415,38 +482,45 @@ impl RealIpResolver {
         match &self.source {
             RealIpSource::ProxyProtocol => proxy_protocol_ip.map_or(peer_ip, canonical_ip),
             RealIpSource::Header(_) => {
-                let Some(raw) = header_value else {
+                if header_values_in_order.is_empty() {
                     return peer_ip;
-                };
-                self.resolve_from_header_chain(raw, peer_ip)
+                }
+                self.resolve_from_header_slice(header_values_in_order, peer_ip)
             }
         }
     }
 
-    fn resolve_from_header_chain(&self, raw_header: &str, fallback_peer: IpAddr) -> IpAddr {
-        // Walk from right to left across comma-separated tokens without allocating a Vec.
-        let mut rightmost_valid: Option<IpAddr> = None;
-        let mut leftmost_valid: Option<IpAddr> = None;
+    fn resolve_from_header_slice(
+        &self,
+        headers_in_order: &[&str],
+        fallback_peer: IpAddr,
+    ) -> IpAddr {
+        // Walk header lines in reverse order (rightmost / proxy-appended header first), and within
+        // each header walk comma-separated tokens from right to left. Halt immediately (`break`) on
+        // the first malformed/empty token so an attacker sending `"1.2.3.4, unknown"` can NEVER
+        // trick the resolver into skipping `"unknown"` and trusting `"1.2.3.4"`.
+        let mut last_accepted_trusted: Option<IpAddr> = None;
 
-        for part in raw_header.rsplit(',') {
-            let Some(candidate) = parse_forwarded_addr_token(part) else {
-                continue;
-            };
-            let candidate = canonical_ip(candidate);
-            if rightmost_valid.is_none() {
-                rightmost_valid = Some(candidate);
+        'outer: for &raw_header in headers_in_order.iter().rev() {
+            for part in raw_header.rsplit(',') {
+                let Some(candidate) = parse_forwarded_addr_token(part) else {
+                    break 'outer;
+                };
+                let candidate = canonical_ip(candidate);
                 if !self.recursive {
                     return candidate;
                 }
-            }
-            leftmost_valid = Some(candidate);
-            if self.recursive && !self.trusted_proxies.contains_ip(candidate) {
-                return candidate;
+                if !self.trusted_proxies.contains_ip(candidate) {
+                    return candidate;
+                }
+                last_accepted_trusted = Some(candidate);
             }
         }
 
-        // In Nginx `real_ip_recursive on`: if all hops in the header are trusted, return the leftmost.
-        leftmost_valid.or(rightmost_valid).unwrap_or(fallback_peer)
+        // If every valid token encountered before halting/exhaustion was a trusted proxy, return
+        // the furthest-left valid trusted hop (or `fallback_peer` if the rightmost token itself
+        // was malformed).
+        last_accepted_trusted.unwrap_or(fallback_peer)
     }
 }
 

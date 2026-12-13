@@ -519,6 +519,7 @@ fn owasp_crs_sqli_xss_lfi_rce_scanner_paranoia_and_exclusions() -> TestResult {
 fn mime_method_body_gate_and_zip_bomb_guard() {
     let mut cfg = WafConfig {
         mode: WafMode::Block,
+        mode_explicit: true,
         ruleset: WafRuleset::CrsCore,
         anomaly_threshold: 5,
         inspect_body_limit: SizeBytes(1024),
@@ -528,15 +529,16 @@ fn mime_method_body_gate_and_zip_bomb_guard() {
         js_challenge: None,
     };
 
-    // GET & binary uploads MUST bypass early body buffering for zero-copy streaming!
+    // Bodyless GET (no Content-Length / no TE) & binary media uploads bypass early body buffering!
     assert_eq!(
-        inspect_body_gate(&cfg, "GET", Some("application/json"), None, Some(100)),
+        inspect_body_gate(&cfg, "GET", Some("application/json"), None, None),
         BodyGateDecision::SkipZeroCopy
     );
     assert_eq!(
         inspect_body_gate(&cfg, "POST", Some("image/webp"), None, Some(500)),
         BodyGateDecision::SkipZeroCopy
     );
+    // Multipart form-data IS now inspected up to `buffer_limit` (`NGN-SEC-009`).
     assert_eq!(
         inspect_body_gate(
             &cfg,
@@ -545,7 +547,11 @@ fn mime_method_body_gate_and_zip_bomb_guard() {
             None,
             Some(500)
         ),
-        BodyGateDecision::SkipZeroCopy
+        BodyGateDecision::InspectPlaintext {
+            buffer_limit: 1024,
+            known_truncated: false,
+            on_body_limit: OnBodyLimit::InspectPrefix,
+        }
     );
 
     // JSON POST within limit -> InspectPlaintext
@@ -560,6 +566,7 @@ fn mime_method_body_gate_and_zip_bomb_guard() {
         BodyGateDecision::InspectPlaintext {
             buffer_limit: 1024,
             known_truncated: false,
+            on_body_limit: OnBodyLimit::InspectPrefix,
         }
     );
 
@@ -569,6 +576,7 @@ fn mime_method_body_gate_and_zip_bomb_guard() {
         BodyGateDecision::InspectPlaintext {
             buffer_limit: 1024,
             known_truncated: true,
+            on_body_limit: OnBodyLimit::InspectPrefix,
         }
     );
     cfg.on_body_limit = OnBodyLimit::Reject413;
@@ -865,9 +873,10 @@ fn two_stage_waf_engine_pipeline_and_tier1_reload_zone_preservation() -> TestRes
         "challenge_token={}&solution_nonce={sol}&return_to=%2Fapp",
         page.challenge_token
     );
-    let cookie_val = match engine2.verify_challenge_callback(
+    let cookie_val = match engine2.verify_challenge_callback_for_host(
         app_pol,
         browser_ip,
+        Some("example.com"),
         Some("Mozilla/5.0"),
         form_body.as_bytes(),
         true,

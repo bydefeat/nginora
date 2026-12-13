@@ -1,11 +1,14 @@
 //! OWASP CRS-compatible linear-time detection engine (`AhoCorasick` SIMD pre-filter + guaranteed
-//! $O(n)$ Rust `regex::Regex`), single-pass zero-copy-fast-path payload normalizer, anomaly
-//! scoring across Paranoia Levels 1–4, and MIME/method pre-upstream body inspection gate.
+//! $O(n)$ Rust `regex::Regex`), single-pass zero-copy-fast-path payload normalizer, JSON/HTML5
+//! escape decoders, anomaly scoring across Paranoia Levels 1–4, MIME/method pre-upstream body
+//! inspection gate, and streaming multi-codec bounded decompressor (`gzip`, `deflate`, `br`, `zstd`).
 
 use std::borrow::Cow;
+use std::io::{self, Read};
 
 use ahash::AHashSet;
 use aho_corasick::{AhoCorasick, MatchKind};
+use flate2::read::{DeflateDecoder, MultiGzDecoder, ZlibDecoder};
 use nginora_config::{OnBodyLimit, WafConfig, WafMode, WafRuleset};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -17,6 +20,11 @@ pub const MAX_INSPECT_BODY_LIMIT_BYTES: usize = 1024 * 1024;
 
 /// Maximum permitted decompression expansion ratio (`10:1`) to prevent zip-bomb DoS.
 pub const MAX_DECOMPRESSION_RATIO: usize = 10;
+
+/// Maximum inline SQL comment span (`/* ... */`) eligible for comment collapsing (`NGN-SEC-010`,
+/// `NGN-SEC-026`). Longer spans or spans crossing parameter/tag/quote delimiters are preserved
+/// verbatim so comments can never erase payloads across fields.
+const MAX_SQL_COMMENT_SCAN: usize = 64;
 
 // ============================================================================
 // Severity, Categories, Targets & Rule Definitions
@@ -78,13 +86,13 @@ impl RuleTargets {
     pub const URI: Self = Self(1 << 0);
     /// Raw query string (`$args`).
     pub const QUERY: Self = Self(1 << 1);
-    /// Request header values (excluding `Cookie` and `User-Agent` which have dedicated bits too).
+    /// Request header names and values.
     pub const HEADERS: Self = Self(1 << 2);
     /// `User-Agent` header.
     pub const USER_AGENT: Self = Self(1 << 3);
-    /// `Cookie` header.
+    /// `Cookie` header(s).
     pub const COOKIES: Self = Self(1 << 4);
-    /// Pre-upstream buffered text/JSON/form/XML request body.
+    /// Pre-upstream buffered text/JSON/form/XML/multipart request body.
     pub const BODY: Self = Self(1 << 5);
 
     /// URI + Query + Body + Cookies (primary user-controlled parameter surfaces).
@@ -148,7 +156,7 @@ pub struct RuleMatch {
     pub severity: CrsSeverity,
     /// Score added by this rule.
     pub score: u32,
-    /// Surface where the signature first matched (`"uri"`, `"query"`, `"body"`, etc.).
+    /// Surface where the signature first matched (`"uri"`, `"query"`, `"body"`, `"header_name"`, etc.).
     pub matched_surface: &'static str,
 }
 
@@ -165,9 +173,10 @@ pub struct RequestInspectionInput<'a> {
     pub host: Option<&'a str>,
     /// Optional `User-Agent` header value.
     pub user_agent: Option<&'a str>,
-    /// Optional raw `Cookie` header value.
+    /// Optional raw `Cookie` header value (use [`join_cookie_headers`] when multiple `Cookie`
+    /// headers arrive over HTTP/2).
     pub cookies: Option<&'a str>,
-    /// Additional `(header_name, header_value)` pairs to inspect.
+    /// Additional `(header_name, header_value)` pairs to inspect (both names and values are scanned).
     pub extra_headers: &'a [(&'a str, &'a str)],
     /// Optional `Content-Length` declared on the request.
     pub content_length: Option<u64>,
@@ -175,6 +184,31 @@ pub struct RequestInspectionInput<'a> {
     pub body: Option<&'a [u8]>,
     /// Whether `body` was truncated at `inspect_body_limit`.
     pub body_truncated: bool,
+}
+
+/// Joins multiple HTTP `Cookie` header values (common in HTTP/2 per RFC 9113 §8.2.3) with `"; "`
+/// so CRS inspection and clearance verification inspect every cookie (`NGN-SEC-044`).
+#[must_use]
+pub fn join_cookie_headers<'a, I>(headers: I) -> Option<String>
+where
+    I: IntoIterator<Item = &'a str>,
+{
+    let mut joined = String::new();
+    for raw in headers {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if !joined.is_empty() {
+            joined.push_str("; ");
+        }
+        joined.push_str(trimmed);
+    }
+    if joined.is_empty() {
+        None
+    } else {
+        Some(joined)
+    }
 }
 
 /// Complete anomaly evaluation trace produced by [`CrsRuleSet::evaluate`].
@@ -254,7 +288,6 @@ impl CrsRuleSet {
 
         let mut rule_catalog: Vec<(u32, RuleCategory, CrsSeverity)> = Vec::new();
 
-        // Register structural protocol rules first in `rule_catalog` so they also get dense hit IDs.
         let mut reg_proto = |id: u32, req_pl: u8, sev: CrsSeverity| -> Option<usize> {
             if pl >= req_pl && !excluded.contains(&id) {
                 let idx = rule_catalog.len();
@@ -311,10 +344,10 @@ impl CrsRuleSet {
             for raw_anchor in &spec.anchors {
                 let lower = raw_anchor.to_ascii_lowercase();
                 if let Some(existing_pos) = unique_anchors.iter().position(|a| a == &lower) {
-                    if let Some(bucket) = anchor_to_rules.get_mut(existing_pos) {
-                        if !bucket.contains(&rule_vec_idx) {
-                            bucket.push(rule_vec_idx);
-                        }
+                    if let Some(bucket) = anchor_to_rules.get_mut(existing_pos)
+                        && !bucket.contains(&rule_vec_idx)
+                    {
+                        bucket.push(rule_vec_idx);
                     }
                 } else {
                     unique_anchors.push(lower);
@@ -359,49 +392,87 @@ impl CrsRuleSet {
         // 1. Structural O(1) / single-scan HTTP Protocol Enforcement (`920xxx`)
         self.check_protocol_rules(req, &mut state.matches, &mut state.total_score);
 
-        // 2. Inspect each active surface through single-pass normalizer -> Aho-Corasick -> Regex.
+        // 2. Inspect each active surface through single-pass normalizer -> Aho-Corasick -> Regex,
+        //    plus dual-view raw-comment scan when `/*` is present (`NGN-SEC-010`).
         self.scan_surface(req.uri, RuleTargets::URI, "uri", false, &mut state);
 
-        if let Some(q) = req.query {
-            if !q.is_empty() {
-                self.scan_surface(q, RuleTargets::QUERY, "query", true, &mut state);
+        if let Some(q) = req.query
+            && !q.is_empty()
+        {
+            self.scan_surface(q, RuleTargets::QUERY, "query", true, &mut state);
+        }
+
+        if let Some(ua) = req.user_agent
+            && !ua.is_empty()
+        {
+            self.scan_surface(
+                ua,
+                RuleTargets::USER_AGENT.union(RuleTargets::HEADERS),
+                "user_agent",
+                false,
+                &mut state,
+            );
+        }
+
+        if let Some(cookies) = req.cookies
+            && !cookies.is_empty()
+        {
+            self.scan_surface(cookies, RuleTargets::COOKIES, "cookies", false, &mut state);
+        }
+
+        if let Some(host) = req.host
+            && !host.is_empty()
+        {
+            self.scan_surface(host, RuleTargets::HEADERS, "host", false, &mut state);
+        }
+
+        // Inspect BOTH header names (`NGN-SEC-044`, e.g. `Acunetix-Product`, `X-Scanner`) and
+        // header values, including any extra HTTP/2 `Cookie` header lines.
+        for &(name, val) in req.extra_headers {
+            if !name.is_empty() {
+                self.scan_surface(name, RuleTargets::HEADERS, "header_name", false, &mut state);
+            }
+            if !val.is_empty() {
+                let target = if name.eq_ignore_ascii_case("cookie") {
+                    RuleTargets::COOKIES.union(RuleTargets::HEADERS)
+                } else {
+                    RuleTargets::HEADERS
+                };
+                self.scan_surface(val, target, "header", false, &mut state);
             }
         }
 
-        if let Some(ua) = req.user_agent {
-            if !ua.is_empty() {
+        if let Some(body_bytes) = req.body
+            && !body_bytes.is_empty()
+        {
+            let body_cow = String::from_utf8_lossy(body_bytes);
+            if looks_like_json_body(body_bytes) {
+                // JSON body (`NGN-SEC-044`): decode `\uXXXX` and `\/` escapes, and do NOT turn `+`
+                // into space (`plus_as_space = false`).
+                let json_decoded = decode_json_escapes(&body_cow);
                 self.scan_surface(
-                    ua,
-                    RuleTargets::USER_AGENT.union(RuleTargets::HEADERS),
-                    "user_agent",
+                    json_decoded.as_ref(),
+                    RuleTargets::BODY,
+                    "body",
                     false,
                     &mut state,
                 );
-            }
-        }
-
-        if let Some(cookies) = req.cookies {
-            if !cookies.is_empty() {
-                self.scan_surface(cookies, RuleTargets::COOKIES, "cookies", false, &mut state);
-            }
-        }
-
-        if let Some(host) = req.host {
-            if !host.is_empty() {
-                self.scan_surface(host, RuleTargets::HEADERS, "host", false, &mut state);
-            }
-        }
-
-        for &(_name, val) in req.extra_headers {
-            if !val.is_empty() {
-                self.scan_surface(val, RuleTargets::HEADERS, "header", false, &mut state);
-            }
-        }
-
-        if let Some(body_bytes) = req.body {
-            if !body_bytes.is_empty() {
-                let body_cow = String::from_utf8_lossy(body_bytes);
+            } else {
+                // Form-urlencoded / multipart / XML / text body: apply `plus_as_space = true`,
+                // and if JSON-style `\u` or `\/` escapes appear (e.g. JSON part inside multipart
+                // or missing Content-Type), scan decoded escapes as well.
                 self.scan_surface(&body_cow, RuleTargets::BODY, "body", true, &mut state);
+                if body_cow.contains("\\u") || body_cow.contains("\\U") || body_cow.contains("\\/")
+                {
+                    let json_decoded = decode_json_escapes(&body_cow);
+                    self.scan_surface(
+                        json_decoded.as_ref(),
+                        RuleTargets::BODY,
+                        "body",
+                        false,
+                        &mut state,
+                    );
+                }
             }
         }
 
@@ -420,24 +491,29 @@ impl CrsRuleSet {
         matches: &mut Vec<RuleMatch>,
         total_score: &mut u32,
     ) {
-        // 920100: Null byte (%00 or literal \0) in URI, query, headers, or text body
+        // 920100: Null byte (%00 or literal \0) in URI, query, Host, header names/values, cookies, or body
         if let Some(dense_idx) = self.protocol.rule_920100_idx {
             let null_in_uri = contains_null_byte_or_encoded(req.uri);
             let null_in_query = req.query.is_some_and(contains_null_byte_or_encoded);
+            let null_in_host = req.host.is_some_and(contains_null_byte_or_encoded);
             let null_in_ua = req.user_agent.is_some_and(contains_null_byte_or_encoded);
             let null_in_cookies = req.cookies.is_some_and(contains_null_byte_or_encoded);
-            let null_in_headers = req
-                .extra_headers
-                .iter()
-                .any(|&(_, v)| contains_null_byte_or_encoded(v));
+            let null_in_headers = req.extra_headers.iter().any(|&(k, v)| {
+                contains_null_byte_or_encoded(k) || contains_null_byte_or_encoded(v)
+            });
             let null_in_body = req.body.is_some_and(|b| {
-                b.contains(&0) || contains_ascii_case_insensitive_bytes(b, b"%00")
+                b.contains(&0)
+                    || contains_ascii_case_insensitive_bytes(b, b"%00")
+                    || contains_ascii_case_insensitive_bytes(b, b"%2500")
+                    || contains_ascii_case_insensitive_bytes(b, b"\\u0000")
             });
 
             let surface = if null_in_uri {
                 Some("uri")
             } else if null_in_query {
                 Some("query")
+            } else if null_in_host {
+                Some("host")
             } else if null_in_ua || null_in_headers {
                 Some("header")
             } else if null_in_cookies {
@@ -499,11 +575,12 @@ impl CrsRuleSet {
             }
         }
 
-        // 920270: Disallowed ASCII control characters in URI or Query (Paranoia Level 3+)
+        // 920270: Disallowed ASCII control characters in URI, Query, or Host (Paranoia Level 3+)
         if let Some(dense_idx) = self.protocol.rule_920270_idx {
             let bad_uri = has_disallowed_control_chars(req.uri);
             let bad_query = req.query.is_some_and(has_disallowed_control_chars);
-            if bad_uri || bad_query {
+            let bad_host = req.host.is_some_and(has_disallowed_control_chars);
+            if bad_uri || bad_query || bad_host {
                 let score = CrsSeverity::Warning.score();
                 *total_score = total_score.saturating_add(score);
                 matches.push(RuleMatch {
@@ -512,27 +589,33 @@ impl CrsRuleSet {
                     category: RuleCategory::Protocol,
                     severity: CrsSeverity::Warning,
                     score,
-                    matched_surface: if bad_uri { "uri" } else { "query" },
+                    matched_surface: if bad_uri {
+                        "uri"
+                    } else if bad_query {
+                        "query"
+                    } else {
+                        "host"
+                    },
                 });
             }
         }
 
         // 920350: Host header is a raw numeric IPv4/IPv6 address (Paranoia Level 3+)
-        if let Some(dense_idx) = self.protocol.rule_920350_idx {
-            if let Some(host) = req.host {
-                let host_no_port = strip_host_port(host.trim());
-                if !host_no_port.is_empty() && host_no_port.parse::<std::net::IpAddr>().is_ok() {
-                    let score = CrsSeverity::Notice.score();
-                    *total_score = total_score.saturating_add(score);
-                    matches.push(RuleMatch {
-                        rule_id: 920_350,
-                        dense_index: dense_idx,
-                        category: RuleCategory::Protocol,
-                        severity: CrsSeverity::Notice,
-                        score,
-                        matched_surface: "host",
-                    });
-                }
+        if let Some(dense_idx) = self.protocol.rule_920350_idx
+            && let Some(host) = req.host
+        {
+            let host_no_port = strip_host_port(host.trim());
+            if !host_no_port.is_empty() && host_no_port.parse::<std::net::IpAddr>().is_ok() {
+                let score = CrsSeverity::Notice.score();
+                *total_score = total_score.saturating_add(score);
+                matches.push(RuleMatch {
+                    rule_id: 920_350,
+                    dense_index: dense_idx,
+                    category: RuleCategory::Protocol,
+                    severity: CrsSeverity::Notice,
+                    score,
+                    matched_surface: "host",
+                });
             }
         }
     }
@@ -547,9 +630,32 @@ impl CrsRuleSet {
         state: &mut ScanState,
     ) {
         let normalized = normalize_payload(raw, plus_as_space);
+        self.scan_normalized_view(normalized.as_ref(), surface_target, surface_name, state);
 
-        // SIMD Aho-Corasick overlapping scan: 99%+ of benign inputs find 0 matches in < 5us!
-        for mat in self.ac.find_overlapping_iter(normalized.as_ref()) {
+        // Dual-view scan (`NGN-SEC-010`): if the decoded payload contained `/*`, also scan a
+        // comment-preserving normalized view so non-SQL payloads placed inside short `/* ... */`
+        // spans can never be hidden by SQL comment stripping.
+        if raw.contains("/*")
+            || raw.contains("%2f%2a")
+            || raw.contains("%2F%2A")
+            || raw.contains("%252f")
+        {
+            let raw_view = normalize_payload_internal(raw, plus_as_space, false);
+            if raw_view.as_ref() != normalized.as_ref() {
+                self.scan_normalized_view(raw_view.as_ref(), surface_target, surface_name, state);
+            }
+        }
+    }
+
+    #[inline]
+    fn scan_normalized_view(
+        &self,
+        view: &str,
+        surface_target: RuleTargets,
+        surface_name: &'static str,
+        state: &mut ScanState,
+    ) {
+        for mat in self.ac.find_overlapping_iter(view) {
             let pat_id = mat.pattern().as_usize();
             let Some(candidate_indices) = self.anchor_to_rules.get(pat_id) else {
                 continue;
@@ -568,7 +674,7 @@ impl CrsRuleSet {
                 if !rule.targets.intersects(surface_target) {
                     continue;
                 }
-                if rule.regex.is_match(normalized.as_ref()) {
+                if rule.regex.is_match(view) {
                     mark_rule_matched(
                         rule_idx,
                         &mut state.matched_mask_lo,
@@ -621,22 +727,32 @@ fn mark_rule_matched(rule_idx: usize, mask_lo: &mut u128, overflow: &mut Option<
 }
 
 // ============================================================================
-// Single-Pass / Zero-Copy-Fast-Path Anti-Evasion Normalizer
+// Linear-Time $O(n)$ Anti-Evasion Normalizer (`NGN-SEC-010`, `026`, `044`)
 // ============================================================================
 
-/// Normalizes untrusted input for WAF inspection:
+/// Normalizes untrusted input for WAF inspection in guaranteed linear $O(n)$ time:
 /// - Zero-copy borrowed fast path when input is already clean lowercase ASCII with no encodings.
 /// - Up to 2 passes of URL percent-decoding (`%XX`, `%u00XX`, and `+` -> space in query/form).
-/// - HTML character entity decoding (`&lt;`, `&gt;`, `&quot;`, `&apos;`, `&amp;`, `&#60;`, `&#x3c;`).
-/// - SQL inline comment de-obfuscation (`UN/**/ION` -> `union`, `/*comment*/` -> space).
+/// - HTML5 named & zero-padded/semicolon-optional numeric character entity decoding.
+/// - MySQL conditional comment unwrapping (`/*!50000UNION*/` -> ` union `) so inner SQL executes
+///   through CRS rules (`NGN-SEC-010`).
+/// - Strictly bounded (`<= 64` bytes, non-delimiter-crossing) single-cursor $O(n)$ SQL inline
+///   comment collapsing (`UN/**/ION` -> `union`, `/*comment*/` -> space) (`NGN-SEC-010`, `026`).
 /// - Whitespace collapsing and ASCII lowercasing.
 #[must_use]
 pub fn normalize_payload(input: &str, plus_as_space: bool) -> Cow<'_, str> {
+    normalize_payload_internal(input, plus_as_space, true)
+}
+
+fn normalize_payload_internal(
+    input: &str,
+    plus_as_space: bool,
+    strip_sql_comments: bool,
+) -> Cow<'_, str> {
     if is_already_normalized(input, plus_as_space) {
         return Cow::Borrowed(input);
     }
 
-    // Pass 1 & 2 URL decoding (catches double URL encoding such as `%252e%252e%252f` or `%2527`).
     let pass1 = url_decode_once(input, plus_as_space);
     let pass2 = if pass1.contains('%') {
         Cow::Owned(url_decode_once(&pass1, false).into_owned())
@@ -644,46 +760,104 @@ pub fn normalize_payload(input: &str, plus_as_space: bool) -> Cow<'_, str> {
         pass1
     };
 
-    // Pass 3: HTML entity decode if `&` is present.
     let html_decoded = if pass2.contains('&') {
         Cow::Owned(decode_html_entities(&pass2))
     } else {
         pass2
     };
 
-    // Pass 4: Lowercase, SQL inline comment de-obfuscation, and whitespace collapse.
     let bytes = html_decoded.as_bytes();
     let len = bytes.len();
     let mut out = String::with_capacity(len);
     let mut i: usize = 0;
     let mut prev_was_space = false;
 
+    // Monotonic forward-only cursor for `*/` searches guarantees strictly O(n) total work
+    // across the entire payload even on 64 KiB of repeated unclosed `/*/*/*...` (NGN-SEC-026)!
+    let mut searched_up_to: usize = 0;
+    let mut cached_close_pos: Option<usize> = None;
+    let mut no_more_comment_close = false;
+    let mut unwrapped_mysql_depth: u32 = 0;
+
     while i < len {
         let Some(&b) = bytes.get(i) else {
             break;
         };
 
-        // Detect SQL block comments `/* ... */`
-        if b == b'/' && bytes.get(i.saturating_add(1)) == Some(&b'*') {
-            // Find closing `*/` within a bounded window
-            if let Some(close_rel) = find_subslice(bytes, i.saturating_add(2), b"*/") {
-                let comment_len = close_rel;
-                let after_close = i
-                    .saturating_add(2)
-                    .saturating_add(close_rel)
-                    .saturating_add(2);
-                let prev_alpha = out.as_bytes().last().is_some_and(u8::is_ascii_alphabetic);
-                let next_alpha = bytes.get(after_close).is_some_and(u8::is_ascii_alphabetic);
-
-                if comment_len == 0 && prev_alpha && next_alpha {
-                    // `UN/**/ION` -> splice directly into `union`!
-                } else if !prev_was_space && !out.is_empty() {
+        if strip_sql_comments && b == b'/' && bytes.get(i.saturating_add(1)) == Some(&b'*') {
+            // 1. MySQL / MariaDB executable conditional comment `/*! ... */` or `/*!50000 ... */`:
+            //    NEVER erase inner SQL — unwrap opening `/*!` + up to 5 version digits!
+            if bytes.get(i.saturating_add(2)) == Some(&b'!') {
+                let mut cursor = i.saturating_add(3);
+                let mut digits: u8 = 0;
+                while digits < 5 && bytes.get(cursor).is_some_and(u8::is_ascii_digit) {
+                    cursor = cursor.saturating_add(1);
+                    digits = digits.saturating_add(1);
+                }
+                if !prev_was_space && !out.is_empty() {
                     out.push(' ');
                     prev_was_space = true;
                 }
-                i = after_close;
+                unwrapped_mysql_depth = unwrapped_mysql_depth.saturating_add(1);
+                i = cursor;
                 continue;
             }
+
+            // 2. Bounded (`<= 64` bytes, non-delimiter) SQL block comment `/* ... */`
+            if !no_more_comment_close {
+                let c_start = i.saturating_add(2);
+                if cached_close_pos.is_none_or(|pos| pos < c_start) {
+                    let scan_from = searched_up_to.max(c_start);
+                    match find_next_comment_close_from(bytes, scan_from) {
+                        Some(abs_pos) => {
+                            cached_close_pos = Some(abs_pos);
+                            searched_up_to = abs_pos.saturating_add(2);
+                        }
+                        None => {
+                            cached_close_pos = None;
+                            searched_up_to = len;
+                            no_more_comment_close = true;
+                        }
+                    }
+                }
+
+                if let Some(close_pos) = cached_close_pos {
+                    let comment_len = close_pos.saturating_sub(c_start);
+                    let comment_body = bytes.get(c_start..close_pos).unwrap_or(&[]);
+                    if comment_len <= MAX_SQL_COMMENT_SCAN
+                        && !comment_body.iter().copied().any(is_comment_span_breaker)
+                    {
+                        let after_close = close_pos.saturating_add(2);
+                        let prev_alpha = out.as_bytes().last().is_some_and(u8::is_ascii_alphabetic);
+                        let next_alpha =
+                            bytes.get(after_close).is_some_and(u8::is_ascii_alphabetic);
+
+                        if comment_len == 0 && prev_alpha && next_alpha {
+                            // `UN/**/ION` -> splice directly into `union`
+                        } else if !prev_was_space && !out.is_empty() {
+                            out.push(' ');
+                            prev_was_space = true;
+                        }
+                        i = after_close;
+                        continue;
+                    }
+                }
+            }
+        }
+
+        // Unwrap matching `*/` closing delimiter from `/*! ... */` into whitespace.
+        if strip_sql_comments
+            && unwrapped_mysql_depth > 0
+            && b == b'*'
+            && bytes.get(i.saturating_add(1)) == Some(&b'/')
+        {
+            unwrapped_mysql_depth = unwrapped_mysql_depth.saturating_sub(1);
+            if !prev_was_space && !out.is_empty() {
+                out.push(' ');
+                prev_was_space = true;
+            }
+            i = i.saturating_add(2);
+            continue;
         }
 
         if matches!(b, b' ' | b'\t' | b'\r' | b'\n' | 0x0b | 0x0c) {
@@ -700,15 +874,14 @@ pub fn normalize_payload(input: &str, plus_as_space: bool) -> Cow<'_, str> {
             out.push(char::from(b.to_ascii_lowercase()));
             i = i.saturating_add(1);
         } else {
-            // Preserve valid multi-byte UTF-8 characters cleanly.
-            if let Some(rest) = html_decoded.get(i..) {
-                if let Some(ch) = rest.chars().next() {
-                    for lower_ch in ch.to_lowercase() {
-                        out.push(lower_ch);
-                    }
-                    i = i.saturating_add(ch.len_utf8());
-                    continue;
+            if let Some(rest) = html_decoded.get(i..)
+                && let Some(ch) = rest.chars().next()
+            {
+                for lower_ch in ch.to_lowercase() {
+                    out.push(lower_ch);
                 }
+                i = i.saturating_add(ch.len_utf8());
+                continue;
             }
             i = i.saturating_add(1);
         }
@@ -718,10 +891,35 @@ pub fn normalize_payload(input: &str, plus_as_space: bool) -> Cow<'_, str> {
 }
 
 #[inline]
+const fn is_comment_span_breaker(b: u8) -> bool {
+    matches!(
+        b,
+        b'&' | b'=' | b'\'' | b'"' | b'\n' | b'\r' | b'<' | b'>' | b';' | b'{' | b'}'
+    )
+}
+
+#[inline]
+fn find_next_comment_close_from(haystack: &[u8], start: usize) -> Option<usize> {
+    if haystack.len() < 2 || start > haystack.len().saturating_sub(2) {
+        return None;
+    }
+    let max_pos = haystack.len().saturating_sub(2);
+    let mut pos = start;
+    while pos <= max_pos {
+        if haystack.get(pos) == Some(&b'*') && haystack.get(pos.saturating_add(1)) == Some(&b'/') {
+            return Some(pos);
+        }
+        pos = pos.saturating_add(1);
+    }
+    None
+}
+
+#[inline]
 fn is_already_normalized(s: &str, plus_as_space: bool) -> bool {
     let bytes = s.as_bytes();
     let mut prev_space = false;
     let mut prev_slash = false;
+    let mut prev_star = false;
     for &b in bytes {
         if b.is_ascii_uppercase()
             || b == b'%'
@@ -731,7 +929,7 @@ fn is_already_normalized(s: &str, plus_as_space: bool) -> bool {
         {
             return false;
         }
-        if prev_slash && b == b'*' {
+        if (prev_slash && b == b'*') || (prev_star && b == b'/') {
             return false;
         }
         if b == b' ' {
@@ -743,8 +941,128 @@ fn is_already_normalized(s: &str, plus_as_space: bool) -> bool {
             prev_space = false;
         }
         prev_slash = b == b'/';
+        prev_star = b == b'*';
     }
     true
+}
+
+/// Decodes JSON string escapes (`\uXXXX` including UTF-16 surrogate pairs, `\/`, `\"`, `\\`,
+/// `\t`, `\n`, `\r`) in linear $O(n)$ time (`NGN-SEC-044`), returning `Cow::Borrowed` when no
+/// backslash is present.
+#[must_use]
+pub fn decode_json_escapes(input: &str) -> Cow<'_, str> {
+    if !input.contains('\\') {
+        return Cow::Borrowed(input);
+    }
+
+    let bytes = input.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len);
+    let mut i: usize = 0;
+
+    while i < len {
+        let Some(&b) = bytes.get(i) else {
+            break;
+        };
+        if b == b'\\'
+            && let Some(&esc) = bytes.get(i.saturating_add(1))
+        {
+            match esc {
+                b'/' => {
+                    out.push('/');
+                    i = i.saturating_add(2);
+                    continue;
+                }
+                b'"' => {
+                    out.push('"');
+                    i = i.saturating_add(2);
+                    continue;
+                }
+                b'\\' => {
+                    out.push('\\');
+                    i = i.saturating_add(2);
+                    continue;
+                }
+                b'n' => {
+                    out.push('\n');
+                    i = i.saturating_add(2);
+                    continue;
+                }
+                b'r' => {
+                    out.push('\r');
+                    i = i.saturating_add(2);
+                    continue;
+                }
+                b't' => {
+                    out.push('\t');
+                    i = i.saturating_add(2);
+                    continue;
+                }
+                b'b' | b'f' => {
+                    out.push(' ');
+                    i = i.saturating_add(2);
+                    continue;
+                }
+                b'u' | b'U' => {
+                    if let Some(u1) = parse_hex4(bytes, i.saturating_add(2)) {
+                        // Handle UTF-16 high/low surrogate pair `\uD800..=\uDBFF\uDC00..=\uDFFF`
+                        if (0xD800..=0xDBFF).contains(&u1)
+                            && bytes.get(i.saturating_add(6)) == Some(&b'\\')
+                            && bytes
+                                .get(i.saturating_add(7))
+                                .is_some_and(|&c| c == b'u' || c == b'U')
+                            && let Some(u2) = parse_hex4(bytes, i.saturating_add(8))
+                            && (0xDC00..=0xDFFF).contains(&u2)
+                        {
+                            let high = u32::from(u1 - 0xD800);
+                            let low = u32::from(u2 - 0xDC00);
+                            let cp = 0x1_0000 + ((high << 10) | low);
+                            if let Some(ch) = char::from_u32(cp) {
+                                out.push(ch);
+                                i = i.saturating_add(12);
+                                continue;
+                            }
+                        }
+                        if let Some(ch) = char::from_u32(u32::from(u1)) {
+                            out.push(ch);
+                            i = i.saturating_add(6);
+                            continue;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if let Some(rest) = input.get(i..)
+            && let Some(ch) = rest.chars().next()
+        {
+            out.push(ch);
+            i = i.saturating_add(ch.len_utf8());
+            continue;
+        }
+        i = i.saturating_add(1);
+    }
+
+    Cow::Owned(out)
+}
+
+#[inline]
+fn parse_hex4(bytes: &[u8], start: usize) -> Option<u16> {
+    let h0 = hex_val(*bytes.get(start)?)?;
+    let h1 = hex_val(*bytes.get(start.saturating_add(1))?)?;
+    let h2 = hex_val(*bytes.get(start.saturating_add(2))?)?;
+    let h3 = hex_val(*bytes.get(start.saturating_add(3))?)?;
+    Some((u16::from(h0) << 12) | (u16::from(h1) << 8) | (u16::from(h2) << 4) | u16::from(h3))
+}
+
+#[inline]
+fn looks_like_json_body(body: &[u8]) -> bool {
+    let first_non_ws = body
+        .iter()
+        .copied()
+        .find(|b| !matches!(b, b' ' | b'\t' | b'\r' | b'\n'));
+    matches!(first_non_ws, Some(b'{' | b'[' | b'"'))
 }
 
 fn url_decode_once(input: &str, plus_as_space: bool) -> Cow<'_, str> {
@@ -774,27 +1092,24 @@ fn url_decode_once(input: &str, plus_as_space: bool) -> Cow<'_, str> {
                 .is_some_and(|&c| c == b'u' || c == b'U')
                 && bytes.get(i.saturating_add(2)) == Some(&b'0')
                 && bytes.get(i.saturating_add(3)) == Some(&b'0')
-            {
-                if let (Some(&h1), Some(&h2)) = (
+                && let (Some(&h1), Some(&h2)) = (
                     bytes.get(i.saturating_add(4)),
                     bytes.get(i.saturating_add(5)),
-                ) {
-                    if let (Some(v1), Some(v2)) = (hex_val(h1), hex_val(h2)) {
-                        raw_out.push((v1 << 4) | v2);
-                        i = i.saturating_add(6);
-                        continue;
-                    }
-                }
+                )
+                && let (Some(v1), Some(v2)) = (hex_val(h1), hex_val(h2))
+            {
+                raw_out.push((v1 << 4) | v2);
+                i = i.saturating_add(6);
+                continue;
             }
             if let (Some(&h1), Some(&h2)) = (
                 bytes.get(i.saturating_add(1)),
                 bytes.get(i.saturating_add(2)),
-            ) {
-                if let (Some(v1), Some(v2)) = (hex_val(h1), hex_val(h2)) {
-                    raw_out.push((v1 << 4) | v2);
-                    i = i.saturating_add(3);
-                    continue;
-                }
+            ) && let (Some(v1), Some(v2)) = (hex_val(h1), hex_val(h2))
+            {
+                raw_out.push((v1 << 4) | v2);
+                i = i.saturating_add(3);
+                continue;
             }
         }
         raw_out.push(b);
@@ -817,67 +1132,125 @@ fn decode_html_entities(input: &str) -> String {
             break;
         };
         if b == b'&' {
-            if let Some(semi_rel) = find_byte_bounded(bytes, i.saturating_add(1), b';', 12) {
+            // 1. HTML5 numeric entities `&#0000060[;]` or `&#x00003c[;]` (with arbitrary leading
+            //    zeros up to 32 chars and optional trailing semicolon, `NGN-SEC-044`).
+            if bytes.get(i.saturating_add(1)) == Some(&b'#')
+                && let Some((decoded_ch, consumed_bytes)) =
+                    parse_html5_numeric_entity(bytes, i.saturating_add(2))
+            {
+                out.push(decoded_ch);
+                i = i.saturating_add(2).saturating_add(consumed_bytes);
+                continue;
+            }
+
+            // 2. Named HTML entities `&lt;`, `&gt;`, `&quot;`, `&lpar;`, etc.
+            if let Some(semi_rel) = find_byte_bounded(bytes, i.saturating_add(1), b';', 16) {
                 let ent_start = i.saturating_add(1);
                 let ent_end = ent_start.saturating_add(semi_rel);
-                if let Some(entity) = input.get(ent_start..ent_end) {
-                    if let Some(decoded_ch) = resolve_html_entity(entity) {
-                        out.push(decoded_ch);
-                        i = ent_end.saturating_add(1);
-                        continue;
-                    }
+                if let Some(entity) = input.get(ent_start..ent_end)
+                    && let Some(decoded_ch) = resolve_named_html_entity(entity)
+                {
+                    out.push(decoded_ch);
+                    i = ent_end.saturating_add(1);
+                    continue;
                 }
             }
         }
-        if let Some(rest) = input.get(i..) {
-            if let Some(ch) = rest.chars().next() {
-                out.push(ch);
-                i = i.saturating_add(ch.len_utf8());
-                continue;
-            }
+        if let Some(rest) = input.get(i..)
+            && let Some(ch) = rest.chars().next()
+        {
+            out.push(ch);
+            i = i.saturating_add(ch.len_utf8());
+            continue;
         }
         i = i.saturating_add(1);
     }
     out
 }
 
-fn resolve_html_entity(entity: &str) -> Option<char> {
-    if entity.eq_ignore_ascii_case("lt") {
-        return Some('<');
-    }
-    if entity.eq_ignore_ascii_case("gt") {
-        return Some('>');
-    }
-    if entity.eq_ignore_ascii_case("quot") {
-        return Some('"');
-    }
-    if entity.eq_ignore_ascii_case("apos") {
-        return Some('\'');
-    }
-    if entity.eq_ignore_ascii_case("amp") {
-        return Some('&');
-    }
-    if entity.eq_ignore_ascii_case("colon") {
-        return Some(':');
-    }
-    if entity.eq_ignore_ascii_case("tab") {
-        return Some(' ');
-    }
-    if entity.eq_ignore_ascii_case("newline") {
-        return Some(' ');
-    }
-    if let Some(num_part) = entity.strip_prefix('#') {
-        let code = if let Some(hex_str) = num_part
-            .strip_prefix('x')
-            .or_else(|| num_part.strip_prefix('X'))
-        {
-            u32::from_str_radix(hex_str, 16).ok()?
-        } else {
-            num_part.parse::<u32>().ok()?
+fn parse_html5_numeric_entity(bytes: &[u8], start: usize) -> Option<(char, usize)> {
+    let first = *bytes.get(start)?;
+    let (is_hex, digit_start) = if first == b'x' || first == b'X' {
+        (true, start.saturating_add(1))
+    } else {
+        (false, start)
+    };
+
+    let max_scan = 32_usize;
+    let mut cursor = digit_start;
+    let mut scanned = 0_usize;
+    let mut acc: u32 = 0;
+    let mut any_digit = false;
+
+    while scanned < max_scan {
+        let Some(&c) = bytes.get(cursor) else {
+            break;
         };
-        return char::from_u32(code);
+        let digit = if is_hex {
+            hex_val(c).map(u32::from)
+        } else if c.is_ascii_digit() {
+            Some(u32::from(c - b'0'))
+        } else {
+            None
+        };
+        let Some(d) = digit else {
+            break;
+        };
+        any_digit = true;
+        let radix: u32 = if is_hex { 16 } else { 10 };
+        acc = acc.saturating_mul(radix).saturating_add(d);
+        cursor = cursor.saturating_add(1);
+        scanned = scanned.saturating_add(1);
     }
-    None
+
+    if !any_digit {
+        return None;
+    }
+    if bytes.get(cursor) == Some(&b';') {
+        cursor = cursor.saturating_add(1);
+    }
+    let ch = char::from_u32(acc)?;
+    Some((ch, cursor.saturating_sub(start)))
+}
+
+fn resolve_named_html_entity(entity: &str) -> Option<char> {
+    if entity.eq_ignore_ascii_case("lt") {
+        Some('<')
+    } else if entity.eq_ignore_ascii_case("gt") {
+        Some('>')
+    } else if entity.eq_ignore_ascii_case("quot") {
+        Some('"')
+    } else if entity.eq_ignore_ascii_case("apos") {
+        Some('\'')
+    } else if entity.eq_ignore_ascii_case("amp") {
+        Some('&')
+    } else if entity.eq_ignore_ascii_case("colon") {
+        Some(':')
+    } else if entity.eq_ignore_ascii_case("tab") || entity.eq_ignore_ascii_case("newline") {
+        Some(' ')
+    } else if entity.eq_ignore_ascii_case("lpar") {
+        Some('(')
+    } else if entity.eq_ignore_ascii_case("rpar") {
+        Some(')')
+    } else if entity.eq_ignore_ascii_case("sol") {
+        Some('/')
+    } else if entity.eq_ignore_ascii_case("bsol") {
+        Some('\\')
+    } else if entity.eq_ignore_ascii_case("semi") {
+        Some(';')
+    } else if entity.eq_ignore_ascii_case("equals") {
+        Some('=')
+    } else if entity.eq_ignore_ascii_case("grave") {
+        Some('`')
+    } else if entity.eq_ignore_ascii_case("lcub") {
+        Some('{')
+    } else if entity.eq_ignore_ascii_case("rcub") {
+        Some('}')
+    } else if entity.eq_ignore_ascii_case("dollar") {
+        Some('$')
+    } else {
+        None
+    }
 }
 
 #[inline]
@@ -905,23 +1278,6 @@ fn find_byte_bounded(haystack: &[u8], start: usize, needle: u8, max_scan: usize)
 }
 
 #[inline]
-fn find_subslice(haystack: &[u8], start: usize, needle: &[u8]) -> Option<usize> {
-    let slice = haystack.get(start..)?;
-    if needle.is_empty() || slice.len() < needle.len() {
-        return None;
-    }
-    let max_offset = slice.len().saturating_sub(needle.len());
-    let mut offset = 0;
-    while offset <= max_offset {
-        if slice.get(offset..offset.saturating_add(needle.len())) == Some(needle) {
-            return Some(offset);
-        }
-        offset = offset.saturating_add(1);
-    }
-    None
-}
-
-#[inline]
 fn contains_null_byte_or_encoded(s: &str) -> bool {
     let bytes = s.as_bytes();
     if bytes.contains(&0) {
@@ -939,10 +1295,10 @@ fn contains_ascii_case_insensitive_bytes(haystack: &[u8], needle_lower: &[u8]) -
     let max_pos = haystack.len().saturating_sub(needle_lower.len());
     let mut pos = 0;
     while pos <= max_pos {
-        if let Some(window) = haystack.get(pos..pos.saturating_add(needle_lower.len())) {
-            if window.eq_ignore_ascii_case(needle_lower) {
-                return true;
-            }
+        if let Some(window) = haystack.get(pos..pos.saturating_add(needle_lower.len()))
+            && window.eq_ignore_ascii_case(needle_lower)
+        {
+            return true;
         }
         pos = pos.saturating_add(1);
     }
@@ -956,31 +1312,31 @@ fn has_disallowed_control_chars(s: &str) -> bool {
 }
 
 #[inline]
-fn strip_host_port(host: &str) -> &str {
-    if let Some(rest) = host.strip_prefix('[') {
-        if let Some(end_bracket) = rest.find(']') {
-            return rest.get(..end_bracket).unwrap_or(host);
-        }
+pub(crate) fn strip_host_port(host: &str) -> &str {
+    if let Some(rest) = host.strip_prefix('[')
+        && let Some(end_bracket) = rest.find(']')
+    {
+        return rest.get(..end_bracket).unwrap_or(host);
     }
-    // Plain IPv6 without brackets has multiple colons; IPv4:port has exactly one colon.
     let colon_count = host.bytes().filter(|&b| b == b':').count();
-    if colon_count == 1 {
-        if let Some((h, _port)) = host.split_once(':') {
-            return h;
-        }
+    if colon_count == 1
+        && let Some((h, _port)) = host.split_once(':')
+    {
+        return h;
     }
     host
 }
 
 // ============================================================================
-// MIME / Method Gate & Pre-Upstream Body Inspection Anti-Evasion
+// MIME / Method Gate & Streaming Multi-Codec Bounded Decompressor
 // ============================================================================
 
 /// Action returned by [`inspect_body_gate`] instructing `NginoraProxy` how to configure Pingora's
-/// native pre-upstream early body buffer.
+/// native pre-upstream early body buffer (`NGN-SEC-009`, `NGN-SEC-043`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BodyGateDecision {
-    /// Do not buffer body (zero-copy streaming fast path for `GET`/`HEAD` or binary uploads).
+    /// Do not buffer body (zero-copy streaming fast path for bodyless `GET`/`HEAD` or raw binary
+    /// media uploads).
     SkipZeroCopy,
     /// Enable Pingora early body buffering up to `buffer_limit` bytes and inspect plaintext body.
     InspectPlaintext {
@@ -988,6 +1344,8 @@ pub enum BodyGateDecision {
         buffer_limit: usize,
         /// `true` if `Content-Length` already exceeds `buffer_limit` under `InspectPrefix`.
         known_truncated: bool,
+        /// Configured truncation vs `413` rejection policy for chunked / HTTP/2 streams.
+        on_body_limit: OnBodyLimit,
     },
     /// Enable Pingora early body buffering and run bounded decompression (`<= 10:1` zip-bomb cap).
     InspectCompressed {
@@ -997,15 +1355,19 @@ pub enum BodyGateDecision {
         max_decompression_ratio: usize,
         /// `true` if `Content-Length` already exceeds `buffer_limit`.
         known_truncated: bool,
+        /// Configured truncation vs `413` rejection policy for chunked / HTTP/2 streams.
+        on_body_limit: OnBodyLimit,
     },
     /// Reject immediately with `413 Content Too Large` (`on_body_limit reject_413;`).
     RejectPayloadTooLarge413,
-    /// Reject immediately with `415 Unsupported Media Type` (`allow_compressed_request_body off;`).
+    /// Reject immediately with `415 Unsupported Media Type` (`allow_compressed_request_body off;`
+    /// or unsupported/stacked `Content-Encoding`).
     RejectUnsupportedMediaType415,
 }
 
-/// Evaluates whether Pingora's native early request body buffer should be activated for this
-/// request (`docs/WAF_ACME_AND_ADMIN_API.md` §1.4 & `AGENTS.md` zero-copy fast path invariant).
+/// Evaluates whether pre-upstream request body buffering should be activated (`NGN-SEC-009`,
+/// `NGN-SEC-043`), assuming `Transfer-Encoding` is absent unless `content_length` is `None` on
+/// body-carrying methods (`POST`, `PUT`, `PATCH`, `DELETE`, `OPTIONS`).
 #[must_use]
 pub fn inspect_body_gate(
     waf_cfg: &WafConfig,
@@ -1013,6 +1375,28 @@ pub fn inspect_body_gate(
     content_type: Option<&str>,
     content_encoding: Option<&str>,
     content_length: Option<u64>,
+) -> BodyGateDecision {
+    inspect_body_gate_with_te(
+        waf_cfg,
+        method,
+        content_type,
+        content_encoding,
+        content_length,
+        false,
+    )
+}
+
+/// Evaluates whether pre-upstream request body buffering should be activated, with explicit
+/// `has_transfer_encoding` visibility so chunked `GET`/`HEAD`/`TRACE` smuggling bodies are caught
+/// while normal bodyless `GET`/`HEAD`/`TRACE` requests bypass zero-copy (`NGN-SEC-009`).
+#[must_use]
+pub fn inspect_body_gate_with_te(
+    waf_cfg: &WafConfig,
+    method: &str,
+    content_type: Option<&str>,
+    content_encoding: Option<&str>,
+    content_length: Option<u64>,
+    has_transfer_encoding: bool,
 ) -> BodyGateDecision {
     if waf_cfg.mode == WafMode::Off {
         return BodyGateDecision::SkipZeroCopy;
@@ -1026,51 +1410,252 @@ pub fn inspect_body_gate(
         return BodyGateDecision::SkipZeroCopy;
     }
 
-    // Never enable early body buffering on bodyless HTTP methods!
-    if is_bodyless_method(method) {
+    if content_length == Some(0) && !has_transfer_encoding {
         return BodyGateDecision::SkipZeroCopy;
     }
 
-    if content_length == Some(0) {
+    // Skip `GET`, `HEAD`, and `TRACE` ONLY when no body (`Content-Length > 0`) and no
+    // `Transfer-Encoding` is signaled (`NGN-SEC-009`).
+    if is_strictly_bodyless_method(method)
+        && content_length.is_none_or(|cl| cl == 0)
+        && !has_transfer_encoding
+    {
         return BodyGateDecision::SkipZeroCopy;
     }
 
-    // MIME classification gate
     if !is_inspectable_mime(content_type, &waf_cfg.ruleset) {
         return BodyGateDecision::SkipZeroCopy;
     }
 
-    // Check known Content-Length truncation / 413 guard
+    let on_body_limit = waf_cfg.on_body_limit;
     let known_truncated = content_length.is_some_and(|cl| cl > limit as u64);
-    if known_truncated && waf_cfg.on_body_limit == OnBodyLimit::Reject413 {
+    if known_truncated && on_body_limit == OnBodyLimit::Reject413 {
         return BodyGateDecision::RejectPayloadTooLarge413;
     }
 
-    // Check Content-Encoding compression evasion guard
-    if let Some(enc) = content_encoding.map(str::trim).filter(|s| !s.is_empty()) {
-        if !enc.eq_ignore_ascii_case("identity") {
-            if !waf_cfg.allow_compressed_request_body {
-                return BodyGateDecision::RejectUnsupportedMediaType415;
-            }
-            return BodyGateDecision::InspectCompressed {
-                buffer_limit: limit,
-                max_decompression_ratio: MAX_DECOMPRESSION_RATIO,
-                known_truncated,
-            };
+    if let Some(enc) = content_encoding.map(str::trim).filter(|s| !s.is_empty())
+        && !enc.eq_ignore_ascii_case("identity")
+    {
+        if !waf_cfg.allow_compressed_request_body || !is_supported_content_encoding(enc) {
+            return BodyGateDecision::RejectUnsupportedMediaType415;
         }
+        return BodyGateDecision::InspectCompressed {
+            buffer_limit: limit,
+            max_decompression_ratio: MAX_DECOMPRESSION_RATIO,
+            known_truncated,
+            on_body_limit,
+        };
     }
 
     BodyGateDecision::InspectPlaintext {
         buffer_limit: limit,
         known_truncated,
+        on_body_limit,
     }
 }
 
-/// Validates a decompressed request body buffer against zip-bomb expansion (`<= 10:1`) and
-/// `inspect_body_limit` truncation policy.
-///
-/// Returns `Ok((effective_slice, truncated))` or `Err(http_status)` (`400` on zip-bomb ratio
-/// violation, `413` on `OnBodyLimit::Reject413`).
+/// Returns `true` if `enc` is a single supported `Content-Encoding` codec (`gzip`, `x-gzip`,
+/// `deflate`, `br`, `zstd`, or `identity`). Stacked encodings (`"gzip, br"`) return `false`.
+#[must_use]
+pub fn is_supported_content_encoding(enc: &str) -> bool {
+    let trimmed = enc.trim();
+    trimmed.eq_ignore_ascii_case("identity")
+        || trimmed.eq_ignore_ascii_case("gzip")
+        || trimmed.eq_ignore_ascii_case("x-gzip")
+        || trimmed.eq_ignore_ascii_case("deflate")
+        || trimmed.eq_ignore_ascii_case("br")
+        || trimmed.eq_ignore_ascii_case("zstd")
+}
+
+/// Unified streaming multi-codec bounded decompressor (`gzip`, `deflate`, `br`, `zstd`) using
+/// `Read::take` to enforce BOTH `<= 10:1` zip-bomb ratio (`Err(400)`) and `inspect_body_limit`
+/// (`Err(413)` under `Reject413` or prefix truncation under `InspectPrefix`) BEFORE allocating
+/// unbounded memory (`NGN-SEC-009`, `NGN-SEC-043`).
+pub fn decompress_bounded(
+    compressed: &[u8],
+    content_encoding: &str,
+    inspect_body_limit: usize,
+    on_body_limit: OnBodyLimit,
+) -> Result<(Vec<u8>, bool), u16> {
+    decompress_bounded_stream(
+        compressed,
+        content_encoding,
+        inspect_body_limit,
+        on_body_limit,
+        false,
+    )
+}
+
+/// Streaming multi-codec bounded decompressor accepting `input_was_truncated` so truncated
+/// `InspectPrefix` compressed streams (`> 64 KiB` compressed upload) inspect their decoded prefix
+/// cleanly without spurious `UnexpectedEof` `400` errors (`NGN-SEC-009`).
+pub fn decompress_bounded_stream(
+    compressed: &[u8],
+    content_encoding: &str,
+    inspect_body_limit: usize,
+    on_body_limit: OnBodyLimit,
+    input_was_truncated: bool,
+) -> Result<(Vec<u8>, bool), u16> {
+    let enc = content_encoding.trim();
+    if enc.is_empty() || enc.eq_ignore_ascii_case("identity") {
+        let (slice, trunc) = validate_decompressed_body(
+            compressed.len(),
+            compressed,
+            inspect_body_limit,
+            on_body_limit,
+        )?;
+        return Ok((slice.to_vec(), trunc || input_was_truncated));
+    }
+
+    if compressed.is_empty() {
+        return Ok((Vec::new(), input_was_truncated));
+    }
+
+    let limit = inspect_body_limit.min(MAX_INSPECT_BODY_LIMIT_BYTES);
+    let ratio_cap = compressed
+        .len()
+        .max(1)
+        .saturating_mul(MAX_DECOMPRESSION_RATIO);
+
+    if enc.eq_ignore_ascii_case("gzip") || enc.eq_ignore_ascii_case("x-gzip") {
+        let decoder = MultiGzDecoder::new(compressed);
+        read_bounded_decoder(
+            decoder,
+            limit,
+            ratio_cap,
+            on_body_limit,
+            input_was_truncated,
+        )
+    } else if enc.eq_ignore_ascii_case("deflate") {
+        // RFC 9110 `deflate` is zlib-wrapped (RFC 1950), though legacy clients occasionally send
+        // raw deflate (RFC 1951): try zlib first and fall back to raw deflate on header error.
+        let zlib_res = read_bounded_decoder(
+            ZlibDecoder::new(compressed),
+            limit,
+            ratio_cap,
+            on_body_limit,
+            input_was_truncated,
+        );
+        match zlib_res {
+            Ok(ok) => Ok(ok),
+            Err(400) if !is_zlib_header(compressed) => read_bounded_decoder(
+                DeflateDecoder::new(compressed),
+                limit,
+                ratio_cap,
+                on_body_limit,
+                input_was_truncated,
+            ),
+            Err(code) => Err(code),
+        }
+    } else if enc.eq_ignore_ascii_case("br") {
+        let decoder = brotli::Decompressor::new(compressed, 4096);
+        read_bounded_decoder(
+            decoder,
+            limit,
+            ratio_cap,
+            on_body_limit,
+            input_was_truncated,
+        )
+    } else if enc.eq_ignore_ascii_case("zstd") {
+        let decoder = zstd::stream::read::Decoder::new(compressed).map_err(|_| 400_u16)?;
+        read_bounded_decoder(
+            decoder,
+            limit,
+            ratio_cap,
+            on_body_limit,
+            input_was_truncated,
+        )
+    } else {
+        Err(415)
+    }
+}
+
+fn read_bounded_decoder<R: Read>(
+    reader: R,
+    limit: usize,
+    ratio_cap: usize,
+    on_body_limit: OnBodyLimit,
+    input_was_truncated: bool,
+) -> Result<(Vec<u8>, bool), u16> {
+    // We never need to read more than `min(ratio_cap, limit) + 1` bytes before deciding whether
+    // we hit the 10:1 zip-bomb ceiling (`400`), the `Reject413` ceiling (`413`), or the
+    // `InspectPrefix` truncation boundary!
+    // Note: if `limit < ratio_cap` under `InspectPrefix`, we still check up to
+    // `ratio_cap.min(limit.saturating_mul(2)).saturating_add(1)`? Wait: if `compressed` is 100
+    // bytes (`ratio_cap = 1000`) and `limit = 65536`, `min(ratio_cap, limit) = 1000`, so reading
+    // byte 1001 immediately trips `total_decoded > ratio_cap` (`400`)!
+    // What if `compressed` is 10,000 bytes (`ratio_cap = 100,000`) and `limit = 65,536` under
+    // `InspectPrefix`? At 65,536 bytes, expansion is only `6.5:1 <= 10:1`, so stopping at
+    // `limit + 1` caps allocation at `64 KiB` AND enforces `<= 10:1` on all decoded bytes!
+    let hard_take = ratio_cap.min(limit).saturating_add(1);
+    let mut bounded = reader.take(hard_take as u64);
+
+    let initial_cap = compressed_alloc_hint(limit, ratio_cap);
+    let mut out = Vec::with_capacity(initial_cap);
+    let mut chunk = [0_u8; 4096];
+    let mut truncated = input_was_truncated;
+
+    loop {
+        match bounded.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                let slice = chunk.get(..n).unwrap_or(&chunk);
+                let next_len = out.len().saturating_add(slice.len());
+
+                if next_len > ratio_cap {
+                    return Err(400);
+                }
+                if next_len > limit {
+                    return match on_body_limit {
+                        OnBodyLimit::Reject413 => Err(413),
+                        OnBodyLimit::InspectPrefix => {
+                            let keep = limit.saturating_sub(out.len());
+                            if let Some(prefix) = slice.get(..keep) {
+                                out.extend_from_slice(prefix);
+                            }
+                            Ok((out, true))
+                        }
+                    };
+                }
+                out.extend_from_slice(slice);
+            }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+            Err(err) => {
+                if input_was_truncated
+                    && matches!(
+                        err.kind(),
+                        io::ErrorKind::UnexpectedEof
+                            | io::ErrorKind::InvalidInput
+                            | io::ErrorKind::Other
+                    )
+                    && !out.is_empty()
+                {
+                    truncated = true;
+                    break;
+                }
+                return Err(400);
+            }
+        }
+    }
+
+    Ok((out, truncated))
+}
+
+#[inline]
+fn compressed_alloc_hint(limit: usize, ratio_cap: usize) -> usize {
+    limit.min(ratio_cap).min(16 * 1024)
+}
+
+#[inline]
+fn is_zlib_header(bytes: &[u8]) -> bool {
+    let (Some(&cmf), Some(&flg)) = (bytes.first(), bytes.get(1)) else {
+        return false;
+    };
+    (cmf & 0x0f) == 8 && ((u16::from(cmf) << 8 | u16::from(flg)) % 31 == 0)
+}
+
+/// Validates an already-decompressed request body buffer against zip-bomb expansion (`<= 10:1`)
+/// and `inspect_body_limit` truncation policy.
 pub fn validate_decompressed_body(
     compressed_len: usize,
     decompressed: &[u8],
@@ -1099,42 +1684,44 @@ pub fn validate_decompressed_body(
 }
 
 #[inline]
-fn is_bodyless_method(method: &str) -> bool {
+fn is_strictly_bodyless_method(method: &str) -> bool {
     method.eq_ignore_ascii_case("GET")
         || method.eq_ignore_ascii_case("HEAD")
-        || method.eq_ignore_ascii_case("OPTIONS")
-        || method.eq_ignore_ascii_case("DELETE")
         || method.eq_ignore_ascii_case("TRACE")
 }
 
 #[inline]
 fn is_inspectable_mime(content_type: Option<&str>, ruleset: &WafRuleset) -> bool {
+    let is_strict = matches!(ruleset, WafRuleset::CrsStrict);
     let Some(raw_ct) = content_type else {
-        // Under `crs_strict`, missing Content-Type on POST/PUT is still inspected to stop evasion.
-        return matches!(ruleset, WafRuleset::CrsStrict);
+        return is_strict;
     };
 
     let base_mime = raw_ct.split(';').next().unwrap_or(raw_ct).trim();
     if base_mime.is_empty() {
-        return matches!(ruleset, WafRuleset::CrsStrict);
+        return is_strict;
     }
 
-    // Explicit binary / streaming bypasses
+    // Explicit pure-binary media / RPC payloads skipped for zero-copy streaming
     if base_mime.eq_ignore_ascii_case("application/octet-stream")
-        || starts_with_ignore_ascii_case(base_mime, "multipart/form-data")
         || starts_with_ignore_ascii_case(base_mime, "image/")
         || starts_with_ignore_ascii_case(base_mime, "video/")
         || starts_with_ignore_ascii_case(base_mime, "audio/")
+        || starts_with_ignore_ascii_case(base_mime, "font/")
         || starts_with_ignore_ascii_case(base_mime, "application/grpc")
         || base_mime.eq_ignore_ascii_case("application/protobuf")
         || base_mime.eq_ignore_ascii_case("application/pdf")
         || base_mime.eq_ignore_ascii_case("application/zip")
+        || base_mime.eq_ignore_ascii_case("application/gzip")
+        || base_mime.eq_ignore_ascii_case("application/x-tar")
+        || base_mime.eq_ignore_ascii_case("application/wasm")
     {
         return false;
     }
 
-    // Text, JSON, Form-URL-Encoded, XML, GraphQL
+    // Text, JSON, Form-URL-Encoded, Multipart Form-Data (`NGN-SEC-009`), XML, GraphQL, JS
     if starts_with_ignore_ascii_case(base_mime, "text/")
+        || starts_with_ignore_ascii_case(base_mime, "multipart/form-data")
         || base_mime.eq_ignore_ascii_case("application/json")
         || ends_with_ignore_ascii_case(base_mime, "+json")
         || base_mime.eq_ignore_ascii_case("application/x-www-form-urlencoded")
@@ -1146,7 +1733,8 @@ fn is_inspectable_mime(content_type: Option<&str>, ruleset: &WafRuleset) -> bool
         return true;
     }
 
-    false
+    // Under `crs_strict`, inspect unrecognized/custom non-binary MIME types (`NGN-SEC-009`).
+    is_strict
 }
 
 #[inline]
@@ -1220,14 +1808,16 @@ fn builtin_crs_specs() -> Vec<CustomRuleSpec> {
             severity: CrsSeverity::Warning,
             paranoia_level: 2,
             targets: RuleTargets::HEADERS.union(RuleTargets::URI),
-            description: "Scanner probe header or CGI exploit path".to_owned(),
+            description: "Scanner probe header name/value or CGI exploit path".to_owned(),
             anchors: str_vec(&[
                 "acunetix-product",
+                "acunetix-scanning",
                 "x-scanner",
+                "x-wipmania",
                 "/cgi-bin/test-cgi",
                 "/phpmyadmin/scripts/setup.php",
             ]),
-            pattern: r"(?i)(?:acunetix-product|x-scanner|/cgi-bin/test-cgi|/phpmyadmin/scripts/setup\.php)".to_owned(),
+            pattern: r"(?i)(?:acunetix-(?:product|scanning)|x-scanner|x-wipmania|/cgi-bin/test-cgi|/phpmyadmin/scripts/setup\.php)".to_owned(),
         },
         // --------------------------------------------------------------------
         // 930xxx: Local File Inclusion (LFI) & Path Traversal
@@ -1268,13 +1858,7 @@ fn builtin_crs_specs() -> Vec<CustomRuleSpec> {
             paranoia_level: 2,
             targets: RuleTargets::PARAMS,
             description: "Restricted File/PHP Stream Wrapper LFI Attempt".to_owned(),
-            anchors: str_vec(&[
-                "php://",
-                "file://",
-                "expect://",
-                "phar://",
-                "zip://",
-            ]),
+            anchors: str_vec(&["php://", "file://", "expect://", "phar://", "zip://"]),
             pattern: r"(?i)\b(?:php://(?:filter|input|fd|memory)|file:///|expect://|phar://|zip://)".to_owned(),
         },
         // --------------------------------------------------------------------
@@ -1419,7 +2003,7 @@ fn builtin_crs_specs() -> Vec<CustomRuleSpec> {
             targets: RuleTargets::PARAMS.union(RuleTargets::HEADERS),
             description: "SQL Injection Attack: UNION SELECT query".to_owned(),
             anchors: str_vec(&["union"]),
-            pattern: r"(?i)\bunion\s+(?:all\s+|distinct\s+)?select\b".to_owned(),
+            pattern: r"(?i)\bunion[\s(]+(?:all[\s(]+|distinct[\s(]+)?select\b".to_owned(),
         },
         CustomRuleSpec {
             id: 942_110,
@@ -1427,9 +2011,27 @@ fn builtin_crs_specs() -> Vec<CustomRuleSpec> {
             severity: CrsSeverity::Critical,
             paranoia_level: 1,
             targets: RuleTargets::PARAMS.union(RuleTargets::HEADERS),
-            description: "SQL Injection Attack: Boolean tautology / authentication bypass".to_owned(),
-            anchors: str_vec(&["' or ", "\" or ", " or 1=1", " or '1'='1", "'--", "\"--"]),
-            pattern: r#"(?i)(?:['"]\s*or\s+(?:['"]?[a-z0-9_]+['"]?\s*=\s*['"]?[a-z0-9_]+|\btrue\b)|\bor\s+1\s*=\s*1\b|(?:admin|root)['"]\s*(?:--|#))"#.to_owned(),
+            description: "SQL Injection Attack: Spaced & spaceless boolean tautology / auth bypass".to_owned(),
+            anchors: str_vec(&[
+                "' or ",
+                "\" or ",
+                "'or'",
+                "\"or\"",
+                "'or(",
+                "\"or(",
+                "')or(",
+                "\")or(",
+                "'or ",
+                "\"or ",
+                " or 1=1",
+                " or '1'='1",
+                "'||",
+                "\"||",
+                "'--",
+                "\"--",
+                "'#",
+            ]),
+            pattern: r#"(?i)(?:['")]\s*or\s*(?:['"(]|\btrue\b|\d+\s*=)|['"]\s*or\s+(?:['"]?[a-z0-9_]+['"]?\s*=\s*['"]?[a-z0-9_]+|\btrue\b)|['"]\s*\|\|\s*(?:['"(0-9]|\btrue\b)|\bor\s+1\s*=\s*1\b|(?:admin|root)['"]\s*(?:--|#))"#.to_owned(),
         },
         CustomRuleSpec {
             id: 942_160,

@@ -1,7 +1,8 @@
 //! Unified two-stage `WafEngine` orchestrating Stage-1 pre-routing checks (`real_ip`, dynamic/global
 //! IP bans, global `allow`/`deny`, ASN/country ACL, `pingora-limits` CMS flood detection) and
-//! Stage-2 post-routing checks (scoped `allow`/`deny`, `limit_conn`, exact sharded GCRA `limit_req`,
-//! OWASP CRS linear-time inspection, and stateless HMAC JS/PoW anti-bot challenges).
+//! Stage-2 post-routing checks (scoped `allow`/`deny`, `limit_except`, `limit_conn`, exact sharded
+//! GCRA `limit_req`, OWASP CRS linear-time inspection, and stateless HMAC JS/PoW anti-bot
+//! challenges).
 
 use std::collections::BTreeMap;
 use std::net::IpAddr;
@@ -11,28 +12,31 @@ use std::time::Duration;
 
 use crossbeam_utils::CachePadded;
 use nginora_config::{
-    JsChallengeConfig, LimitConnDirective, LimitReqDirective, LocationConfig, NginoraConfig,
-    RuntimeOverlay, ServerConfig, WafConfig, WafMode,
+    AccessRule, JsChallengeConfig, LimitConnDirective, LimitExceptConfig, LimitReqDirective,
+    LocationConfig, NginoraConfig, RuntimeOverlay, SecretString, ServerConfig, WafConfig, WafMode,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::challenge::{
     ChallengePage, JsChallengeEngine, NonceReplayCache, VerifyChallengeOutcome,
-    parse_verify_form_body,
+    generate_csprng_secret, parse_verify_form_body,
 };
 use crate::crs::{
     BodyGateDecision, CrsEvaluation, CrsRuleSet, CustomRuleSpec, RequestInspectionInput,
-    inspect_body_gate,
+    inspect_body_gate, inspect_body_gate_with_te,
 };
 use crate::ip_acl::{
     AccessControlList, AccessDecision, ActiveBanInfo, AsnAcl, AsnDecision, AsnGeoMetadata,
-    BanDecision, IpBanTable, RealIpResolver, canonical_ip,
+    BanDecision, IpBanTable, RealIpResolver, canonical_ip, canonical_rate_limit_ip_key,
 };
 use crate::rate_limit::{
     ConnGuard, ConnLimitZoneRegistry, FloodDecision, FloodDetectorConfig, FloodGuard, GcraDecision,
     RateLimitZoneRegistry, VolumetricFloodDetector,
 };
 use crate::{WafAction, WafError};
+
+/// Maximum nested `location {}` recursion depth (`NGN-SEC-023`, matching `NGN-SEC-048` cap `128`).
+const MAX_NESTED_LOCATION_DEPTH: usize = 128;
 
 // ============================================================================
 // Lock-Free Atomic WAF Telemetry & Admin API Introspection
@@ -105,17 +109,57 @@ pub struct WafStatusReport {
 }
 
 // ============================================================================
-// Precompiled Scoped WAF Policy (`http` / `server` / `location`)
+// Precompiled `limit_except` & Scoped WAF Policy (`http` / `server` / `location`)
 // ============================================================================
 
-/// Immutable precompiled WAF, ACL, rate-limit, CRS, and challenge policy for a single
-/// `http`, `server`, or `location` scope.
+/// Precompiled `limit_except <METHOD> ... { allow/deny ...; }` enforcement block (`NGN-SEC-006`).
+#[derive(Debug, Clone)]
+pub struct CompiledLimitExcept {
+    raw: LimitExceptConfig,
+    acl: AccessControlList,
+}
+
+impl CompiledLimitExcept {
+    /// Compiles a [`LimitExceptConfig`] into a lock-free radix-trie [`CompiledLimitExcept`].
+    pub fn compile(cfg: &LimitExceptConfig) -> Result<Self, WafError> {
+        let acl = AccessControlList::compile(&cfg.access_rules)?;
+        Ok(Self {
+            raw: cfg.clone(),
+            acl,
+        })
+    }
+
+    /// Returns `true` if `method` is exempted (`GET` automatically exempts `HEAD`), or if
+    /// `client_ip` is permitted by the nested `allow`/`deny` ACL.
+    #[must_use]
+    pub fn is_allowed(&self, method: &str, client_ip: IpAddr) -> bool {
+        if self.raw.is_method_exempt(method) {
+            return true;
+        }
+        self.acl.check(client_ip) == AccessDecision::Allow
+    }
+
+    /// Returns the optional method-restricted `proxy_pass` override when `method` is NOT exempt.
+    #[must_use]
+    pub fn non_exempt_proxy_pass(&self, method: &str) -> Option<&str> {
+        if self.raw.is_method_exempt(method) {
+            None
+        } else {
+            self.raw.proxy_pass.as_deref()
+        }
+    }
+}
+
+/// Immutable precompiled WAF, ACL, `limit_except`, rate-limit, CRS, and challenge policy for a
+/// single `http`, `server`, or `location` scope.
 #[derive(Debug)]
 pub struct ScopedWafPolicy {
     /// Effective inherited [`WafConfig`] for this scope.
     pub config: WafConfig,
     /// Scoped `allow`/`deny` ACL rules.
     pub acl: AccessControlList,
+    /// Optional `limit_except` method restriction and ACL (`NGN-SEC-006`).
+    pub limit_except: Option<CompiledLimitExcept>,
     /// Scoped `limit_req` rules.
     pub limit_reqs: Vec<LimitReqDirective>,
     /// Scoped `limit_conn` rules.
@@ -129,26 +173,63 @@ pub struct ScopedWafPolicy {
     pub always_challenge_browsers: bool,
 }
 
+struct ScopedCompileExtra<'a> {
+    limit_except: Option<&'a LimitExceptConfig>,
+    custom_rules: &'a [CustomRuleSpec],
+    replay_cache: Option<Arc<NonceReplayCache>>,
+    fallback_secret: Option<&'a SecretString>,
+}
+
 impl ScopedWafPolicy {
     /// Compiles a standalone [`ScopedWafPolicy`] from an effective [`WafConfig`], ACL, and limit
     /// directives.
     pub fn compile(
         config: WafConfig,
-        access_rules: &[nginora_config::AccessRule],
+        access_rules: &[AccessRule],
         limit_reqs: Vec<LimitReqDirective>,
         limit_conns: Vec<LimitConnDirective>,
         custom_rules: &[CustomRuleSpec],
         replay_cache: Option<Arc<NonceReplayCache>>,
     ) -> Result<Self, WafError> {
+        Self::compile_with_extra(
+            config,
+            access_rules,
+            limit_reqs,
+            limit_conns,
+            ScopedCompileExtra {
+                limit_except: None,
+                custom_rules,
+                replay_cache,
+                fallback_secret: None,
+            },
+        )
+    }
+
+    fn compile_with_extra(
+        config: WafConfig,
+        access_rules: &[AccessRule],
+        limit_reqs: Vec<LimitReqDirective>,
+        limit_conns: Vec<LimitConnDirective>,
+        extra: ScopedCompileExtra<'_>,
+    ) -> Result<Self, WafError> {
         let acl = AccessControlList::compile(access_rules)?;
-        let crs = CrsRuleSet::compile(&config.ruleset, &config.exclude_rules, custom_rules)?;
+        let limit_except = match extra.limit_except {
+            Some(le) => Some(CompiledLimitExcept::compile(le)?),
+            None => None,
+        };
+        let crs = CrsRuleSet::compile(&config.ruleset, &config.exclude_rules, extra.custom_rules)?;
         let always_challenge_browsers = config.js_challenge.is_some();
         let js_cfg = config.js_challenge.clone().unwrap_or_default();
-        let challenge_engine = JsChallengeEngine::compile(&js_cfg, replay_cache)?;
+        let challenge_engine = JsChallengeEngine::compile_with_fallback(
+            &js_cfg,
+            extra.replay_cache,
+            extra.fallback_secret,
+        )?;
 
         Ok(Self {
             config,
             acl,
+            limit_except,
             limit_reqs,
             limit_conns,
             crs,
@@ -164,12 +245,14 @@ impl ScopedWafPolicy {
     }
 }
 
-/// Precompiled WAF policies for a `server {}` block and its `location {}` routes.
+/// Precompiled WAF policies for a `server {}` block and its pre-order DFS flattened `location {}`
+/// routes (`NGN-SEC-023`).
 #[derive(Debug)]
 pub struct CompiledServerWaf {
     /// Server-level fallback policy (when no location matches or before location dispatch).
     pub server_policy: Arc<ScopedWafPolicy>,
-    /// Location-level policies indexed by `LocationConfig` declaration index.
+    /// Location-level policies indexed by pre-order DFS `LocationId` (`0..N`), matching
+    /// `nginora_router::LocationRouter` and `nginora_proxy::SnapshotCompiler` 1-for-1.
     pub location_policies: Vec<Arc<ScopedWafPolicy>>,
 }
 
@@ -187,6 +270,8 @@ pub struct Stage1Input<'a> {
     /// Client IP extracted from PROXY protocol v1/v2 header, if listener enabled `proxy_protocol`.
     pub proxy_protocol_ip: Option<IpAddr>,
     /// Value of the configured `real_ip_header` (e.g., `X-Forwarded-For` or `X-Real-IP`).
+    /// When a request may carry multiple header lines of the same name, prefer
+    /// [`WafEngine::evaluate_stage1_multi`] (`NGN-SEC-020`).
     pub real_ip_header_value: Option<&'a str>,
 }
 
@@ -254,8 +339,8 @@ pub struct Stage1Outcome {
 pub struct Stage2Input<'a> {
     /// Trusted client IP resolved in Stage 1.
     pub client_ip: IpAddr,
-    /// String key used for `$binary_remote_addr` / `$remote_addr` rate/conn limit zones (optional;
-    /// computed automatically from `client_ip` if `None`).
+    /// Custom `(zone_key_expr, resolved_value)` pairs for non-IP `limit_req_zone` / `limit_conn_zone`
+    /// keys (e.g., `("$http_x_api_key", "key-123")`).
     pub custom_zone_keys: &'a [(&'a str, &'a str)],
     /// Borrowed HTTP request headers, URI, query, and buffered body prefix.
     pub request: RequestInspectionInput<'a>,
@@ -320,6 +405,7 @@ pub struct WafEngine {
     rate_limit_zones: Arc<RateLimitZoneRegistry>,
     conn_limit_zones: Arc<ConnLimitZoneRegistry>,
     replay_cache: Arc<NonceReplayCache>,
+    fallback_challenge_secret: SecretString,
     global_policy: Arc<ScopedWafPolicy>,
     servers: Vec<CompiledServerWaf>,
     custom_rules: Vec<CustomRuleSpec>,
@@ -333,7 +419,8 @@ impl WafEngine {
     }
 
     /// Compiles a [`WafEngine`] merging `config` and `overlay`, preserving unchanged rate-limit,
-    /// connection-limit, CMS flood, and PoW replay tables from `prev` across Tier-1 soft reloads.
+    /// connection-limit, CMS flood, PoW replay, and CSPRNG challenge fallback key state from
+    /// `prev` across Tier-1 soft reloads (`NGN-SEC-027`, `NGN-SEC-028`).
     pub fn compile(
         config: &NginoraConfig,
         overlay: &RuntimeOverlay,
@@ -391,19 +478,36 @@ impl WafEngine {
             .map(|p| Arc::clone(&p.replay_cache))
             .unwrap_or_else(|| Arc::new(NonceReplayCache::new()));
 
+        // One shared 256-bit OS CSPRNG fallback HMAC secret across all scopes and Tier-1 reloads!
+        let fallback_challenge_secret = match prev {
+            Some(p) => p.fallback_challenge_secret.clone(),
+            None => generate_csprng_secret()?,
+        };
+
         let mut base_http_waf = http.waf.clone().unwrap_or_default();
-        if let Some(&mode_ov) = overlay.waf_mode_overrides.get("http") {
+        let http_overlay_mode = overlay.waf_mode_overrides.get("http").copied();
+        if let Some(mode_ov) = http_overlay_mode {
             base_http_waf.mode = mode_ov;
         }
 
-        // Global http policy uses empty scoped ACL because `global_acl` already runs in Stage 1.
-        let global_policy = Arc::new(ScopedWafPolicy::compile(
+        let scope_builder = PolicyBuildEnv {
+            overlay,
+            custom_rules,
+            replay_cache: &replay_cache,
+            fallback_secret: &fallback_challenge_secret,
+        };
+
+        let global_policy = Arc::new(ScopedWafPolicy::compile_with_extra(
             base_http_waf.clone(),
             &[],
             Vec::new(),
             Vec::new(),
-            custom_rules,
-            Some(Arc::clone(&replay_cache)),
+            ScopedCompileExtra {
+                limit_except: None,
+                custom_rules,
+                replay_cache: Some(Arc::clone(&replay_cache)),
+                fallback_secret: Some(&fallback_challenge_secret),
+            },
         )?);
 
         let mut all_rule_ids: Vec<u32> = global_policy
@@ -419,9 +523,8 @@ impl WafEngine {
                 srv_idx,
                 srv,
                 &base_http_waf,
-                overlay,
-                custom_rules,
-                &replay_cache,
+                http_overlay_mode.is_some(),
+                &scope_builder,
                 &mut all_rule_ids,
             )?;
             servers.push(compiled_srv);
@@ -438,6 +541,7 @@ impl WafEngine {
             rate_limit_zones,
             conn_limit_zones,
             replay_cache,
+            fallback_challenge_secret,
             global_policy,
             servers,
             custom_rules: custom_rules.to_vec(),
@@ -481,8 +585,15 @@ impl WafEngine {
         &self.global_policy
     }
 
-    /// Looks up the precompiled [`ScopedWafPolicy`] for `(server_idx, location_idx)`, falling back
-    /// cleanly to the server policy or global policy.
+    /// Returns the shared lock-free [`WafStatsCounters`] handle.
+    #[must_use]
+    pub fn stats_counters(&self) -> &Arc<WafStatsCounters> {
+        &self.stats
+    }
+
+    /// Looks up the precompiled [`ScopedWafPolicy`] for `(server_idx, location_idx)` (where
+    /// `location_idx` is the pre-order DFS `LocationId` index), falling back cleanly to the server
+    /// policy or global policy.
     #[must_use]
     pub fn policy_for(
         &self,
@@ -492,10 +603,10 @@ impl WafEngine {
         let Some(srv) = self.servers.get(server_idx) else {
             return &self.global_policy;
         };
-        if let Some(loc_i) = location_idx {
-            if let Some(loc_pol) = srv.location_policies.get(loc_i) {
-                return loc_pol;
-            }
+        if let Some(loc_i) = location_idx
+            && let Some(loc_pol) = srv.location_policies.get(loc_i)
+        {
+            return loc_pol;
         }
         &srv.server_policy
     }
@@ -503,11 +614,38 @@ impl WafEngine {
     /// Executes Stage 1 (`ProxyHttp::early_request_filter` global fast path, `< 20 µs`, zero alloc).
     #[must_use]
     pub fn evaluate_stage1(&self, input: &Stage1Input<'_>) -> Stage1Outcome {
-        let client_ip = self.real_ip.resolve(
-            input.peer_ip,
-            input.is_unix_peer,
-            input.proxy_protocol_ip,
-            input.real_ip_header_value,
+        match input.real_ip_header_value {
+            Some(v) => self.evaluate_stage1_multi(
+                input.peer_ip,
+                input.is_unix_peer,
+                input.proxy_protocol_ip,
+                &[v],
+            ),
+            None => self.evaluate_stage1_multi(
+                input.peer_ip,
+                input.is_unix_peer,
+                input.proxy_protocol_ip,
+                &[],
+            ),
+        }
+    }
+
+    /// Executes Stage 1 accepting all wire occurrences of `real_ip_header` in declaration order
+    /// (`headers.get_all(...)`), evaluating them in reverse order and halting immediately on any
+    /// malformed XFF token (`NGN-SEC-020`).
+    #[must_use]
+    pub fn evaluate_stage1_multi(
+        &self,
+        peer_ip: IpAddr,
+        is_unix_peer: bool,
+        proxy_protocol_ip: Option<IpAddr>,
+        real_ip_headers_in_order: &[&str],
+    ) -> Stage1Outcome {
+        let client_ip = self.real_ip.resolve_multi(
+            peer_ip,
+            is_unix_peer,
+            proxy_protocol_ip,
+            real_ip_headers_in_order,
         );
 
         // 1. Dynamic Admin API & static global IP/CIDR bans
@@ -609,8 +747,30 @@ impl WafEngine {
         )
     }
 
-    /// Handles `POST /.nginora/challenge/verify` Proof-of-Work verification callbacks in
-    /// `request_filter` Sub-phase 2a before routing.
+    /// Evaluates the MIME/method gate with explicit `has_transfer_encoding` visibility for
+    /// chunked/HTTP2 streams (`NGN-SEC-009`).
+    #[must_use]
+    pub fn check_body_gate_with_te(
+        &self,
+        policy: &ScopedWafPolicy,
+        method: &str,
+        content_type: Option<&str>,
+        content_encoding: Option<&str>,
+        content_length: Option<u64>,
+        has_transfer_encoding: bool,
+    ) -> BodyGateDecision {
+        inspect_body_gate_with_te(
+            &policy.config,
+            method,
+            content_type,
+            content_encoding,
+            content_length,
+            has_transfer_encoding,
+        )
+    }
+
+    /// Handles `POST /.nginora/challenge/verify` Proof-of-Work verification callbacks (empty host
+    /// context; prefer [`Self::verify_challenge_callback_for_host`] when `Host` header is present).
     #[must_use]
     pub fn verify_challenge_callback(
         &self,
@@ -620,12 +780,29 @@ impl WafEngine {
         form_body: &[u8],
         is_https: bool,
     ) -> VerifyChallengeOutcome {
+        self.verify_challenge_callback_for_host(
+            policy, client_ip, None, user_agent, form_body, is_https,
+        )
+    }
+
+    /// Handles `POST /.nginora/challenge/verify` Proof-of-Work verification callbacks bound to
+    /// `(client_ip, host, difficulty)` (`NGN-SEC-027`).
+    #[must_use]
+    pub fn verify_challenge_callback_for_host(
+        &self,
+        policy: &ScopedWafPolicy,
+        client_ip: IpAddr,
+        host: Option<&str>,
+        user_agent: Option<&str>,
+        form_body: &[u8],
+        is_https: bool,
+    ) -> VerifyChallengeOutcome {
         let Some(parsed) = parse_verify_form_body(form_body) else {
             return VerifyChallengeOutcome::InvalidOrExpiredToken;
         };
         policy
             .challenge_engine
-            .verify_submission(&parsed, client_ip, user_agent, is_https)
+            .verify_submission_for_host(&parsed, client_ip, host, user_agent, is_https)
     }
 
     /// Executes Stage 2 (`ProxyHttp::request_filter` Sub-phases 2b/2c, `< 200 µs` P99).
@@ -652,9 +829,25 @@ impl WafEngine {
             };
         }
 
-        // Stack-format canonical IP once if needed by `limit_conn` or `limit_req`.
+        // 1b. Scoped `limit_except <METHOD> ... { allow/deny ...; }` (`NGN-SEC-006`)
+        if let Some(ref lim_ex) = policy.limit_except
+            && !lim_ex.is_allowed(input.request.method, client_ip)
+        {
+            self.stats.blocked_total.fetch_add(1, Ordering::Relaxed);
+            return Stage2Outcome {
+                action: WafAction::Block,
+                http_status: 403,
+                pacing_sleep: Duration::ZERO,
+                retry_after: None,
+                challenge_page: None,
+                crs: CrsEvaluation::default(),
+                conn_guards: Vec::new(),
+            };
+        }
+
+        // Default IP rate/conn key masks native IPv6 to `/64` (`NGN-SEC-028`).
         let ip_key_owned = if !policy.limit_conns.is_empty() || !policy.limit_reqs.is_empty() {
-            Some(client_ip.to_string())
+            Some(canonical_rate_limit_ip_key(client_ip))
         } else {
             None
         };
@@ -793,9 +986,10 @@ impl WafEngine {
                 }
             }
             WafMode::Challenge => {
-                let has_clearance = policy.challenge_engine.has_valid_clearance_cookie(
+                let has_clearance = policy.challenge_engine.has_valid_clearance_cookie_for_host(
                     input.request.cookies,
                     client_ip,
+                    input.request.host,
                     input.request.user_agent,
                 );
 
@@ -825,9 +1019,11 @@ impl WafEngine {
                             Some(q) if !q.is_empty() => format!("{}?{q}", input.request.uri),
                             _ => input.request.uri.to_owned(),
                         };
-                        let page = policy
-                            .challenge_engine
-                            .generate_challenge(client_ip, &return_to);
+                        let page = policy.challenge_engine.generate_challenge_for_host(
+                            client_ip,
+                            input.request.host,
+                            &return_to,
+                        );
                         let status = page.status;
                         self.stats.challenged_total.fetch_add(1, Ordering::Relaxed);
                         return Stage2Outcome {
@@ -841,8 +1037,6 @@ impl WafEngine {
                         };
                     }
 
-                    // Non-browser `POST`/`PUT` API request failing CRS or missing mandatory shield:
-                    // reject cleanly with `403` instead of breaking API clients with HTML redirects.
                     self.stats.blocked_total.fetch_add(1, Ordering::Relaxed);
                     return Stage2Outcome {
                         action: WafAction::Block,
@@ -916,16 +1110,31 @@ fn resolve_zone_key<'a>(
     default_ip
 }
 
-/// Resolves child [`WafConfig`] overrides over a parent [`WafConfig`], preserving parent
-/// `js_challenge` settings when the child omits `js_challenge {}` and merging `exclude_rules`.
+/// Resolves child [`WafConfig`] overrides over a parent [`WafConfig`], honoring
+/// `WafConfig::mode_explicit` so parent `"http"` / `"server:*"` Admin API overlay overrides
+/// propagate to inherited scopes without clobbering explicit child `waf { mode ...; }` blocks
+/// (`NGN-SEC-023`).
 #[must_use]
 pub fn merge_inherited_waf_config(
     parent: &WafConfig,
     child: Option<&WafConfig>,
     mode_override: Option<WafMode>,
 ) -> WafConfig {
+    merge_inherited_waf_config_with_overlay(parent, false, child, mode_override)
+}
+
+fn merge_inherited_waf_config_with_overlay(
+    parent: &WafConfig,
+    parent_has_overlay_mode: bool,
+    child: Option<&WafConfig>,
+    mode_override: Option<WafMode>,
+) -> WafConfig {
     let mut merged = match child {
-        None => parent.clone(),
+        None => {
+            let mut inherited = parent.clone();
+            inherited.mode_explicit = false;
+            inherited
+        }
         Some(c) => {
             let mut combined_excludes = parent.exclude_rules.clone();
             for &id in &c.exclude_rules {
@@ -938,8 +1147,19 @@ pub fn merge_inherited_waf_config(
                 .clone()
                 .or_else(|| parent.js_challenge.clone());
 
+            let effective_mode = if c.mode_explicit {
+                c.mode
+            } else if parent_has_overlay_mode {
+                parent.mode
+            } else if c.mode != WafMode::Off {
+                c.mode
+            } else {
+                parent.mode
+            };
+
             WafConfig {
-                mode: c.mode,
+                mode: effective_mode,
+                mode_explicit: c.mode_explicit,
                 ruleset: c.ruleset.clone(),
                 anomaly_threshold: c.anomaly_threshold,
                 inspect_body_limit: c.inspect_body_limit,
@@ -957,36 +1177,102 @@ pub fn merge_inherited_waf_config(
     merged
 }
 
+struct PolicyBuildEnv<'a> {
+    overlay: &'a RuntimeOverlay,
+    custom_rules: &'a [CustomRuleSpec],
+    replay_cache: &'a Arc<NonceReplayCache>,
+    fallback_secret: &'a SecretString,
+}
+
+#[derive(Clone)]
+struct InheritedScopeState<'a> {
+    waf_cfg: WafConfig,
+    has_overlay_mode: bool,
+    access_rules: &'a [AccessRule],
+    limit_reqs: &'a [LimitReqDirective],
+    limit_conns: &'a [LimitConnDirective],
+}
+
+fn lookup_server_overlay_mode(
+    overlay: &RuntimeOverlay,
+    srv_idx: usize,
+    server_names: &[String],
+) -> Option<WafMode> {
+    if let Some(&m) = overlay.waf_mode_overrides.get(&format!("server:{srv_idx}")) {
+        return Some(m);
+    }
+    for name in server_names {
+        for (k, &m) in &overlay.waf_mode_overrides {
+            if let Some(rest) = k.strip_prefix("server:")
+                && !rest.contains(":location:")
+                && rest.eq_ignore_ascii_case(name)
+            {
+                return Some(m);
+            }
+        }
+    }
+    None
+}
+
+fn lookup_location_overlay_mode(
+    overlay: &RuntimeOverlay,
+    srv_idx: usize,
+    server_names: &[String],
+    pattern: &str,
+) -> Option<WafMode> {
+    // Tier 4 (most specific): `server:<idx|host>:location:<pattern>`
+    let idx_prefix = format!("server:{srv_idx}:location:{pattern}");
+    if let Some(&m) = overlay.waf_mode_overrides.get(&idx_prefix) {
+        return Some(m);
+    }
+    let loc_suffix = format!(":location:{pattern}");
+    for name in server_names {
+        for (k, &m) in &overlay.waf_mode_overrides {
+            if let Some(rest) = k.strip_prefix("server:")
+                && let Some(host_part) = rest.strip_suffix(&loc_suffix)
+                && host_part.eq_ignore_ascii_case(name)
+            {
+                return Some(m);
+            }
+        }
+    }
+
+    // Tier 3: `location:<pattern>`
+    overlay
+        .waf_mode_overrides
+        .get(&format!("location:{pattern}"))
+        .copied()
+}
+
 fn compile_server_waf(
     srv_idx: usize,
     srv: &ServerConfig,
     http_waf: &WafConfig,
-    overlay: &RuntimeOverlay,
-    custom_rules: &[CustomRuleSpec],
-    replay_cache: &Arc<NonceReplayCache>,
+    http_has_overlay_mode: bool,
+    env: &PolicyBuildEnv<'_>,
     all_rule_ids: &mut Vec<u32>,
 ) -> Result<CompiledServerWaf, WafError> {
-    let srv_mode_ov = overlay
-        .waf_mode_overrides
-        .get(&format!("server:{srv_idx}"))
-        .copied()
-        .or_else(|| {
-            srv.server_names.first().and_then(|name| {
-                overlay
-                    .waf_mode_overrides
-                    .get(&format!("server:{name}"))
-                    .copied()
-            })
-        });
+    let srv_mode_ov = lookup_server_overlay_mode(env.overlay, srv_idx, &srv.server_names);
+    let srv_waf_cfg = merge_inherited_waf_config_with_overlay(
+        http_waf,
+        http_has_overlay_mode,
+        srv.waf.as_ref(),
+        srv_mode_ov,
+    );
+    let srv_has_overlay_mode =
+        srv_mode_ov.is_some() || (http_has_overlay_mode && !srv_waf_cfg.mode_explicit);
 
-    let srv_waf_cfg = merge_inherited_waf_config(http_waf, srv.waf.as_ref(), srv_mode_ov);
-    let server_policy = Arc::new(ScopedWafPolicy::compile(
+    let server_policy = Arc::new(ScopedWafPolicy::compile_with_extra(
         srv_waf_cfg.clone(),
         &srv.access_rules,
         srv.limit_reqs.clone(),
         srv.limit_conns.clone(),
-        custom_rules,
-        Some(Arc::clone(replay_cache)),
+        ScopedCompileExtra {
+            limit_except: None,
+            custom_rules: env.custom_rules,
+            replay_cache: Some(Arc::clone(env.replay_cache)),
+            fallback_secret: Some(env.fallback_secret),
+        },
     )?);
 
     for &(id, _, _) in server_policy.crs.rule_catalog() {
@@ -995,19 +1281,28 @@ fn compile_server_waf(
         }
     }
 
+    let parent_state = InheritedScopeState {
+        waf_cfg: srv_waf_cfg,
+        has_overlay_mode: srv_has_overlay_mode,
+        access_rules: &srv.access_rules,
+        limit_reqs: &srv.limit_reqs,
+        limit_conns: &srv.limit_conns,
+    };
+
     let mut location_policies = Vec::with_capacity(srv.locations.len());
-    for loc in &srv.locations {
-        let loc_pol = compile_location_waf(
-            loc,
-            &srv_waf_cfg,
-            srv,
-            overlay,
-            custom_rules,
-            replay_cache,
-            all_rule_ids,
-        )?;
-        location_policies.push(loc_pol);
-    }
+    let srv_ctx = ServerFlattenCtx {
+        srv_idx,
+        server_names: &srv.server_names,
+        env,
+    };
+    flatten_locations_preorder_dfs(
+        &srv.locations,
+        &srv_ctx,
+        &parent_state,
+        all_rule_ids,
+        &mut location_policies,
+        0,
+    )?;
 
     Ok(CompiledServerWaf {
         server_policy,
@@ -1015,51 +1310,99 @@ fn compile_server_waf(
     })
 }
 
-fn compile_location_waf(
-    loc: &LocationConfig,
-    srv_waf_cfg: &WafConfig,
-    srv: &ServerConfig,
-    overlay: &RuntimeOverlay,
-    custom_rules: &[CustomRuleSpec],
-    replay_cache: &Arc<NonceReplayCache>,
+struct ServerFlattenCtx<'a> {
+    srv_idx: usize,
+    server_names: &'a [String],
+    env: &'a PolicyBuildEnv<'a>,
+}
+
+fn flatten_locations_preorder_dfs(
+    locations: &[LocationConfig],
+    srv_ctx: &ServerFlattenCtx<'_>,
+    parent: &InheritedScopeState<'_>,
     all_rule_ids: &mut Vec<u32>,
-) -> Result<Arc<ScopedWafPolicy>, WafError> {
-    let loc_mode_ov = overlay
-        .waf_mode_overrides
-        .get(&format!("location:{}", loc.pattern))
-        .copied();
-    let loc_waf_cfg = merge_inherited_waf_config(srv_waf_cfg, loc.waf.as_ref(), loc_mode_ov);
-
-    let effective_acl = if loc.access_rules.is_empty() {
-        &srv.access_rules
-    } else {
-        &loc.access_rules
-    };
-    let effective_limit_reqs = if loc.limit_reqs.is_empty() {
-        srv.limit_reqs.clone()
-    } else {
-        loc.limit_reqs.clone()
-    };
-    let effective_limit_conns = if loc.limit_conns.is_empty() {
-        srv.limit_conns.clone()
-    } else {
-        loc.limit_conns.clone()
-    };
-
-    let policy = Arc::new(ScopedWafPolicy::compile(
-        loc_waf_cfg,
-        effective_acl,
-        effective_limit_reqs,
-        effective_limit_conns,
-        custom_rules,
-        Some(Arc::clone(replay_cache)),
-    )?);
-
-    for &(id, _, _) in policy.crs.rule_catalog() {
-        if !all_rule_ids.contains(&id) {
-            all_rule_ids.push(id);
-        }
+    out: &mut Vec<Arc<ScopedWafPolicy>>,
+    depth: usize,
+) -> Result<(), WafError> {
+    if depth > MAX_NESTED_LOCATION_DEPTH {
+        return Err(WafError::Compilation(format!(
+            "nested location depth exceeds maximum limit ({MAX_NESTED_LOCATION_DEPTH})"
+        )));
     }
 
-    Ok(policy)
+    let env = srv_ctx.env;
+    for loc in locations {
+        let loc_mode_ov = lookup_location_overlay_mode(
+            env.overlay,
+            srv_ctx.srv_idx,
+            srv_ctx.server_names,
+            &loc.pattern,
+        );
+        let loc_waf_cfg = merge_inherited_waf_config_with_overlay(
+            &parent.waf_cfg,
+            parent.has_overlay_mode,
+            loc.waf.as_ref(),
+            loc_mode_ov,
+        );
+        let loc_has_overlay =
+            loc_mode_ov.is_some() || (parent.has_overlay_mode && !loc_waf_cfg.mode_explicit);
+
+        let effective_acl = if loc.access_rules.is_empty() {
+            parent.access_rules
+        } else {
+            &loc.access_rules
+        };
+        let effective_limit_reqs = if loc.limit_reqs.is_empty() {
+            parent.limit_reqs
+        } else {
+            &loc.limit_reqs
+        };
+        let effective_limit_conns = if loc.limit_conns.is_empty() {
+            parent.limit_conns
+        } else {
+            &loc.limit_conns
+        };
+
+        let policy = Arc::new(ScopedWafPolicy::compile_with_extra(
+            loc_waf_cfg.clone(),
+            effective_acl,
+            effective_limit_reqs.to_vec(),
+            effective_limit_conns.to_vec(),
+            ScopedCompileExtra {
+                limit_except: loc.limit_except.as_ref(),
+                custom_rules: env.custom_rules,
+                replay_cache: Some(Arc::clone(env.replay_cache)),
+                fallback_secret: Some(env.fallback_secret),
+            },
+        )?);
+
+        for &(id, _, _) in policy.crs.rule_catalog() {
+            if !all_rule_ids.contains(&id) {
+                all_rule_ids.push(id);
+            }
+        }
+
+        // Pre-order DFS: push parent location BEFORE recursing into `nested_locations`, matching
+        // `LocationRouter` and `SnapshotCompiler::compile_locations_ext_with_ctx` 1-for-1!
+        out.push(policy);
+
+        if !loc.nested_locations.is_empty() {
+            let child_parent = InheritedScopeState {
+                waf_cfg: loc_waf_cfg,
+                has_overlay_mode: loc_has_overlay,
+                access_rules: effective_acl,
+                limit_reqs: effective_limit_reqs,
+                limit_conns: effective_limit_conns,
+            };
+            flatten_locations_preorder_dfs(
+                &loc.nested_locations,
+                srv_ctx,
+                &child_parent,
+                all_rule_ids,
+                out,
+                depth.saturating_add(1),
+            )?;
+        }
+    }
+    Ok(())
 }
