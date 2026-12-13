@@ -36,10 +36,14 @@ use bytes::Bytes;
 use http::header::{self, HeaderValue};
 use nginora_acme::{
     ACME_TLS_ALPN_NAME, ACME_TLS_ALPN_PROTOCOL, AcmeChallenge, AcmeConfig, AcmeError, AcmeKeyType,
-    AcmeManager, Alpn01ChallengeMap, CertPersistence, FnCertUpdateSink, Http01ChallengeMap,
-    IssuedCertificate, MockAcmeCaClient, extract_http01_token, extract_tls_alpn01_acme_identifier,
-    generate_csr_async, generate_tls_alpn01_cert_async, is_valid_acme_token, sha256_pure,
-    sign_mock_certificate_chain, validate_acme_config, verify_secret_file_mode_0600,
+    AcmeManager, Alpn01ChallengeMap, BoxFuture, CertPersistence, CloudflareDnsProvider,
+    Dns01Provider, DnsHttpRequest, DnsHttpResponse, DnsHttpTransport, FnCertUpdateSink,
+    Http01ChallengeMap, InstantAcmeClient, IssuedCertificate, MockAcmeCaClient, Route53DnsProvider,
+    WebhookDnsProvider, dns01_record_fqdn, escape_xml_text, extract_http01_token,
+    extract_tls_alpn01_acme_identifier, generate_csr_async, generate_tls_alpn01_cert_async,
+    is_valid_acme_token, sha256_pure, sign_mock_certificate_chain, validate_acme_config,
+    validate_acme_record_fqdn, validate_dns_provider_https_url, validate_dns_provider_id,
+    validate_dns01_txt_value, verify_secret_file_mode_0600,
 };
 use nginora_config::{
     CompileOptions, DiagnosticCode, HeaderDirective, ListenConfig, LocationConfig,
@@ -47,20 +51,21 @@ use nginora_config::{
     SslConfig, WafConfig, WafMode, WafRuleset, compile_from_str_with_options,
 };
 use nginora_proxy::{
-    CertSource, CertStore, CompiledCert, CompiledResponsePolicy, LocalResponseWriter, NginoraProxy,
-    NginoraTlsAccept, ProxyRuntimeEngine, build_tls_settings,
+    CertSource, CertStore, CompiledCert, CompiledDownstreamSslPolicy, CompiledResponsePolicy,
+    LocalResponseWriter, NginoraProxy, NginoraTlsAccept, ProxyRuntimeEngine, SnapshotCompiler,
+    TlsCertError, build_tls_settings, configure_tls_acceptor_builder, read_private_key_zeroizing,
+    verify_private_key_permissions,
 };
 use nginora_telemetry::TelemetryHandle;
-use openssl::ssl::{
-    AlpnError, SslAcceptor, SslConnector, SslMethod, SslStream, SslVerifyMode, SslVersion,
-};
+use openssl::pkey::PKey;
+use openssl::ssl::{SslAcceptor, SslConnector, SslMethod, SslStream, SslVerifyMode, SslVersion};
 use openssl::x509::X509;
 use pingora_core::apps::ServerApp;
 use pingora_core::protocols::Stream;
 use pingora_core::protocols::tls::server::handshake_with_callback;
 use pingora_core::server::ShutdownWatch;
 use pingora_core::server::configuration::ServerConf;
-use pingora_proxy::{HttpProxy, Session};
+use pingora_proxy::{HttpProxy, ProxyHttp, Session};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream as TokioUnixStream;
 use tokio::sync::{oneshot, watch};
@@ -116,16 +121,17 @@ impl LivePingoraEdge {
         let mut tls_app = HttpProxy::new(tls_proxy, server_conf);
         tls_app.handle_init_modules();
 
-        // Verify `build_tls_settings` initializes cleanly and build matching `SslAcceptor` for
-        // in-process `UnixStream::pair()` `handshake_with_callback` testing under Seatbelt sandbox.
+        // Verify `build_tls_settings` initializes cleanly and build matching `SslAcceptor` wired
+        // via `configure_tls_acceptor_builder` for in-process `UnixStream::pair()` testing.
         let _verified_settings = build_tls_settings(Arc::clone(&engine.compiler.cert_store), true)?;
         let ssl_acceptor = Arc::new(build_socketpair_ssl_acceptor(
             Arc::clone(&engine.compiler.cert_store),
             true,
         )?);
-        let tls_callbacks = Arc::new(NginoraTlsAccept::new(Arc::clone(
-            &engine.compiler.cert_store,
-        )));
+        let tls_callbacks = Arc::new(NginoraTlsAccept::for_listener(
+            Arc::clone(&engine.compiler.cert_store),
+            VIRTUAL_TLS_ADDR,
+        ));
         let (tx, shutdown_rx) = watch::channel(false);
 
         Ok(Self {
@@ -211,39 +217,17 @@ impl Drop for LivePingoraEdge {
     }
 }
 
-fn select_wire_alpn<'a>(mut wire: &'a [u8], wanted: &[u8]) -> Option<&'a [u8]> {
-    while let Some((&len_byte, rest)) = wire.split_first() {
-        let len = usize::from(len_byte);
-        let proto = rest.get(..len)?;
-        if proto == wanted {
-            return Some(proto);
-        }
-        wire = rest.get(len..)?;
-    }
-    None
-}
-
 fn build_socketpair_ssl_acceptor(
     cert_store: Arc<ArcSwap<CertStore>>,
     enable_h2: bool,
 ) -> TestResult<SslAcceptor> {
     let mut builder = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls())?;
-    builder.set_min_proto_version(Some(SslVersion::TLS1_2))?;
-    builder.set_alpn_select_callback(move |ssl, client_wire| {
-        if let Some(sni) = ssl.servername(openssl::ssl::NameType::HOST_NAME)
-            && cert_store.load().resolve_alpn_challenge(sni).is_some()
-            && let Some(acme_proto) = select_wire_alpn(client_wire, b"acme-tls/1")
-        {
-            return Ok(acme_proto);
-        }
-        if enable_h2 && let Some(h2) = select_wire_alpn(client_wire, b"h2") {
-            return Ok(h2);
-        }
-        if let Some(h1) = select_wire_alpn(client_wire, b"http/1.1") {
-            return Ok(h1);
-        }
-        Err(AlpnError::NOACK)
-    });
+    configure_tls_acceptor_builder(
+        &mut builder,
+        cert_store,
+        Some(VIRTUAL_TLS_ADDR.to_owned()),
+        enable_h2,
+    )?;
     Ok(builder.build())
 }
 
@@ -790,31 +774,127 @@ async fn tls_alpn01_validation_cert_generation_rfc8737_and_live_handshake() -> T
 
     let edge = LivePingoraEdge::start(&cfg, Http01ChallengeMap::new(), Some(store_with_challenge))?;
 
-    // ACME CA connects over TLS socketpair advertising RFC 7301 length-prefixed `\x0aacme-tls/1`
+    // ACME CA connects over TLS socketpair advertising exclusive RFC 7301 `\x0aacme-tls/1`:
+    // 1) Over `HttpProxy<NginoraProxy>` (`ServerApp::process_new`), Pingora completes the TLS
+    //    handshake presenting the critical `id-pe-acmeIdentifier` cert and immediately closes the
+    //    non-HTTP `acme-tls/1` stream (`read` == 0 EOF, zero HTTP processed per RFC 8737 §3).
+    // 2) Over a direct `Session::new_h1(Box::new(tls_stream))`, `NginoraProxy` (`NGN-SEC-008`)
+    //    also explicitly rejects any attempted HTTP request over `acme-tls/1` with `421`!
     let client_sock_alpn = edge.open_live_tls_socketpair()?;
-    let (negotiated_alpn, peer_der) = tokio::task::spawn_blocking(move || -> TestResult<_> {
-        let ssl_stream = handshake_tls_client_sync(
-            client_sock_alpn,
-            "alpn.example.test",
-            Some(b"\x0aacme-tls/1"),
-        )?;
-        let selected = ssl_stream
-            .ssl()
-            .selected_alpn_protocol()
-            .map(|b| String::from_utf8_lossy(b).into_owned());
-        let peer_cert = ssl_stream
-            .ssl()
-            .peer_certificate()
-            .ok_or("missing peer X.509 certificate during acme-tls/1 handshake")?;
-        Ok((selected, peer_cert.to_der()?))
-    })
-    .await??;
+    let (negotiated_alpn, peer_der, post_handshake_eof) =
+        tokio::task::spawn_blocking(move || -> TestResult<_> {
+            let mut ssl_stream = handshake_tls_client_sync(
+                client_sock_alpn,
+                "alpn.example.test",
+                Some(b"\x0aacme-tls/1"),
+            )?;
+            let selected = ssl_stream
+                .ssl()
+                .selected_alpn_protocol()
+                .map(|b| String::from_utf8_lossy(b).into_owned());
+            let peer_cert = ssl_stream
+                .ssl()
+                .peer_certificate()
+                .ok_or("missing peer X.509 certificate during acme-tls/1 handshake")?;
+            let der = peer_cert.to_der()?;
+            let mut probe = [0_u8; 16];
+            let eof = match ssl_stream.read(&mut probe) {
+                Ok(0) => true,
+                Err(_) => true,
+                Ok(_) => false,
+            };
+            Ok((selected, der, eof))
+        })
+        .await??;
 
     assert_eq!(negotiated_alpn.as_deref(), Some(ACME_TLS_ALPN_NAME));
+    assert!(
+        post_handshake_eof,
+        "HttpProxy must close non-HTTP `acme-tls/1` validation connections immediately after handshake"
+    );
     let wire_acme_digest = extract_tls_alpn01_acme_identifier(&peer_der)?;
     assert_eq!(
         wire_acme_digest, sample_digest,
         "peer X.509 certificate presented over TLS must carry matching critical id-pe-acmeIdentifier"
+    );
+
+    // Direct `ProxyHttp` defense-in-depth check (`NGN-SEC-008`): if an `acme-tls/1` stream ever
+    // reaches `NginoraProxy::{early_request_filter, request_filter}`, it returns `421 Misdirected Request`.
+    {
+        let (c_std, s_std) = StdUnixStream::pair()?;
+        s_std.set_nonblocking(true)?;
+        c_std.set_nonblocking(false)?;
+        c_std.set_read_timeout(Some(Duration::from_secs(3)))?;
+        c_std.set_write_timeout(Some(Duration::from_secs(3)))?;
+        let s_async = TokioUnixStream::from_std(s_std)?;
+        let acceptor = Arc::clone(&edge.ssl_acceptor);
+        let callbacks = Arc::clone(&edge.tls_callbacks);
+        let direct_proxy = edge
+            .engine
+            .proxy_for_listener(VIRTUAL_TLS_ADDR, true, false);
+
+        let srv_fut = tokio::spawn(async move {
+            let tls_stream =
+                handshake_with_callback(&acceptor, s_async, callbacks.as_ref()).await?;
+            let mut sess = Session::new_h1(Box::new(tls_stream));
+            let got = sess.as_downstream_mut().read_request().await?;
+            assert!(got);
+            let mut ctx = direct_proxy.new_ctx();
+            direct_proxy
+                .early_request_filter(&mut sess, &mut ctx)
+                .await?;
+            let short = direct_proxy.request_filter(&mut sess, &mut ctx).await?;
+            assert!(short);
+            Ok::<_, Box<dyn StdError + Send + Sync>>(ctx.local_status)
+        });
+
+        let wire_421 = tokio::task::spawn_blocking(move || -> TestResult<ParsedWireResponse> {
+            let mut ssl_stream =
+                handshake_tls_client_sync(c_std, "alpn.example.test", Some(b"\x0aacme-tls/1"))?;
+            send_http1_over_tls_sync(
+                &mut ssl_stream,
+                b"GET /status HTTP/1.1\r\nHost: alpn.example.test\r\nConnection: close\r\n\r\n",
+                false,
+            )
+        })
+        .await??;
+
+        let local_code = srv_fut.await??;
+        assert_eq!(local_code, Some(421));
+        assert_eq!(wire_421.status_code, 421);
+    }
+
+    // NGN-SEC-008: While the `acme-tls/1` challenge is STILL active, a normal HTTPS client
+    // offering `http/1.1` MUST receive `Production Leaf CA` (never the ephemeral challenge cert),
+    // and a mixed ALPN offer (`acme-tls/1` + `http/1.1`) MUST be rejected with a fatal TLS alert!
+    let concurrent_https_sock = edge.open_live_tls_socketpair()?;
+    let concurrent_issuer = tokio::task::spawn_blocking(move || -> TestResult<String> {
+        let ssl_stream = handshake_tls_client_sync(
+            concurrent_https_sock,
+            "alpn.example.test",
+            Some(b"\x08http/1.1"),
+        )?;
+        let peer_cert = ssl_stream
+            .ssl()
+            .peer_certificate()
+            .ok_or("missing concurrent production cert")?;
+        Ok(extract_x509_issuer_cn(&peer_cert))
+    })
+    .await??;
+    assert_eq!(concurrent_issuer, "Production Leaf CA");
+
+    let mixed_alpn_sock = edge.open_live_tls_socketpair()?;
+    let mixed_alpn_res = tokio::task::spawn_blocking(move || {
+        handshake_tls_client_sync(
+            mixed_alpn_sock,
+            "alpn.example.test",
+            Some(b"\x0aacme-tls/1\x08http/1.1"),
+        )
+    })
+    .await?;
+    assert!(
+        mixed_alpn_res.is_err(),
+        "RFC 8737 mixed ALPN offer (`acme-tls/1` + `http/1.1`) must fail handshake"
     );
 
     // Clear the ephemeral ALPN challenge atomically and verify normal HTTPS serves `Production Leaf CA`
@@ -891,6 +971,39 @@ async fn tls_alpn01_validation_cert_generation_rfc8737_and_live_handshake() -> T
         e2e_alpn01.is_empty(),
         "ephemeral acme-tls/1 validation cert must be cleaned up after issuance"
     );
+
+    // NGN-SEC-064 & NGN-SEC-037: Managed-domain allowlist/cooldown + cert/key & SAN mismatch rejection
+    assert!(matches!(
+        mgr.renew_domain_now("unmanaged.example.test").await,
+        Err(AcmeError::DomainNotManaged { .. })
+    ));
+    assert!(matches!(
+        mgr.renew_domain_now("alpn.example.test").await,
+        Err(AcmeError::RenewalCooldown { .. })
+    ));
+
+    let mismatched_key_res = CompiledCert::from_pem_async(
+        prod_bundle.fullchain_pem.as_bytes().to_vec(),
+        val_cert.privkey_pem.expose().as_bytes().to_vec(),
+        CertSource::Api,
+        vec!["alpn.example.test".to_owned()],
+        None,
+    )
+    .await;
+    assert!(matches!(mismatched_key_res, Err(TlsCertError::KeyMismatch)));
+
+    let mismatched_domain_res = CompiledCert::from_pem_async(
+        prod_bundle.fullchain_pem.as_bytes().to_vec(),
+        prod_bundle.privkey_pem.expose().as_bytes().to_vec(),
+        CertSource::Api,
+        vec!["other-tenant.example.test".to_owned()],
+        None,
+    )
+    .await;
+    assert!(matches!(
+        mismatched_domain_res,
+        Err(TlsCertError::DomainMismatch { .. })
+    ));
 
     Ok(())
 }
@@ -1077,7 +1190,13 @@ async fn atomic_0600_persistence_permissions_and_multi_node_lease_locks() -> Tes
             .is_some()
     );
 
-    // 3e. Multi-node HA lease lock (`0600`) contention & release
+    // 3e. Multi-node HA lease lock (`0600`) contention & release + NGN-SEC-070 symlink rejection
+    let symlink_path = temp.path().join("privkey-symlink.pem");
+    std::os::unix::fs::symlink(&privkey_path, &symlink_path)?;
+    assert!(matches!(
+        verify_secret_file_mode_0600(&symlink_path),
+        Err(AcmeError::SymlinkRejected { .. })
+    ));
     let lease = store
         .try_acquire_lease("api.example.test", Duration::from_secs(300))
         .await?;
@@ -1621,6 +1740,832 @@ async fn lock_free_epoch_swap_and_acme_cert_rotation_during_live_tls_connections
     assert_eq!(new_issuer, "Nginora Offline Mock ACME CA");
     assert_eq!(new_epoch_hdr.as_deref(), Some("2"));
     assert_eq!(new_body, "epoch-2-payload");
+
+    Ok(())
+}
+
+// ============================================================================
+// 7. Wave 4 Security Regressions: `NGN-SEC-002` (mTLS & TLS 1.3), `NGN-SEC-036`
+//    (HTTP/1.1 `Host`/SNI `421` & Per-Listener CertStore), `NGN-SEC-054` (`0o077` Keys)
+// ============================================================================
+
+/// Generates a real X.509 Client CA (`ca_pem`) plus a signed client leaf certificate and PKCS#8
+/// private key (`client_cert_pem`, `client_key_pem`) for live OpenSSL mTLS handshake testing.
+fn generate_client_ca_and_leaf(
+    ca_cn: &str,
+    client_cn: &str,
+) -> TestResult<(String, String, String)> {
+    use rcgen::{
+        BasicConstraints, CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose,
+        IsCa, KeyPair, KeyUsagePurpose, PKCS_ECDSA_P256_SHA256,
+    };
+
+    let mut ca_params = CertificateParams::default();
+    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    ca_params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+    let mut ca_dn = DistinguishedName::new();
+    ca_dn.push(DnType::CommonName, ca_cn);
+    ca_params.distinguished_name = ca_dn;
+    let ca_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)?;
+    let ca_cert = ca_params.self_signed(&ca_key)?;
+
+    let mut client_params = CertificateParams::new(vec![client_cn.to_owned()])?;
+    let mut client_dn = DistinguishedName::new();
+    client_dn.push(DnType::CommonName, client_cn);
+    client_params.distinguished_name = client_dn;
+    client_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
+    let client_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)?;
+    let client_cert = client_params.signed_by(&client_key, &ca_cert, &ca_key)?;
+
+    Ok((ca_cert.pem(), client_cert.pem(), client_key.serialize_pem()))
+}
+
+fn handshake_mtls_client_sync(
+    client_sock: StdUnixStream,
+    sni_hostname: &str,
+    client_identity: Option<(&[u8], &[u8])>,
+    max_tls_version: Option<SslVersion>,
+) -> TestResult<SslStream<StdUnixStream>> {
+    let mut builder = SslConnector::builder(SslMethod::tls_client())?;
+    builder.set_verify(SslVerifyMode::NONE);
+    builder.set_alpn_protos(b"\x08http/1.1")?;
+    if let Some(max_ver) = max_tls_version {
+        builder.set_max_proto_version(Some(max_ver))?;
+    }
+    if let Some((c_pem, k_pem)) = client_identity {
+        let x509 = X509::from_pem(c_pem)?;
+        let pkey = PKey::private_key_from_pem(k_pem)?;
+        builder.set_certificate(&x509)?;
+        builder.set_private_key(&pkey)?;
+    }
+    let connector = builder.build();
+    let mut ssl_cfg = connector.configure()?;
+    ssl_cfg.set_verify_hostname(false);
+    Ok(ssl_cfg.connect(sni_hostname, client_sock)?)
+}
+
+#[tokio::test]
+async fn sec_002_036_054_downstream_mtls_tls13_h1_421_coalescing_and_static_key_perms() -> TestResult
+{
+    // 7a. NGN-SEC-002: Reject deprecated TLSv1.0/TLSv1.1 in `CompiledDownstreamSslPolicy`
+    let deprecated_ssl = SslConfig {
+        protocols: vec!["TLSv1.1".to_owned(), "TLSv1.2".to_owned()],
+        ..SslConfig::default()
+    };
+    assert!(matches!(
+        CompiledDownstreamSslPolicy::from_ssl_config(&deprecated_ssl, None),
+        Err(TlsCertError::InvalidSslPolicy(_))
+    ));
+
+    // Generate two independent Client CAs (`CA-Admin` vs `CA-Partner`) to test both mTLS (`NGN-SEC-002`)
+    // and cross-CA / cross-policy HTTP/1.1 connection coalescing `421` (`NGN-SEC-036`)!
+    let (
+        (ca_admin_pem, client_admin_cert, client_admin_key),
+        (ca_partner_pem, _client_partner_cert, _client_partner_key),
+        (_, untrusted_client_cert, untrusted_client_key),
+        public_srv_bundle,
+        admin_srv_bundle,
+        partner_srv_bundle,
+    ) = tokio::task::spawn_blocking(|| -> TestResult<_> {
+        let ca_a = generate_client_ca_and_leaf("Nginora Admin Client CA", "svc-admin.client.test")?;
+        let ca_b =
+            generate_client_ca_and_leaf("Nginora Partner Client CA", "svc-partner.client.test")?;
+        let rogue = generate_client_ca_and_leaf("Untrusted Rogue CA", "rogue.client.test")?;
+        let pub_srv = sign_mock_certificate_chain(
+            &["public.example.test".to_owned()],
+            AcmeKeyType::EcdsaP256,
+            Duration::from_secs(30 * 86_400),
+            "Public VHost CA",
+        )?;
+        let adm_srv = sign_mock_certificate_chain(
+            &["mtls-admin.example.test".to_owned()],
+            AcmeKeyType::EcdsaP256,
+            Duration::from_secs(30 * 86_400),
+            "Admin mTLS VHost CA",
+        )?;
+        let part_srv = sign_mock_certificate_chain(
+            &["mtls-partner.example.test".to_owned()],
+            AcmeKeyType::EcdsaP256,
+            Duration::from_secs(30 * 86_400),
+            "Partner mTLS VHost CA",
+        )?;
+        Ok((ca_a, ca_b, rogue, pub_srv, adm_srv, part_srv))
+    })
+    .await??;
+
+    let tmp = tempfile::tempdir()?;
+    let ca_admin_file = tmp.path().join("ca_admin.pem");
+    let ca_partner_file = tmp.path().join("ca_partner.pem");
+    std::fs::write(&ca_admin_file, ca_admin_pem.as_bytes())?;
+    std::fs::write(&ca_partner_file, ca_partner_pem.as_bytes())?;
+
+    let ssl_admin_cfg = SslConfig {
+        verify_client: Some("on".to_owned()),
+        client_certificate: Some(ca_admin_file.to_string_lossy().into_owned()),
+        protocols: vec!["TLSv1.3".to_owned()],
+        ..SslConfig::default()
+    };
+    let ssl_partner_cfg = SslConfig {
+        verify_client: Some("on".to_owned()),
+        client_certificate: Some(ca_partner_file.to_string_lossy().into_owned()),
+        protocols: vec!["TLSv1.3".to_owned()],
+        ..SslConfig::default()
+    };
+
+    let policy_admin = CompiledDownstreamSslPolicy::from_ssl_config(
+        &ssl_admin_cfg,
+        Some(ca_admin_pem.as_bytes()),
+    )?;
+    let policy_partner = CompiledDownstreamSslPolicy::from_ssl_config(
+        &ssl_partner_cfg,
+        Some(ca_partner_pem.as_bytes()),
+    )?;
+    assert!(!policy_admin.allow_tls12 && policy_admin.allow_tls13);
+
+    let cert_public = compile_issued_to_proxy_cert(&public_srv_bundle).await?;
+    let cert_admin = Arc::new(
+        CompiledCert::from_pem_async(
+            admin_srv_bundle.fullchain_pem.as_bytes().to_vec(),
+            admin_srv_bundle.privkey_pem.expose().as_bytes().to_vec(),
+            CertSource::File,
+            vec!["mtls-admin.example.test".to_owned()],
+            Some("on".to_owned()),
+        )
+        .await?
+        .with_ssl_policy(policy_admin),
+    );
+    let cert_partner = Arc::new(
+        CompiledCert::from_pem_async(
+            partner_srv_bundle.fullchain_pem.as_bytes().to_vec(),
+            partner_srv_bundle.privkey_pem.expose().as_bytes().to_vec(),
+            CertSource::File,
+            vec!["mtls-partner.example.test".to_owned()],
+            Some("on".to_owned()),
+        )
+        .await?
+        .with_ssl_policy(policy_partner),
+    );
+
+    let mut store = CertStore::new(false);
+    store.insert_for_listeners(
+        &[(VIRTUAL_TLS_ADDR.to_owned(), true)],
+        Arc::clone(&cert_public),
+        false,
+    );
+    store.insert_for_listeners(
+        &[(VIRTUAL_TLS_ADDR.to_owned(), false)],
+        Arc::clone(&cert_admin),
+        false,
+    );
+    store.insert_for_listeners(
+        &[(VIRTUAL_TLS_ADDR.to_owned(), false)],
+        Arc::clone(&cert_partner),
+        false,
+    );
+
+    // NGN-SEC-036: Verify per-listener SNI isolation (`127.0.0.1:29443` strict `reject_unknown_sni`
+    // does NOT leak `public.example.test` default_server from `VIRTUAL_TLS_ADDR`)
+    let mut isolated_store = store.clone();
+    isolated_store.insert_for_listeners(
+        &[("127.0.0.1:29443".to_owned(), true)],
+        Arc::clone(&cert_admin),
+        true,
+    );
+    assert!(
+        isolated_store
+            .resolve_sni_for_listener(Some("127.0.0.1:29443"), Some("unknown.example.test"))
+            .is_none()
+    );
+    assert!(
+        isolated_store
+            .resolve_sni_for_listener(Some(VIRTUAL_TLS_ADDR), Some("unknown.example.test"))
+            .is_some()
+    );
+
+    let mut cfg = NginoraConfig::default();
+    cfg.http.servers.push(ServerConfig {
+        listens: vec![ListenConfig {
+            addr: VIRTUAL_TLS_ADDR.to_owned(),
+            ssl: true,
+            default_server: true,
+            ..ListenConfig::default()
+        }],
+        server_names: vec!["public.example.test".to_owned()],
+        locations: vec![LocationConfig {
+            modifier: LocationModifier::Exact,
+            pattern: "/info".to_owned(),
+            return_directive: Some(ReturnDirective {
+                status: 200,
+                body_or_url: Some("public-ok".to_owned()),
+            }),
+            ..LocationConfig::default()
+        }],
+        ..ServerConfig::default()
+    });
+    cfg.http.servers.push(ServerConfig {
+        listens: vec![ListenConfig {
+            addr: VIRTUAL_TLS_ADDR.to_owned(),
+            ssl: true,
+            ..ListenConfig::default()
+        }],
+        server_names: vec!["mtls-admin.example.test".to_owned()],
+        ssl: ssl_admin_cfg,
+        add_headers: vec![HeaderDirective {
+            name: "X-Mtls-Verify".to_owned(),
+            value: "$ssl_client_verify|$ssl_protocol|$ssl_client_s_dn".to_owned(),
+            always: true,
+            inherit: false,
+        }],
+        locations: vec![LocationConfig {
+            modifier: LocationModifier::Exact,
+            pattern: "/info".to_owned(),
+            return_directive: Some(ReturnDirective {
+                status: 200,
+                body_or_url: Some("admin-mtls-ok".to_owned()),
+            }),
+            ..LocationConfig::default()
+        }],
+        ..ServerConfig::default()
+    });
+    cfg.http.servers.push(ServerConfig {
+        listens: vec![ListenConfig {
+            addr: VIRTUAL_TLS_ADDR.to_owned(),
+            ssl: true,
+            ..ListenConfig::default()
+        }],
+        server_names: vec!["mtls-partner.example.test".to_owned()],
+        ssl: ssl_partner_cfg,
+        locations: vec![LocationConfig {
+            modifier: LocationModifier::Exact,
+            pattern: "/info".to_owned(),
+            return_directive: Some(ReturnDirective {
+                status: 200,
+                body_or_url: Some("partner-mtls-ok".to_owned()),
+            }),
+            ..LocationConfig::default()
+        }],
+        ..ServerConfig::default()
+    });
+
+    let edge = LivePingoraEdge::start(&cfg, Http01ChallengeMap::new(), Some(store))?;
+
+    // 7b. TLS 1.2 client rejected on `ssl_protocols TLSv1.3;` vhost (`NGN-SEC-002`)
+    {
+        let sock = edge.open_live_tls_socketpair()?;
+        let c_cert = client_admin_cert.clone();
+        let c_key = client_admin_key.clone();
+        let res = tokio::task::spawn_blocking(move || {
+            handshake_mtls_client_sync(
+                sock,
+                "mtls-admin.example.test",
+                Some((c_cert.as_bytes(), c_key.as_bytes())),
+                Some(SslVersion::TLS1_2),
+            )
+        })
+        .await?;
+        assert!(
+            res.is_err(),
+            "TLS 1.2 client must be rejected when server enforces `ssl_protocols TLSv1.3;`"
+        );
+    }
+
+    // 7c. Missing client cert AND untrusted rogue client cert rejected on `ssl_verify_client on;`
+    // (Note: in TLS 1.3, client `SSL_connect` returns after sending Client `Finished` 0.5-RTT before
+    // reading the server's `certificate_required`/`unknown_ca` fatal TLS alert, so either the client
+    // handshake itself OR the first TLS read returns the fatal alert error with zero HTTP response!)
+    {
+        let sock_no_cert = edge.open_live_tls_socketpair()?;
+        let no_cert_res = tokio::task::spawn_blocking(move || -> TestResult<ParsedWireResponse> {
+            let mut stream =
+                handshake_mtls_client_sync(sock_no_cert, "mtls-admin.example.test", None, None)?;
+            send_http1_over_tls_sync(
+                &mut stream,
+                b"GET /info HTTP/1.1\r\nHost: mtls-admin.example.test\r\nConnection: close\r\n\r\n",
+                false,
+            )
+        })
+        .await?;
+        assert!(
+            no_cert_res.is_err(),
+            "missing client certificate must fail TLS 1.3 mTLS (`certificate_required` alert), got {no_cert_res:?}"
+        );
+
+        let sock_rogue = edge.open_live_tls_socketpair()?;
+        let rogue_res = tokio::task::spawn_blocking(move || -> TestResult<ParsedWireResponse> {
+            let mut stream = handshake_mtls_client_sync(
+                sock_rogue,
+                "mtls-admin.example.test",
+                Some((
+                    untrusted_client_cert.as_bytes(),
+                    untrusted_client_key.as_bytes(),
+                )),
+                None,
+            )?;
+            send_http1_over_tls_sync(
+                &mut stream,
+                b"GET /info HTTP/1.1\r\nHost: mtls-admin.example.test\r\nConnection: close\r\n\r\n",
+                false,
+            )
+        })
+        .await?;
+        assert!(
+            rogue_res.is_err(),
+            "untrusted client certificate must fail TLS 1.3 mTLS (`unknown_ca` alert), got {rogue_res:?}"
+        );
+    }
+
+    // 7d. Valid CA-signed client cert over TLS 1.3 succeeds, populates `$ssl_client_*`, AND
+    // attempting HTTP/1.1 `Host: mtls-partner.example.test` (different CA fingerprint!) on the
+    // same TLS session returns `421 Misdirected Request` (`NGN-SEC-002` + `NGN-SEC-036`)!
+    {
+        let sock_valid = edge.open_live_tls_socketpair()?;
+        let (resp_ok, resp_cross_ca_421) =
+            tokio::task::spawn_blocking(move || -> TestResult<_> {
+                let mut stream = handshake_mtls_client_sync(
+                    sock_valid,
+                    "mtls-admin.example.test",
+                    Some((client_admin_cert.as_bytes(), client_admin_key.as_bytes())),
+                    None,
+                )?;
+                let r1 = send_http1_over_tls_sync(
+                    &mut stream,
+                    b"GET /info HTTP/1.1\r\nHost: mtls-admin.example.test\r\nConnection: keep-alive\r\n\r\n",
+                    false,
+                )?;
+                let r2 = send_http1_over_tls_sync(
+                    &mut stream,
+                    b"GET /info HTTP/1.1\r\nHost: mtls-partner.example.test\r\nConnection: close\r\n\r\n",
+                    false,
+                )?;
+                Ok((r1, r2))
+            })
+            .await??;
+
+        assert_eq!(resp_ok.status_code, 200);
+        assert_eq!(resp_ok.body_utf8(), "admin-mtls-ok");
+        let mtls_hdr = resp_ok
+            .header("x-mtls-verify")
+            .ok_or("missing X-Mtls-Verify header")?;
+        assert!(
+            mtls_hdr.starts_with("SUCCESS|TLSv1.3|")
+                && mtls_hdr.contains("CN=svc-admin.client.test"),
+            "unexpected mTLS metadata header: {mtls_hdr}"
+        );
+        assert_eq!(
+            resp_cross_ca_421.status_code, 421,
+            "HTTP/1.1 Host coalescing across distinct `ssl_client_certificate` CAs must return 421"
+        );
+    }
+
+    // 7e. NGN-SEC-036: HTTP/1.1 connection negotiated with SNI `public.example.test` (`verify_client off`)
+    // sending `Host: mtls-admin.example.test` (`verify_client on`) MUST return `421 Misdirected Request`!
+    {
+        let sock_pub = edge.open_live_tls_socketpair()?;
+        let resp_421 = tokio::task::spawn_blocking(move || -> TestResult<ParsedWireResponse> {
+            let mut stream =
+                handshake_mtls_client_sync(sock_pub, "public.example.test", None, None)?;
+            send_http1_over_tls_sync(
+                &mut stream,
+                b"GET /info HTTP/1.1\r\nHost: mtls-admin.example.test\r\nConnection: close\r\n\r\n",
+                false,
+            )
+        })
+        .await??;
+        assert_eq!(resp_421.status_code, 421);
+    }
+
+    // 7f. NGN-SEC-054 & NGN-SEC-037: Static `ssl_certificate_key` `0o077` & symlink rejection +
+    // `SnapshotCompiler::reload_certificates_async` preserving dynamic `CertSource::Acme` certs!
+    let static_cert_path = tmp.path().join("static_srv.crt");
+    let static_key_path = tmp.path().join("static_srv.key");
+    let symlink_key_path = tmp.path().join("symlink_srv.key");
+    std::fs::write(
+        &static_cert_path,
+        public_srv_bundle.fullchain_pem.as_bytes(),
+    )?;
+    std::fs::write(
+        &static_key_path,
+        public_srv_bundle.privkey_pem.expose().as_bytes(),
+    )?;
+
+    // Mode `0644` (world-readable) MUST fail closed!
+    std::fs::set_permissions(&static_key_path, std::fs::Permissions::from_mode(0o644))?;
+    assert!(matches!(
+        verify_private_key_permissions(&static_key_path),
+        Err(TlsCertError::InsecureKeyPermissions { .. })
+    ));
+    assert!(matches!(
+        read_private_key_zeroizing(&static_key_path),
+        Err(TlsCertError::InsecureKeyPermissions { .. })
+    ));
+
+    // Mode `0600` passes directly, while a symlink pointing to `0600` key STILL fails closed!
+    std::fs::set_permissions(&static_key_path, std::fs::Permissions::from_mode(0o600))?;
+    std::os::unix::fs::symlink(&static_key_path, &symlink_key_path)?;
+    assert!(matches!(
+        verify_private_key_permissions(&symlink_key_path),
+        Err(TlsCertError::InsecureKeyPermissions { .. })
+    ));
+    assert!(matches!(
+        CompiledCert::from_files_async(
+            static_cert_path.clone(),
+            symlink_key_path,
+            CertSource::File,
+            vec!["public.example.test".to_owned()],
+            None,
+        )
+        .await,
+        Err(TlsCertError::InsecureKeyPermissions { .. })
+    ));
+    let zeroized_bytes = read_private_key_zeroizing(&static_key_path)?;
+    assert!(!zeroized_bytes.is_empty());
+
+    // Verify `SnapshotCompiler::reload_certificates_async` loads `0600` static certs AND preserves
+    // dynamically issued `CertSource::Acme` certs (`merge_dynamic_from`)!
+    let compiler = SnapshotCompiler::new();
+    let dynamic_acme_bundle = tokio::task::spawn_blocking(|| {
+        sign_mock_certificate_chain(
+            &["dynamic-acme.example.test".to_owned()],
+            AcmeKeyType::EcdsaP256,
+            Duration::from_secs(30 * 86_400),
+            "Dynamic ACME CA",
+        )
+    })
+    .await??;
+    let dynamic_acme_compiled = compile_issued_to_proxy_cert(&dynamic_acme_bundle).await?;
+    compiler
+        .cert_store
+        .rcu(|cur| cur.with_upserted_cert(Arc::clone(&dynamic_acme_compiled), false));
+
+    let mut reload_cfg = NginoraConfig::default();
+    reload_cfg.http.servers.push(ServerConfig {
+        listens: vec![ListenConfig {
+            addr: VIRTUAL_TLS_ADDR.to_owned(),
+            ssl: true,
+            default_server: true,
+            ..ListenConfig::default()
+        }],
+        server_names: vec!["public.example.test".to_owned()],
+        ssl: SslConfig {
+            certificate: Some(static_cert_path.to_string_lossy().into_owned()),
+            certificate_key: Some(SecretString::new(
+                static_key_path.to_string_lossy().into_owned(),
+            )),
+            ..SslConfig::default()
+        },
+        ..ServerConfig::default()
+    });
+    let loaded_static = compiler
+        .reload_certificates_async(Arc::new(reload_cfg))
+        .await?;
+    assert_eq!(loaded_static, 1);
+    let post_reload_store = compiler.cert_store.load();
+    assert!(
+        post_reload_store
+            .resolve_sni(Some("public.example.test"))
+            .is_some()
+    );
+    assert!(
+        post_reload_store
+            .resolve_sni(Some("dynamic-acme.example.test"))
+            .is_some(),
+        "reload_certificates_async must preserve dynamic ACME certificates across SIGHUP reloads"
+    );
+
+    Ok(())
+}
+
+// ============================================================================
+// 8. Wave 4 Security Regressions: `NGN-SEC-040` & `NGN-SEC-062`
+//    (DNS-01 HTTPS/SSRF/Redirects, Route53 XML Escaping & Provider ID Hardening)
+// ============================================================================
+
+struct RedirectFollowingBadTransport;
+
+impl DnsHttpTransport for RedirectFollowingBadTransport {
+    fn execute(
+        &self,
+        _request: DnsHttpRequest,
+    ) -> BoxFuture<'static, Result<DnsHttpResponse, AcmeError>> {
+        Box::pin(async {
+            Ok(DnsHttpResponse {
+                status: 200,
+                body: String::new(),
+            })
+        })
+    }
+
+    fn redirects_disabled(&self) -> bool {
+        false
+    }
+}
+
+struct RecordingDnsTransport {
+    captured: ArcSwap<Vec<DnsHttpRequest>>,
+    canned_status: u16,
+    canned_body: String,
+}
+
+impl RecordingDnsTransport {
+    fn new(status: u16, body: impl Into<String>) -> Self {
+        Self {
+            captured: ArcSwap::from_pointee(Vec::new()),
+            canned_status: status,
+            canned_body: body.into(),
+        }
+    }
+
+    fn requests(&self) -> Arc<Vec<DnsHttpRequest>> {
+        self.captured.load_full()
+    }
+}
+
+impl DnsHttpTransport for RecordingDnsTransport {
+    fn execute(
+        &self,
+        request: DnsHttpRequest,
+    ) -> BoxFuture<'static, Result<DnsHttpResponse, AcmeError>> {
+        self.captured.rcu(|cur| {
+            let mut next = (**cur).clone();
+            next.push(request.clone());
+            next
+        });
+        let status = self.canned_status;
+        let body = self.canned_body.clone();
+        Box::pin(async move { Ok(DnsHttpResponse { status, body }) })
+    }
+}
+
+#[tokio::test]
+async fn sec_040_062_dns01_https_ssrf_redirects_route53_xml_and_provider_id_hardening() -> TestResult
+{
+    // 8a. NGN-SEC-040: Mandatory `https://`, SSRF IP/host blocklist (incl. IPv4-mapped IPv6), & no-redirect transport
+    for forbidden_url in [
+        "http://api.cloudflare.com/client/v4",
+        "https://localhost/dns-hook",
+        "https://sub.localhost/dns-hook",
+        "https://printer.local/dns-hook",
+        "https://metadata.google.internal/computeMetadata/v1/",
+        "https://127.0.0.1:8443/hook",
+        "https://10.0.0.12/hook",
+        "https://169.254.169.254/latest/meta-data",
+        "https://[::1]:8443/hook",
+        "https://[::ffff:127.0.0.1]/hook",
+        "https://[::ffff:169.254.169.254]/hook",
+        "https://token@dns.example.com/hook",
+        "https://dns.example.com/hook#frag",
+    ] {
+        assert!(
+            validate_dns_provider_https_url(forbidden_url).is_err(),
+            "SSRF/HTTPS validator must reject `{forbidden_url}`"
+        );
+    }
+    assert!(validate_dns_provider_https_url("https://dns-hook.example.com/v1/acme").is_ok());
+
+    let bad_transport: Arc<dyn DnsHttpTransport> = Arc::new(RedirectFollowingBadTransport);
+    assert!(
+        Route53DnsProvider::try_new(
+            "Z123456ABCDEF",
+            SecretString::new("r53-secret"),
+            Duration::ZERO,
+            Arc::clone(&bad_transport),
+        )
+        .is_err()
+    );
+    assert!(
+        CloudflareDnsProvider::try_new(
+            "cf_zone_01",
+            SecretString::new("cf-secret"),
+            Duration::ZERO,
+            Arc::clone(&bad_transport),
+        )
+        .is_err()
+    );
+    assert!(
+        WebhookDnsProvider::try_new(
+            "https://dns-hook.example.com/v1/acme",
+            Some(SecretString::new("wh-secret")),
+            Duration::ZERO,
+            bad_transport,
+        )
+        .is_err()
+    );
+
+    // 8b. NGN-SEC-062: Strict RFC 1123 FQDNs, base64url TXT values, `[A-Za-z0-9_-]+` provider IDs, and XML escaping
+    assert_eq!(
+        escape_xml_text("<Action>&\"'evil</Action>"),
+        "&lt;Action&gt;&amp;&quot;&apos;evil&lt;/Action&gt;"
+    );
+    for bad_domain in [
+        "localhost",
+        "bad_label.example.com",
+        "<script>.example.com",
+        "-leading.example.com",
+        "example.123",
+    ] {
+        assert!(
+            dns01_record_fqdn(bad_domain).is_err(),
+            "dns01_record_fqdn must reject `{bad_domain}`"
+        );
+    }
+    assert!(validate_acme_record_fqdn("evil.example.com").is_err());
+    assert!(validate_dns01_txt_value("route53", "bad</Value><Change>").is_err());
+    assert!(validate_dns_provider_id("route53", "hosted_zone_id", "Z123/../../evil").is_err());
+    assert!(validate_dns_provider_id("cloudflare", "zone_id", "zone?admin=1").is_err());
+
+    // Malicious Cloudflare `result.id` path traversal rejected before storing record ID!
+    let cf_malicious_transport = Arc::new(RecordingDnsTransport::new(
+        200,
+        r#"{"success":true,"result":{"id":"../../zones/other"}}"#,
+    ));
+    let cf_provider = CloudflareDnsProvider::try_new(
+        "zone_clean_123",
+        SecretString::new("CF_CANARY_SECRET_4062"),
+        Duration::ZERO,
+        cf_malicious_transport,
+    )?;
+    assert!(
+        cf_provider
+            .present_txt_record(
+                "_acme-challenge.api.example.com",
+                "base64url_TXT_digest_value_123"
+            )
+            .await
+            .is_err(),
+        "Cloudflare provider must reject non-[A-Za-z0-9_-] record IDs in JSON response"
+    );
+
+    // Valid Route53 `UPSERT` + `DELETE` dispatches `follow_redirects: false`, clean XML, and redacts Debug token
+    let r53_transport = Arc::new(RecordingDnsTransport::new(
+        200,
+        "<ChangeResourceRecordSetsResponse/>",
+    ));
+    let r53_dyn: Arc<dyn DnsHttpTransport> = Arc::clone(&r53_transport) as _;
+    let r53 = Route53DnsProvider::try_new(
+        "Z0987654321XYZ",
+        SecretString::new("R53_CANARY_TOKEN_999"),
+        Duration::ZERO,
+        r53_dyn,
+    )?;
+    assert!(
+        r53.clone_or_check_ssrf_rejection().is_err(),
+        "Route53 try_with_endpoint_base_url must reject SSRF URLs"
+    );
+    assert!(!format!("{r53:?}").contains("R53_CANARY_TOKEN_999"));
+
+    r53.present_txt_record(
+        "_acme-challenge.wild.example.com",
+        "dGVzdF9hY21lX2RuczAxX2Jhc2U2NHVybF92YWx1ZQ",
+    )
+    .await?;
+    r53.cleanup_txt_record(
+        "_acme-challenge.wild.example.com",
+        "dGVzdF9hY21lX2RuczAxX2Jhc2U2NHVybF92YWx1ZQ",
+    )
+    .await?;
+
+    let captured = r53_transport.requests();
+    assert_eq!(captured.len(), 2);
+    let upsert_req = captured.first().ok_or("missing UPSERT request")?;
+    let delete_req = captured.get(1).ok_or("missing DELETE request")?;
+    assert!(!upsert_req.follow_redirects);
+    assert!(!delete_req.follow_redirects);
+    assert_eq!(
+        upsert_req.url,
+        "https://route53.amazonaws.com/2013-04-01/hostedzone/Z0987654321XYZ/rrset/"
+    );
+    assert!(!format!("{upsert_req:?}").contains("R53_CANARY_TOKEN_999"));
+    let upsert_xml = upsert_req.body.as_deref().unwrap_or("");
+    let delete_xml = delete_req.body.as_deref().unwrap_or("");
+    assert!(upsert_xml.contains("<Action>UPSERT</Action>"));
+    assert!(upsert_xml.contains("<Name>_acme-challenge.wild.example.com.</Name>"));
+    assert!(delete_xml.contains("<Action>DELETE</Action>"));
+
+    Ok(())
+}
+
+trait Route53SsrfProbeExt {
+    fn clone_or_check_ssrf_rejection(&self) -> Result<Route53DnsProvider, AcmeError>;
+}
+
+impl Route53SsrfProbeExt for Route53DnsProvider {
+    fn clone_or_check_ssrf_rejection(&self) -> Result<Route53DnsProvider, AcmeError> {
+        let transport: Arc<dyn DnsHttpTransport> = Arc::new(RecordingDnsTransport::new(200, ""));
+        Route53DnsProvider::try_new(
+            "Z0987654321XYZ",
+            SecretString::new("probe"),
+            Duration::ZERO,
+            transport,
+        )?
+        .try_with_endpoint_base_url("https://169.254.169.254/2013-04-01")
+    }
+}
+
+// ============================================================================
+// 9. Wave 4 Security Regressions: `NGN-SEC-064` & `NGN-SEC-070`
+//    (`account.json` Singleflight Preservation & Storage Symlink Rejection)
+// ============================================================================
+
+#[tokio::test]
+async fn sec_064_070_account_singleflight_preservation_and_storage_symlink_rejection() -> TestResult
+{
+    use std::os::unix::fs::MetadataExt;
+
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("acme-sec-store");
+    let persistence = CertPersistence::new(&root);
+    persistence.ensure_initialized().await?;
+
+    // 9a. NGN-SEC-064: Pre-existing `account.json` MUST NEVER be overwritten when deserialization
+    // or CA restoration fails under concurrent singleflight `get_or_create_account` calls!
+    let sentinel_account = SecretString::new(
+        r#"{"existing_account_sentinel":"DO_NOT_OVERWRITE_ON_TRANSIENT_FAILURE"}"#,
+    );
+    persistence
+        .save_account_json(sentinel_account.clone())
+        .await?;
+    let acct_path = persistence.account_path();
+    let before_ino = std::fs::symlink_metadata(&acct_path)?.ino();
+
+    let client = Arc::new(InstantAcmeClient::new(
+        persistence.clone(),
+        Http01ChallengeMap::new(),
+        Alpn01ChallengeMap::new(),
+        None,
+    ));
+    let acme_cfg = AcmeConfig {
+        email: "ops@example.test".to_owned(),
+        directory: "https://127.0.0.1:1/unreachable-directory".to_owned(),
+        storage: root.to_string_lossy().into_owned(),
+        ..AcmeConfig::default()
+    };
+
+    let (c1, c2, c3) = tokio::join!(
+        client.get_or_create_account(&acme_cfg),
+        client.get_or_create_account(&acme_cfg),
+        client.get_or_create_account(&acme_cfg),
+    );
+    assert!(c1.is_err() && c2.is_err() && c3.is_err());
+
+    let after_ino = std::fs::symlink_metadata(&acct_path)?.ino();
+    let preserved = persistence
+        .load_account_json()
+        .await?
+        .ok_or("account.json vanished after failed get_or_create_account")?;
+    assert_eq!(
+        before_ino, after_ino,
+        "account.json inode must remain untouched on failed restoration"
+    );
+    assert_eq!(preserved.expose(), sentinel_account.expose());
+
+    // 9b. NGN-SEC-070: Symlink attacks rejected across `account.json`, `certs/<domain>` dir, and `privkey.pem`
+    let outside_secret = temp.path().join("outside_secret.txt");
+    std::fs::write(&outside_secret, b"outside-data")?;
+    std::fs::set_permissions(&outside_secret, std::fs::Permissions::from_mode(0o600))?;
+
+    std::fs::remove_file(&acct_path)?;
+    std::os::unix::fs::symlink(&outside_secret, &acct_path)?;
+    assert!(matches!(
+        persistence.load_account_json().await,
+        Err(AcmeError::SymlinkRejected { .. })
+    ));
+    assert!(matches!(
+        persistence
+            .save_account_json(SecretString::new("{\"new\":1}"))
+            .await,
+        Err(AcmeError::SymlinkRejected { .. })
+    ));
+    std::fs::remove_file(&acct_path)?;
+
+    let outside_dir = temp.path().join("outside_cert_dir");
+    std::fs::create_dir_all(&outside_dir)?;
+    std::fs::set_permissions(&outside_dir, std::fs::Permissions::from_mode(0o700))?;
+    let symlink_domain_dir = persistence.cert_dir_for("symlink.example.test")?;
+    std::os::unix::fs::symlink(&outside_dir, &symlink_domain_dir)?;
+
+    let dummy_cert = tokio::task::spawn_blocking(|| {
+        sign_mock_certificate_chain(
+            &["symlink.example.test".to_owned()],
+            AcmeKeyType::EcdsaP256,
+            Duration::from_secs(86_400),
+            "Symlink Test CA",
+        )
+    })
+    .await??;
+    assert!(matches!(
+        persistence.save_certificate(dummy_cert).await,
+        Err(AcmeError::SymlinkRejected { .. })
+    ));
+    assert!(matches!(
+        persistence.load_certificate("symlink.example.test").await,
+        Err(AcmeError::SymlinkRejected { .. })
+    ));
+    assert!(matches!(
+        persistence
+            .try_acquire_lease("symlink.example.test", Duration::from_secs(60))
+            .await,
+        Err(AcmeError::SymlinkRejected { .. })
+    ));
 
     Ok(())
 }
