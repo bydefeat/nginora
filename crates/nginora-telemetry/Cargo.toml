@@ -11,6 +11,7 @@ description = "Prometheus metrics registry, non-blocking structured access log p
 workspace = true
 
 [dependencies]
+arc-swap.workspace = true
 nginora-config.workspace = true
 nix.workspace = true
 prometheus.workspace = true
@@ -21,3 +22,4 @@ thiserror.workspace = true
 time.workspace = true
 tokio.workspace = true
 tracing.workspace = true
+tracing-subscriber.workspace = true

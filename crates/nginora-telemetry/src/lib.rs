@@ -27,53 +27,65 @@
 
 pub mod access_log;
 pub mod error;
+pub mod error_log;
 pub mod metrics;
 pub mod request_id;
+pub mod syslog;
 pub mod trace;
 
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
-use tokio::sync::watch;
+use arc_swap::ArcSwap;
+use tokio::sync::{Mutex, watch};
 use tokio::task::JoinHandle;
 
 pub use access_log::{
-    AccessLogFormatter, AccessLogPipeline, AccessLogRecord, CompiledNginxTemplate,
-    DEFAULT_ACCESS_LOG_BUFFER_BYTES, DEFAULT_ACCESS_LOG_CHANNEL_CAPACITY,
+    AccessLogFormatter, AccessLogPipeline, AccessLogRecord, AccessLogRegistry, AccessLogSinkId,
+    CompiledNginxTemplate, DEFAULT_ACCESS_LOG_BUFFER_BYTES, DEFAULT_ACCESS_LOG_CHANNEL_CAPACITY,
     DEFAULT_ACCESS_LOG_FLUSH_INTERVAL, DEFAULT_ACCESS_LOG_MAX_QUEUED_BYTES, NGINX_COMBINED_FORMAT,
-    NGINX_MAIN_FORMAT, escape_nginx_log_str, format_iso8601_millis_utc, format_nginx_time_iso8601,
-    format_nginx_time_local,
+    NGINX_MAIN_FORMAT, SharedLogWriter, escape_nginx_log_str, format_iso8601_millis_utc,
+    format_nginx_time_iso8601, format_nginx_time_local,
 };
 pub use error::{TelemetryError, TraceContextError};
+pub use error_log::{
+    ErrorLogHandle, ErrorLogMakeWriter, ErrorLogWriter, nginx_error_level_to_filter_str,
+};
 pub use metrics::{
     DEFAULT_LATENCY_BUCKETS, DEFAULT_MAX_CONCURRENT_SCRAPES, DEFAULT_MAX_METRIC_SERIES,
     ListenerMetricsHandle, METRIC_NAMES, METRIC_OVERFLOW_LABEL, MetricsRegistry, MetricsServer,
     PROMETHEUS_CONTENT_TYPE, RouteMetricsHandle, UpstreamHealthState, http_status_class,
     normalize_http_method,
 };
-pub use nginora_config::{AccessLogConfig, MetricsConfig, NginoraConfig, TracingConfig};
+pub use nginora_config::{
+    AccessLogConfig, ErrorLogConfig, MetricsConfig, NginoraConfig, TracingConfig,
+};
 pub use request_id::{
     MAX_REQUEST_ID_LEN, RequestId, RequestIdFormat, RequestIdGenerator, generate_uuid_v7_bytes,
+};
+pub use syslog::{
+    AsyncSyslogSender, DEFAULT_SYSLOG_PORT, DEFAULT_SYSLOG_TAG, MAX_SYSLOG_DATAGRAM_BYTES,
+    SyncSyslogSender, SyslogFacility, SyslogServer, SyslogSeverity, SyslogTargetConfig,
+    format_rfc3164_timestamp, resolve_local_hostname,
 };
 pub use trace::{
     BoxExportFuture, DEFAULT_OTLP_BATCH_SIZE, DEFAULT_OTLP_EXPORT_TIMEOUT,
     DEFAULT_OTLP_FLUSH_INTERVAL, DEFAULT_SPAN_QUEUE_CAPACITY, ExtractedTraceContext, FinishedSpan,
-    MAX_SPAN_ATTRIBUTES, MAX_TRACESTATE_ENTRIES, MAX_TRACESTATE_HEADER_BYTES, OtelSpanReceiver,
-    OtelTracer, OtlpExporterOptions, OtlpTransport, ReqwestOtlpTransport, SpanAttribute,
-    SpanAttributeValue, SpanBuilder, SpanId, SpanKind, SpanStatus, TRACEPARENT_HEADER,
-    TRACESTATE_HEADER, TraceFlags, TraceId, TraceParent, TraceParentHeader, TraceSpanHandle,
-    TraceState, W3cTracePropagator, normalize_otlp_traces_url,
+    MAX_SPAN_ATTRIBUTES, MAX_TRACESTATE_ENTRIES, MAX_TRACESTATE_HEADER_BYTES,
+    OTLP_GRPC_EXPORT_PATH, OtelSpanReceiver, OtelTracer, OtlpExporterOptions, OtlpProtocol,
+    OtlpTransport, ReqwestOtlpTransport, ResolvedOtlpEndpoint, SpanAttribute, SpanAttributeValue,
+    SpanBuilder, SpanId, SpanKind, SpanStatus, TRACEPARENT_HEADER, TRACESTATE_HEADER, TraceFlags,
+    TraceId, TraceParent, TraceParentHeader, TraceSpanHandle, TraceState, W3cTracePropagator,
+    encode_protobuf_varint, normalize_otlp_traces_url, resolve_otlp_endpoint, wrap_grpc_frame,
 };
 
 /// Deferred post-fork / post-privilege-drop runtime activator returned by
 /// [`TelemetryHandle::prepare_pre_runtime`] (`NGN-SEC-061`).
 ///
-/// Holds the `OtelSpanReceiver` and configured `access_log` specs without spawning threads or
+/// Holds the `OtelSpanReceiver` and validated `NginoraConfig` without spawning threads or
 /// opening files as `root` prior to Pingora daemonization and privilege dropping.
 pub struct TelemetryRuntimeActivator {
-    access_log_configs: Vec<AccessLogConfig>,
-    log_formats: BTreeMap<String, String>,
+    config: NginoraConfig,
     span_receiver: Option<OtelSpanReceiver>,
     exporter_options: OtlpExporterOptions,
 }
@@ -81,7 +93,7 @@ pub struct TelemetryRuntimeActivator {
 impl std::fmt::Debug for TelemetryRuntimeActivator {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("TelemetryRuntimeActivator")
-            .field("access_log_count", &self.access_log_configs.len())
+            .field("access_log_count", &self.config.http.access_logs.len())
             .field("has_span_receiver", &self.span_receiver.is_some())
             .field("exporter_options", &self.exporter_options)
             .finish()
@@ -89,42 +101,33 @@ impl std::fmt::Debug for TelemetryRuntimeActivator {
 }
 
 impl TelemetryRuntimeActivator {
-    /// Overrides the OTLP/HTTP background exporter batch/timeout options prior to activation.
+    /// Overrides the OTLP background exporter batch/timeout options prior to activation.
     #[must_use]
     pub const fn with_exporter_options(mut self, options: OtlpExporterOptions) -> Self {
         self.exporter_options = options;
         self
     }
 
-    /// Opens configured `access_log` targets (with `O_NOFOLLOW` + `0640` + byte caps) and spawns
-    /// the bounded-timeout OTLP/HTTP background exporter task inside an active Tokio runtime
-    /// after root privileges have been dropped (`NGN-SEC-061`).
+    /// Opens configured `access_log` targets (with `O_NOFOLLOW` + `0640` + byte caps, deduplicated
+    /// by canonical target across `http` / `server` / `location` scopes) and spawns the
+    /// bounded-timeout OTLP background exporter task inside an active Tokio runtime after root
+    /// privileges have been dropped (`NGN-SEC-061`).
     ///
     /// Relative `access_log` file paths are resolved against `prefix_dir` when provided.
     ///
     /// # Errors
     ///
-    /// Returns [`TelemetryError`] if compiling a `log_format` or opening an `access_log` file fails.
+    /// Returns [`TelemetryError`] if compiling a `log_format`, parsing `syslog:`, or opening an
+    /// `access_log` target fails.
     pub async fn activate(
         self,
         handle: &TelemetryHandle,
         prefix_dir: Option<&Path>,
         shutdown: watch::Receiver<bool>,
     ) -> Result<Option<JoinHandle<()>>, TelemetryError> {
-        let mut opened = Vec::with_capacity(self.access_log_configs.len());
-        for raw_cfg in &self.access_log_configs {
-            let resolved_cfg = resolve_access_log_path(raw_cfg, prefix_dir);
-            let pipeline = AccessLogPipeline::open(
-                &resolved_cfg,
-                &self.log_formats,
-                Arc::clone(&handle.metrics),
-            )
+        handle
+            .reconfigure_access_logs(&self.config, prefix_dir)
             .await?;
-            if pipeline.is_enabled() {
-                opened.push(pipeline);
-            }
-        }
-        let _ = handle.deferred_access_logs.set(opened);
 
         let exporter_handle = if let Some(rx) = self.span_receiver {
             handle
@@ -138,9 +141,16 @@ impl TelemetryRuntimeActivator {
     }
 }
 
-fn resolve_access_log_path(cfg: &AccessLogConfig, prefix_dir: Option<&Path>) -> AccessLogConfig {
+/// Resolves relative file-based `access_log` paths against `prefix_dir`, leaving `off`,
+/// `stdout`/`stderr`, and `syslog:` targets untouched.
+#[must_use]
+pub fn resolve_access_log_path(
+    cfg: &AccessLogConfig,
+    prefix_dir: Option<&Path>,
+) -> AccessLogConfig {
     if cfg.off
         || cfg.target.is_empty()
+        || SyslogTargetConfig::is_syslog_target(&cfg.target)
         || matches!(
             cfg.target.as_str(),
             "off" | "/dev/null" | "stdout" | "/dev/stdout" | "stderr" | "/dev/stderr"
@@ -161,28 +171,20 @@ fn resolve_access_log_path(cfg: &AccessLogConfig, prefix_dir: Option<&Path>) -> 
     cfg.clone()
 }
 
-fn collect_configured_access_logs(config: &NginoraConfig) -> Vec<AccessLogConfig> {
-    let mut out = config.http.access_logs.clone();
-    for srv in &config.http.servers {
-        for log_cfg in &srv.access_logs {
-            if !out.contains(log_cfg) {
-                out.push(log_cfg.clone());
-            }
-        }
-    }
-    out
-}
-
 /// Unified shared observability handle carried by `NginoraProxy` (`docs/ARCHITECTURE.md` §4.1),
-/// `nginora-admin` (`GET /v1/metrics`), and `nginora-cli` (`SIGUSR1` reopen & graceful shutdown).
+/// `nginora-admin` (`GET /v1/metrics`), and `nginora-cli` (`SIGUSR1` reopen & `SIGHUP` reload).
 #[derive(Debug, Clone)]
 pub struct TelemetryHandle {
     /// Shared lock-free Prometheus registry containing all 17 `nginora_*` metrics.
     pub metrics: Arc<MetricsRegistry>,
-    /// Active non-blocking access log pipelines initialized at construction.
+    /// Legacy pre-built access log pipelines supplied via [`TelemetryHandle::from_parts`].
     pub access_logs: Vec<AccessLogPipeline>,
-    /// Lock-free post-fork / post-privilege-drop activated access log pipelines (`NGN-SEC-061`).
-    deferred_access_logs: Arc<OnceLock<Vec<AccessLogPipeline>>>,
+    /// Lock-free scoped & deduplicated `access_log` sink registry (`ArcSwap`).
+    scoped_access_logs: Arc<ArcSwap<AccessLogRegistry>>,
+    /// Control-plane mutex serializing `SIGHUP` `reconfigure()` transitions (never touched on Data Plane).
+    reconfigure_lock: Arc<Mutex<()>>,
+    /// Optional reopenable & filter-reloadable `error_log` handle.
+    error_log: Arc<ArcSwap<Option<ErrorLogHandle>>>,
     /// Non-blocking W3C / OpenTelemetry tracer.
     pub tracer: OtelTracer,
     /// Lock-free `$request_id` generator.
@@ -200,14 +202,36 @@ impl TelemetryHandle {
         tracer: OtelTracer,
         request_ids: RequestIdGenerator,
     ) -> Self {
+        let empty_registry = AccessLogRegistry::empty(Arc::clone(&metrics));
         Self {
             metrics,
             access_logs,
-            deferred_access_logs: Arc::new(OnceLock::new()),
+            scoped_access_logs: Arc::new(ArcSwap::from_pointee(empty_registry)),
+            reconfigure_lock: Arc::new(Mutex::new(())),
+            error_log: Arc::new(ArcSwap::from_pointee(None)),
             tracer,
             request_ids,
             exporter_shutdown: None,
         }
+    }
+
+    /// Attaches an [`ErrorLogHandle`] so `SIGUSR1` `reopen_logs()` and `SIGHUP` `reconfigure()`
+    /// manage both `access_log` and `error_log` sinks together.
+    #[must_use]
+    pub fn with_error_log(self, handle: ErrorLogHandle) -> Self {
+        self.attach_error_log(handle);
+        self
+    }
+
+    /// Atomically attaches or replaces the associated [`ErrorLogHandle`].
+    pub fn attach_error_log(&self, handle: ErrorLogHandle) {
+        self.error_log.store(Arc::new(Some(handle)));
+    }
+
+    /// Returns a clone of the attached [`ErrorLogHandle`], if configured.
+    #[must_use]
+    pub fn error_log(&self) -> Option<ErrorLogHandle> {
+        (**self.error_log.load()).clone()
     }
 
     /// Constructs a synchronous in-memory [`TelemetryHandle`] with all 17 Prometheus metrics
@@ -231,22 +255,18 @@ impl TelemetryHandle {
     /// [`TelemetryRuntimeActivator`] prior to starting any Tokio runtime (`NGN-SEC-061`).
     ///
     /// Call [`TelemetryRuntimeActivator::activate`] inside the runtime after dropping privileges
-    /// to open `access_log` files (`O_NOFOLLOW` + `0640`) and start the bounded-timeout OTLP/HTTP
-    /// exporter task.
+    /// to open `access_log` files (`O_NOFOLLOW` + `0640`) / `syslog:` sockets and start the
+    /// bounded-timeout OTLP exporter task.
     ///
     /// # Errors
     ///
-    /// Returns [`TelemetryError`] if metric registration or `log_format` validation fails.
+    /// Returns [`TelemetryError`] if metric registration, `log_format` validation, or `syslog:`
+    /// validation fails.
     pub fn prepare_pre_runtime(
         config: &NginoraConfig,
     ) -> Result<(Self, TelemetryRuntimeActivator), TelemetryError> {
         let metrics = Arc::new(MetricsRegistry::new()?);
-        let access_log_configs = collect_configured_access_logs(config);
-        for log_cfg in &access_log_configs {
-            if !log_cfg.off && log_cfg.target != "off" && !log_cfg.target.is_empty() {
-                let _ = AccessLogFormatter::compile(&log_cfg.format, &config.http.log_formats)?;
-            }
-        }
+        AccessLogRegistry::validate_config(config)?;
 
         let (tracer, span_receiver) = if config.tracing.is_some() {
             let (t, rx) =
@@ -258,34 +278,38 @@ impl TelemetryHandle {
 
         let handle = Self::from_parts(metrics, Vec::new(), tracer, RequestIdGenerator::default());
         let activator = TelemetryRuntimeActivator {
-            access_log_configs,
-            log_formats: config.http.log_formats.clone(),
+            config: config.clone(),
             span_receiver,
             exporter_options: OtlpExporterOptions::default(),
         };
         Ok((handle, activator))
     }
 
-    /// Constructs a full [`TelemetryHandle`] from a validated [`NginoraConfig`], opening any
-    /// configured `http.access_logs` targets asynchronously and starting the bounded-timeout
-    /// background OTLP/HTTP exporter task when `config.tracing` is configured (`NGN-SEC-061`).
+    /// Constructs a full [`TelemetryHandle`] from a validated [`NginoraConfig`], opening and
+    /// deduplicating all configured `access_log` scopes asynchronously and starting the
+    /// bounded-timeout background OTLP exporter task when `config.tracing` is configured
+    /// (`NGN-SEC-061`).
     ///
     /// # Errors
     ///
-    /// Returns [`TelemetryError`] if metric initialization, `log_format` compilation, or initial
-    /// log file opening fails.
+    /// Returns [`TelemetryError`] if metric initialization, `log_format` compilation, `syslog:`
+    /// parsing, or initial log file/socket opening fails.
     pub async fn from_config(config: &NginoraConfig) -> Result<Self, TelemetryError> {
+        Self::from_config_with_prefix(config, None).await
+    }
+
+    /// Constructs a full [`TelemetryHandle`] resolving relative `access_log` paths against `prefix_dir`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TelemetryError`] if metric initialization, `log_format` compilation, `syslog:`
+    /// parsing, or initial log file/socket opening fails.
+    pub async fn from_config_with_prefix(
+        config: &NginoraConfig,
+        prefix_dir: Option<&Path>,
+    ) -> Result<Self, TelemetryError> {
         let metrics = Arc::new(MetricsRegistry::new()?);
-        let all_log_cfgs = collect_configured_access_logs(config);
-        let mut access_logs = Vec::with_capacity(all_log_cfgs.len());
-        for log_cfg in &all_log_cfgs {
-            let pipeline =
-                AccessLogPipeline::open(log_cfg, &config.http.log_formats, Arc::clone(&metrics))
-                    .await?;
-            if pipeline.is_enabled() {
-                access_logs.push(pipeline);
-            }
-        }
+        let registry = AccessLogRegistry::open(config, prefix_dir, Arc::clone(&metrics)).await?;
 
         let (tracer, exporter_shutdown) = if config.tracing.is_some() {
             let (t, rx) =
@@ -299,31 +323,39 @@ impl TelemetryHandle {
 
         Ok(Self {
             metrics,
-            access_logs,
-            deferred_access_logs: Arc::new(OnceLock::new()),
+            access_logs: Vec::new(),
+            scoped_access_logs: Arc::new(ArcSwap::from_pointee(registry)),
+            reconfigure_lock: Arc::new(Mutex::new(())),
+            error_log: Arc::new(ArcSwap::from_pointee(None)),
             tracer,
             request_ids: RequestIdGenerator::default(),
             exporter_shutdown,
         })
     }
 
-    fn all_pipelines(&self) -> impl Iterator<Item = &AccessLogPipeline> {
-        self.access_logs
-            .iter()
-            .chain(self.deferred_access_logs.get().into_iter().flatten())
+    /// Returns a lock-free snapshot of the current [`AccessLogRegistry`].
+    #[inline]
+    #[must_use]
+    pub fn access_log_registry(&self) -> Arc<AccessLogRegistry> {
+        self.scoped_access_logs.load_full()
     }
 
-    /// Returns the total number of active `access_log` pipelines (eager + post-fork activated).
+    /// Returns the total number of active deduplicated `access_log` sinks.
     #[must_use]
     pub fn active_access_log_count(&self) -> usize {
-        self.access_logs.len() + self.deferred_access_logs.get().map_or(0, Vec::len)
+        self.access_logs.len() + self.scoped_access_logs.load().sink_count()
     }
 
-    /// Returns `true` if any active `access_log` pipeline references `$ssl_ja3_string` or `$ssl_ja4_r`.
+    /// Returns `true` if any active `access_log` sink references `$ssl_ja3_string` or `$ssl_ja4_r`.
     #[must_use]
     pub fn logs_raw_tls_fingerprint(&self) -> bool {
-        self.all_pipelines()
+        self.access_logs
+            .iter()
             .any(AccessLogPipeline::uses_raw_tls_fingerprint)
+            || self
+                .scoped_access_logs
+                .load()
+                .any_uses_raw_tls_fingerprint()
     }
 
     /// Generates or resolves the per-request `$request_id`.
@@ -333,21 +365,94 @@ impl TelemetryHandle {
         self.request_ids.next_id(incoming_x_request_id)
     }
 
-    /// Dispatches an [`AccessLogRecord`] non-blockingly across all active `access_log` pipelines.
-    ///
-    /// Performs zero `AccessLogRecord` clones in the common single-target case.
+    /// Legacy unscoped access log dispatch kept for backwards compatibility with callers not yet
+    /// passing scope [`AccessLogSinkId`] slices.
     pub fn log_access(&self, record: AccessLogRecord) {
-        let mut iter = self.all_pipelines().peekable();
-        let mut current = Some(record);
-        while let Some(pipeline) = iter.next() {
-            if iter.peek().is_some() {
-                if let Some(ref rec) = current {
-                    let _ = pipeline.try_log(rec.clone());
+        if !self.access_logs.is_empty() {
+            let mut iter = self.access_logs.iter().peekable();
+            let mut current = Some(record);
+            while let Some(pipeline) = iter.next() {
+                if iter.peek().is_some() {
+                    if let Some(ref rec) = current {
+                        let _ = pipeline.try_log(rec.clone());
+                    }
+                } else if let Some(rec) = current.take() {
+                    let _ = pipeline.try_log(rec);
                 }
-            } else if let Some(rec) = current.take() {
-                let _ = pipeline.try_log(rec);
             }
+            return;
         }
+        let reg = self.scoped_access_logs.load();
+        let sinks = reg.legacy_unscoped_sinks();
+        let _ = reg.try_log_sinks(sinks, record);
+    }
+
+    /// Dispatches an [`AccessLogRecord`] non-blockingly ONLY to the specified `sinks`
+    /// (`access_log off;` passes `&[]` and returns immediately with zero work).
+    #[inline]
+    pub fn log_access_for_sinks(&self, sinks: &[AccessLogSinkId], record: AccessLogRecord) {
+        if sinks.is_empty() {
+            return;
+        }
+        let reg = self.scoped_access_logs.load();
+        let _ = reg.try_log_sinks(sinks, record);
+    }
+
+    /// Dispatches an [`AccessLogRecord`] non-blockingly ONLY to the effective `access_log` sinks
+    /// of `(server_idx, location_idx)` (honoring `http` -> `server` -> `location` inheritance and
+    /// `access_log off;`).
+    #[inline]
+    pub fn log_access_for_scope(
+        &self,
+        server_idx: Option<usize>,
+        location_idx: Option<usize>,
+        record: AccessLogRecord,
+    ) {
+        let reg = self.scoped_access_logs.load();
+        let _ = reg.try_log_scope(server_idx, location_idx, record);
+    }
+
+    /// Control Plane `SIGHUP` hot-reload of scoped `access_log` sinks and deduplicated writers.
+    ///
+    /// Reuses unchanged writers seamlessly, opens newly added targets, atomically swaps the
+    /// [`AccessLogRegistry`] via `ArcSwap`, and gracefully drains retired writers. On error, the
+    /// previous registry remains untouched.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TelemetryError`] if compiling a `log_format`, parsing `syslog:`, or opening a new
+    /// target fails.
+    pub async fn reconfigure_access_logs(
+        &self,
+        config: &NginoraConfig,
+        prefix_dir: Option<&Path>,
+    ) -> Result<(), TelemetryError> {
+        let _guard = self.reconfigure_lock.lock().await;
+        let current = self.scoped_access_logs.load_full();
+        let (next_registry, retired) = current.reconfigure(config, prefix_dir).await?;
+        self.scoped_access_logs.store(Arc::new(next_registry));
+        for old_writer in retired {
+            let _ = old_writer.shutdown().await;
+        }
+        Ok(())
+    }
+
+    /// Control Plane `SIGHUP` hot-reload of both scoped `access_log` sinks and the attached
+    /// `error_log` handle (target + dynamic level filter).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TelemetryError`] if reconfiguring `access_log` or `error_log` fails.
+    pub async fn reconfigure(
+        &self,
+        config: &NginoraConfig,
+        prefix_dir: Option<&Path>,
+    ) -> Result<(), TelemetryError> {
+        self.reconfigure_access_logs(config, prefix_dir).await?;
+        if let Some(err_log) = self.error_log() {
+            err_log.reconfigure(&config.main.error_log, prefix_dir)?;
+        }
+        Ok(())
     }
 
     /// Encodes all 17 Prometheus metrics in `0.0.4` text format (`GET /metrics` & `GET /v1/metrics`).
@@ -359,26 +464,34 @@ impl TelemetryHandle {
         self.metrics.encode_text()
     }
 
-    /// Flushes all active buffered `access_log` pipelines.
+    /// Flushes all active buffered `access_log` pipelines and deduplicated scoped writers.
     ///
     /// # Errors
     ///
     /// Returns the first encountered [`TelemetryError`], if any.
     pub async fn flush_logs(&self) -> Result<(), TelemetryError> {
-        for pipeline in self.all_pipelines() {
+        for pipeline in &self.access_logs {
             pipeline.flush().await?;
         }
+        let reg = self.scoped_access_logs.load_full();
+        reg.flush_all().await?;
         Ok(())
     }
 
-    /// Atomically reopens all file-backed `access_log` targets on `SIGUSR1` (`nginora -s reopen`).
+    /// Atomically reopens all file-backed `access_log` and attached `error_log` targets on
+    /// `SIGUSR1` (`nginora -s reopen`).
     ///
     /// # Errors
     ///
     /// Returns the first encountered [`TelemetryError`], if any.
     pub async fn reopen_logs(&self) -> Result<(), TelemetryError> {
-        for pipeline in self.all_pipelines() {
+        for pipeline in &self.access_logs {
             pipeline.reopen().await?;
+        }
+        let reg = self.scoped_access_logs.load_full();
+        reg.reopen_all().await?;
+        if let Some(err_log) = self.error_log() {
+            err_log.reopen()?;
         }
         Ok(())
     }
@@ -393,9 +506,11 @@ impl TelemetryHandle {
         if let Some(ref shut_tx) = self.exporter_shutdown {
             let _ = shut_tx.send(true);
         }
-        for pipeline in self.all_pipelines() {
+        for pipeline in &self.access_logs {
             pipeline.shutdown().await?;
         }
+        let reg = self.scoped_access_logs.load_full();
+        reg.shutdown_all().await?;
         Ok(())
     }
 }

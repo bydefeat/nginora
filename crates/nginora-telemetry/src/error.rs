@@ -36,6 +36,18 @@ pub enum TelemetryError {
     /// Background writer task channel closed before completing a Control Plane command.
     #[error("access log background writer task is no longer running: {0}")]
     WriterClosed(String),
+
+    /// Invalid Nginx `syslog:server=...` target specification.
+    #[error("invalid syslog target specification: {0}")]
+    InvalidSyslogSpec(String),
+
+    /// Dynamic `error_log` filter or sink reload failed.
+    #[error("error_log reload failed: {0}")]
+    ErrorLogReload(String),
+
+    /// Compact OTLP/gRPC protobuf wire serialization failed.
+    #[error("OTLP protobuf encoding failed: {0}")]
+    ProtobufEncode(String),
 }
 
 /// Specific validation errors when parsing W3C `traceparent` or `tracestate` headers.
