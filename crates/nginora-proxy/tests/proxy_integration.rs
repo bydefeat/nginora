@@ -1247,3 +1247,97 @@ async fn conformance_parity_inherit_rewrite_last_error_page_and_pre_upstream_waf
 
     Ok(())
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn multi_listener_routes_by_bound_socket_and_server_port() -> TestResult {
+    use std::os::unix::io::AsRawFd;
+
+    use pingora_core::protocols::l4::stream::Stream as L4Stream;
+    use pingora_core::protocols::{GetSocketDigest, SocketDigest};
+    use tokio::net::TcpStream;
+
+    let listener_a = TcpListener::bind("127.0.0.1:0").await?;
+    let listener_b = TcpListener::bind("127.0.0.1:0").await?;
+    let addr_a = listener_a.local_addr()?;
+    let addr_b = listener_b.local_addr()?;
+    let port_a = addr_a.port();
+    let port_b = addr_b.port();
+
+    let conf = format!(
+        r#"
+        http {{
+            server {{
+                listen {addr_a};
+                server_name shared.test;
+                location / {{
+                    return 200 "srv-a:$server_port";
+                }}
+            }}
+            server {{
+                listen {addr_b};
+                server_name shared.test;
+                location / {{
+                    return 200 "srv-b:$server_port";
+                }}
+            }}
+        }}
+        "#
+    );
+
+    let compiled = compile_from_str(&conf).map_err(|diags| format!("compile failed: {diags:?}"))?;
+    let telemetry = Arc::new(TelemetryHandle::minimal()?);
+    let engine = ProxyRuntimeEngine::bootstrap(
+        1,
+        &compiled.config,
+        &RuntimeOverlay::default(),
+        telemetry,
+        Http01ChallengeMap::new(),
+    )?;
+
+    let mut proxy = engine.proxy_for_listener(addr_a.to_string(), false, false);
+    proxy.multi_listener = true;
+
+    for (listener, addr, expected_body) in [
+        (&listener_a, addr_a, format!("srv-a:{port_a}")),
+        (&listener_b, addr_b, format!("srv-b:{port_b}")),
+    ] {
+        let client_fut = TcpStream::connect(addr);
+        let accept_fut = listener.accept();
+        let (client_res, accept_res) = tokio::join!(client_fut, accept_fut);
+        let mut client_tcp = client_res?;
+        let (server_tcp, _) = accept_res?;
+
+        client_tcp
+            .write_all(b"GET / HTTP/1.1\r\nHost: shared.test\r\nConnection: close\r\n\r\n")
+            .await?;
+        client_tcp.flush().await?;
+
+        let raw_fd = server_tcp.as_raw_fd();
+        let mut l4 = L4Stream::from(server_tcp);
+        l4.set_socket_digest(SocketDigest::from_raw_fd(raw_fd));
+        let mut sess = Session::new_h1(Box::new(l4));
+        let got_req = sess
+            .as_downstream_mut()
+            .read_request()
+            .await
+            .map_err(|e| format!("read_request failed: {e}"))?;
+        assert!(got_req, "expected valid HTTP/1.1 request");
+
+        let mut ctx = proxy.new_ctx();
+        proxy.early_request_filter(&mut sess, &mut ctx).await?;
+        assert!(proxy.request_filter(&mut sess, &mut ctx).await?);
+        drop(sess);
+
+        let mut raw = Vec::new();
+        let _ =
+            tokio::time::timeout(Duration::from_secs(2), client_tcp.read_to_end(&mut raw)).await;
+        let wire = String::from_utf8_lossy(&raw);
+        assert!(
+            wire.ends_with(&expected_body),
+            "addr={addr} expected body '{expected_body}', wire={wire}"
+        );
+    }
+
+    Ok(())
+}

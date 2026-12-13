@@ -1493,3 +1493,59 @@ fn sec_057_bounded_var_expansion_no_memo_poisoning_and_duplicate_target_rejectio
 
     Ok(())
 }
+
+#[test]
+fn virtual_host_router_exact_and_family_wildcard_precedence() -> TestResult {
+    let http = HttpConfig {
+        servers: vec![
+            ServerConfig {
+                listens: vec![ListenConfig {
+                    addr: "127.0.0.1:18089".to_owned(),
+                    default_server: true,
+                    ..ListenConfig::default()
+                }],
+                server_names: vec!["bench.local".to_owned()],
+                ..ServerConfig::default()
+            },
+            ServerConfig {
+                listens: vec![ListenConfig {
+                    addr: "0.0.0.0:8444".to_owned(),
+                    default_server: true,
+                    ..ListenConfig::default()
+                }],
+                server_names: vec!["v4.example.test".to_owned()],
+                ..ServerConfig::default()
+            },
+            ServerConfig {
+                listens: vec![ListenConfig {
+                    addr: "[::]:8444".to_owned(),
+                    default_server: true,
+                    ..ListenConfig::default()
+                }],
+                server_names: vec!["v6.example.test".to_owned()],
+                ..ServerConfig::default()
+            },
+        ],
+        ..HttpConfig::default()
+    };
+
+    let router = HttpRouter::compile(&http)?;
+
+    let exact = router
+        .virtual_host_router("127.0.0.1:18089")
+        .ok_or("missing exact listener")?;
+    assert_eq!(exact.match_host_fast("unknown.test").server_id, ServerId(0));
+
+    let v4 = router
+        .virtual_host_router("10.0.0.5:8444")
+        .ok_or("missing ipv4 wildcard listener")?;
+    assert_eq!(v4.match_host_fast("unknown.test").server_id, ServerId(1));
+
+    let v6 = router
+        .virtual_host_router("[2001:db8::1]:8444")
+        .ok_or("missing ipv6 wildcard listener")?;
+    assert_eq!(v6.match_host_fast("unknown.test").server_id, ServerId(2));
+
+    assert!(router.virtual_host_router("10.0.0.5:9999").is_none());
+    Ok(())
+}

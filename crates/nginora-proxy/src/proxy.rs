@@ -182,7 +182,12 @@ macro_rules! make_var_ctx {
         } else {
             "http"
         };
-        let srv_port = $proxy.listener_port_str();
+        let bound_port_str = $ctx.server_port_str.as_str();
+        let srv_port = if bound_port_str.is_empty() {
+            $proxy.listener_port_str()
+        } else {
+            bound_port_str
+        };
         RequestVarContext {
             method: $session.req_header().method.as_str(),
             scheme,
@@ -306,6 +311,12 @@ pub struct NginoraCtx {
     pub proxy_protocol_addr_str: StackAscii<48>,
     /// Pre-formatted `$proxy_protocol_port` (`NGN-SEC-061`).
     pub proxy_protocol_port_str: StackAscii<8>,
+    /// Actual bound server endpoint (`ip:port`) when `NginoraProxy::multi_listener` is active.
+    pub server_listener_key: StackAscii<64>,
+    /// Actual bound server port when `NginoraProxy::multi_listener` is active.
+    pub server_port: u16,
+    /// Pre-formatted actual `$server_port` when `NginoraProxy::multi_listener` is active.
+    pub server_port_str: StackAscii<8>,
     /// Optional GeoIP/ASN metadata resolved in Stage 1.
     pub asn_meta: Option<AsnGeoMetadata>,
     /// Pre-formatted `$geoip_asn` (`NGN-SEC-061`).
@@ -455,6 +466,9 @@ pub struct NginoraProxy {
     pub is_tls: bool,
     /// Whether this listener expects PROXY protocol headers.
     pub proxy_protocol: bool,
+    /// `true` when multiple `listen` addresses share this Pingora `Service`, resolving exact
+    /// virtual host & `$server_port` dynamically from `session.server_addr()`.
+    pub multi_listener: bool,
     /// Single global lock-free active configuration snapshot.
     pub snapshot: Arc<ArcSwap<RuntimeSnapshot>>,
     /// Single global lock-free ACME HTTP-01 challenge map (`/.well-known/acme-challenge/*`).
@@ -495,6 +509,7 @@ impl NginoraProxy {
             listener_metrics,
             is_tls,
             proxy_protocol: false,
+            multi_listener: false,
             snapshot,
             acme_http01,
             telemetry,
@@ -525,10 +540,27 @@ impl NginoraProxy {
             .map_or(if self.is_tls { "443" } else { "80" }, |(_, p)| p)
     }
 
+    fn effective_server_port(&self, ctx: &NginoraCtx) -> u16 {
+        if ctx.server_port > 0 {
+            ctx.server_port
+        } else {
+            self.listener_port()
+        }
+    }
+
     fn resolve_vhost_router<'a>(
         &self,
         snap: &'a RuntimeSnapshot,
+        ctx: &NginoraCtx,
     ) -> Option<&'a nginora_router::VirtualHostRouter> {
+        if self.multi_listener {
+            let bound = ctx.server_listener_key.as_str();
+            if !bound.is_empty()
+                && let Some(router) = snap.router.virtual_host_router(bound)
+            {
+                return Some(router);
+            }
+        }
         snap.router
             .virtual_host_router(&self.listener_key)
             .or_else(|| {
@@ -1142,7 +1174,7 @@ impl NginoraProxy {
                 .map_or_else(|| "127.0.0.1".to_owned(), |ip| ip.to_string()),
             remote_port: ctx.peer_port.unwrap_or(0),
             server_addr: "127.0.0.1".to_owned(),
-            server_port: self.listener_port(),
+            server_port: self.effective_server_port(ctx),
             server_name: ctx.matched_server_name.clone(),
             headers: headers_vec,
         };
@@ -1377,6 +1409,9 @@ impl ProxyHttp for NginoraProxy {
             client_ip_str: StackAscii::new(),
             proxy_protocol_addr_str: StackAscii::new(),
             proxy_protocol_port_str: StackAscii::new(),
+            server_listener_key: StackAscii::new(),
+            server_port: 0,
+            server_port_str: StackAscii::new(),
             asn_meta: None,
             geoip_asn_str: StackAscii::new(),
             early_reject: None,
@@ -1469,8 +1504,16 @@ impl ProxyHttp for NginoraProxy {
             ctx.trace_span = Some(span);
         }
 
-        // 3. Extract peer IP, optional PROXY protocol metadata (strictly gated on `self.proxy_protocol`),
-        // and TLS handshake metadata (`TlsConnectionMeta`).
+        // 3. Extract peer IP, bound server endpoint (for consolidated multi-listener services),
+        // optional PROXY protocol metadata (strictly gated on `self.proxy_protocol`), and TLS
+        // handshake metadata (`TlsConnectionMeta`).
+        if self.multi_listener
+            && let Some(PingoraSocketAddr::Inet(inet)) = session.server_addr()
+        {
+            ctx.server_listener_key = StackAscii::from_display(inet);
+            ctx.server_port = inet.port();
+            ctx.server_port_str = StackAscii::from_display(inet.port());
+        }
         let (peer_ip, peer_port, is_unix) = extract_peer_address(session);
         ctx.peer_ip = Some(peer_ip);
         ctx.peer_ip_str = StackAscii::from_display(peer_ip);
@@ -1573,7 +1616,7 @@ impl ProxyHttp for NginoraProxy {
         if !(matches!(method_str, "GET" | "HEAD" | "TRACE") && cl.is_none() && !has_te_or_h2) {
             let raw_host = extract_raw_host(session.req_header());
             let srv_idx = self
-                .resolve_vhost_router(&snap)
+                .resolve_vhost_router(&snap, ctx)
                 .map(|vr| vr.match_host_fast(raw_host).server_id.0 as usize)
                 .unwrap_or(0);
             let loc_idx = normalize_request_uri(&ctx.raw_request_uri, snap.router.merge_slashes())
@@ -1707,7 +1750,7 @@ impl ProxyHttp for NginoraProxy {
             }
             let raw_host = extract_raw_host(session.req_header());
             let srv_idx = self
-                .resolve_vhost_router(&snap)
+                .resolve_vhost_router(&snap, ctx)
                 .map(|vr| vr.match_host_fast(raw_host).server_id.0 as usize)
                 .unwrap_or(0);
             let loc_idx = nginora_waf::parse_verify_form_body(&form_buf).and_then(|parsed| {
@@ -1793,7 +1836,7 @@ impl ProxyHttp for NginoraProxy {
         ctx.normalized_uri = normalized.uri;
         ctx.query_args = normalized.args;
 
-        let Some(vhost_router) = self.resolve_vhost_router(&snap) else {
+        let Some(vhost_router) = self.resolve_vhost_router(&snap, ctx) else {
             return self.emit_local_error(session, ctx, &snap, 404).await;
         };
 
@@ -3926,7 +3969,7 @@ impl ProxyHttp for NginoraProxy {
             remote_user: None,
             host: std::mem::take(&mut ctx.normalized_host),
             server_name: std::mem::take(&mut ctx.matched_server_name),
-            server_port: self.listener_port(),
+            server_port: self.effective_server_port(ctx),
             scheme: self.scheme_str(ctx).to_owned(),
             method: method_str.to_owned(),
             uri: uri_logged,
@@ -3982,6 +4025,39 @@ struct ListenerSpec {
     reuseport: bool,
     max_h2_streams: u32,
     max_header_bytes: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct TcpServiceGroupKey {
+    is_ssl: bool,
+    proxy_proto: bool,
+    max_h2_streams: u32,
+    max_header_bytes: u32,
+}
+
+fn configure_http_proxy_options(
+    svc: &mut pingora_core::services::listening::Service<
+        pingora_proxy::HttpProxy<NginoraProxy, ()>,
+    >,
+    keepalive_idle: Duration,
+    max_h2_streams: u32,
+    max_header_bytes: u32,
+) {
+    // NGN-SEC-019: Configure bounded keep-alive request limit, H2 idle timeout,
+    // `http2_max_concurrent_streams`, and `max_header_list_size`!
+    if let Some(http_proxy) = svc.app_logic_mut() {
+        let mut srv_opts = HttpServerOptions::default();
+        srv_opts.keepalive_request_limit = Some(DEFAULT_KEEPALIVE_REQUEST_LIMIT);
+        if !keepalive_idle.is_zero() {
+            srv_opts.h2_idle_timeout = Some(keepalive_idle);
+        }
+        http_proxy.server_options = Some(srv_opts);
+
+        let mut h2_opts = default_h2_options();
+        h2_opts.max_concurrent_streams(max_h2_streams);
+        h2_opts.max_header_list_size(max_header_bytes);
+        http_proxy.h2_options = Some(h2_opts);
+    }
 }
 
 /// Shared Data Plane & Control Plane runtime bundle coordinating `RuntimeSnapshot`, `CertStore`,
@@ -4056,6 +4132,7 @@ impl ProxyRuntimeEngine {
             listener_metrics,
             is_tls,
             proxy_protocol,
+            multi_listener: false,
             snapshot: Arc::clone(&self.snapshot),
             acme_http01: self.acme_http01.clone(),
             telemetry: Arc::clone(&self.telemetry),
@@ -4136,27 +4213,12 @@ impl ProxyRuntimeEngine {
 
         let keepalive_idle = http_cfg.keepalive_timeout.as_duration();
         let ipv4_ports = collect_ipv4_listener_ports(&unique_listeners);
+        let mut tcp_groups: std::collections::BTreeMap<
+            TcpServiceGroupKey,
+            Vec<(String, ListenerSpec)>,
+        > = std::collections::BTreeMap::new();
 
         for (addr, spec) in unique_listeners {
-            let app = self.proxy_for_listener(addr.clone(), spec.is_ssl, spec.proxy_proto);
-            let mut svc = http_proxy_service(&server.configuration, app);
-
-            // NGN-SEC-019: Configure bounded keep-alive request limit, H2 idle timeout,
-            // `http2_max_concurrent_streams`, and `max_header_list_size`!
-            if let Some(http_proxy) = svc.app_logic_mut() {
-                let mut srv_opts = HttpServerOptions::default();
-                srv_opts.keepalive_request_limit = Some(DEFAULT_KEEPALIVE_REQUEST_LIMIT);
-                if !keepalive_idle.is_zero() {
-                    srv_opts.h2_idle_timeout = Some(keepalive_idle);
-                }
-                http_proxy.server_options = Some(srv_opts);
-
-                let mut h2_opts = default_h2_options();
-                h2_opts.max_concurrent_streams(spec.max_h2_streams);
-                h2_opts.max_header_list_size(spec.max_header_bytes);
-                http_proxy.h2_options = Some(h2_opts);
-            }
-
             #[cfg(unix)]
             if let Some(uds_path) = addr.strip_prefix("unix:") {
                 if spec.is_ssl {
@@ -4165,37 +4227,73 @@ impl ProxyRuntimeEngine {
                         "SSL listener over unix: socket requires TCP transport",
                     ));
                 }
+                let app = self.proxy_for_listener(addr.clone(), spec.is_ssl, spec.proxy_proto);
+                let mut svc = http_proxy_service(&server.configuration, app);
+                configure_http_proxy_options(
+                    &mut svc,
+                    keepalive_idle,
+                    spec.max_h2_streams,
+                    spec.max_header_bytes,
+                );
                 svc.add_uds(uds_path, None);
                 server.add_service(svc);
                 continue;
             }
 
-            let sock_opts = build_tcp_socket_options(&addr, spec.reuseport, &ipv4_ports);
+            let group_key = TcpServiceGroupKey {
+                is_ssl: spec.is_ssl,
+                proxy_proto: spec.proxy_proto,
+                max_h2_streams: spec.max_h2_streams,
+                max_header_bytes: spec.max_header_bytes,
+            };
+            tcp_groups.entry(group_key).or_default().push((addr, spec));
+        }
 
-            if spec.is_ssl {
-                // NGN-SEC-002: Wire TLS listener under BOTH `tls-openssl` AND `tls-rustls`;
-                // NEVER fall back to plaintext `svc.add_tcp(&addr)`!
-                #[cfg(any(feature = "tls-openssl", feature = "tls-rustls"))]
-                {
-                    let tls_settings = crate::tls::build_tls_settings_for_listener(
-                        Arc::clone(&self.compiler.cert_store),
-                        Some(addr.clone()),
-                        spec.enable_h2,
-                    )?;
-                    svc.add_tls_with_settings(&addr, sock_opts, tls_settings);
+        for (group_key, endpoints) in tcp_groups {
+            let Some((primary_addr, _)) = endpoints.first() else {
+                continue;
+            };
+            let mut app = self.proxy_for_listener(
+                primary_addr.clone(),
+                group_key.is_ssl,
+                group_key.proxy_proto,
+            );
+            app.multi_listener = endpoints.len() > 1;
+            let mut svc = http_proxy_service(&server.configuration, app);
+            configure_http_proxy_options(
+                &mut svc,
+                keepalive_idle,
+                group_key.max_h2_streams,
+                group_key.max_header_bytes,
+            );
+
+            for (addr, spec) in endpoints {
+                let sock_opts = build_tcp_socket_options(&addr, spec.reuseport, &ipv4_ports);
+                if spec.is_ssl {
+                    // NGN-SEC-002: Wire TLS listener under BOTH `tls-openssl` AND `tls-rustls`;
+                    // NEVER fall back to plaintext `svc.add_tcp(&addr)`!
+                    #[cfg(any(feature = "tls-openssl", feature = "tls-rustls"))]
+                    {
+                        let tls_settings = crate::tls::build_tls_settings_for_listener(
+                            Arc::clone(&self.compiler.cert_store),
+                            Some(addr.clone()),
+                            spec.enable_h2,
+                        )?;
+                        svc.add_tls_with_settings(&addr, sock_opts, tls_settings);
+                    }
+                    #[cfg(not(any(feature = "tls-openssl", feature = "tls-rustls")))]
+                    {
+                        let _ = sock_opts;
+                        return Err(Error::explain(
+                            ErrorType::Custom("TLSBackendDisabled"),
+                            "SSL listener configured without tls-openssl or tls-rustls feature enabled",
+                        ));
+                    }
+                } else if let Some(opts) = sock_opts {
+                    svc.add_tcp_with_settings(&addr, opts);
+                } else {
+                    svc.add_tcp(&addr);
                 }
-                #[cfg(not(any(feature = "tls-openssl", feature = "tls-rustls")))]
-                {
-                    let _ = sock_opts;
-                    return Err(Error::explain(
-                        ErrorType::Custom("TLSBackendDisabled"),
-                        "SSL listener configured without tls-openssl or tls-rustls feature enabled",
-                    ));
-                }
-            } else if let Some(opts) = sock_opts {
-                svc.add_tcp_with_settings(&addr, opts);
-            } else {
-                svc.add_tcp(&addr);
             }
             server.add_service(svc);
         }

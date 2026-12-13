@@ -20,11 +20,11 @@ use nginora_config::{
 use nginora_waf::{
     AccessControlList, AccessDecision, AsnAcl, AsnDecision, AsnRangeEntry, BanDecision,
     BodyGateDecision, CHALLENGE_VERIFY_PATH, CLEARANCE_COOKIE_NAME, ConnLimiter, CrsRuleSet,
-    DistributedRateLimitClient, FloodDecision, FloodDetectorConfig, GcraDecision, GcraTable,
-    IpBanTable, JsChallengeEngine, OwnedVerifyChallengeInput, RateLimitZoneRegistry,
-    RealIpResolver, RequestInspectionInput, Stage1Input, Stage1Reject, Stage2Input,
-    VerifyChallengeOutcome, VolumetricFloodDetector, WafAction, WafEngine, WafError,
-    inspect_body_gate, solve_pow, validate_decompressed_body,
+    CrsSeverity, CustomRuleSpec, DistributedRateLimitClient, FloodDecision, FloodDetectorConfig,
+    GcraDecision, GcraTable, IpBanTable, JsChallengeEngine, OwnedVerifyChallengeInput,
+    RateLimitZoneRegistry, RealIpResolver, RequestInspectionInput, RuleCategory, RuleTargets,
+    Stage1Input, Stage1Reject, Stage2Input, VerifyChallengeOutcome, VolumetricFloodDetector,
+    WafAction, WafEngine, WafError, inspect_body_gate, solve_pow, validate_decompressed_body,
 };
 
 type TestResult = Result<(), Box<dyn Error>>;
@@ -965,5 +965,116 @@ fn redos_linear_time_adversarial_payload_bound() -> TestResult {
         elapsed < Duration::from_millis(250),
         "expected linear-time < 250ms evaluation on ~77KiB adversarial payload, took {elapsed:?}"
     );
+    Ok(())
+}
+
+#[test]
+fn waf_engine_deduplicates_and_reuses_arc_crs_across_scopes_and_reloads() -> TestResult {
+    let mut cfg = NginoraConfig::default();
+    cfg.http.waf = Some(WafConfig {
+        mode: WafMode::Block,
+        mode_explicit: true,
+        ruleset: WafRuleset::CrsCore,
+        exclude_rules: vec![942_100, 941_100],
+        ..WafConfig::default()
+    });
+
+    // Server 0 shares http-level CRS; locations test canonical exclude_rules dedup + distinct ruleset
+    let loc_same_unsorted = LocationConfig {
+        pattern: "/api/a".to_owned(),
+        waf: Some(WafConfig {
+            mode: WafMode::Block,
+            mode_explicit: true,
+            ruleset: WafRuleset::CrsCore,
+            exclude_rules: vec![941_100, 942_100, 942_100],
+            ..WafConfig::default()
+        }),
+        ..LocationConfig::default()
+    };
+    let loc_strict = LocationConfig {
+        pattern: "/api/strict".to_owned(),
+        waf: Some(WafConfig {
+            mode: WafMode::Block,
+            mode_explicit: true,
+            ruleset: WafRuleset::CrsStrict,
+            ..WafConfig::default()
+        }),
+        ..LocationConfig::default()
+    };
+    cfg.http.servers = vec![
+        ServerConfig {
+            server_names: vec!["one.example.test".to_owned()],
+            locations: vec![loc_same_unsorted, loc_strict],
+            ..ServerConfig::default()
+        },
+        ServerConfig {
+            server_names: vec!["two.example.test".to_owned()],
+            locations: vec![LocationConfig {
+                pattern: "/api/b".to_owned(),
+                ..LocationConfig::default()
+            }],
+            ..ServerConfig::default()
+        },
+    ];
+
+    let overlay = RuntimeOverlay::default();
+    let engine1 = WafEngine::compile(&cfg, &overlay, None)?;
+
+    let p_global = engine1.global_policy();
+    let p_s0 = engine1.policy_for(0, None);
+    let p_s0_l0 = engine1.policy_for(0, Some(0));
+    let p_s0_l1_strict = engine1.policy_for(0, Some(1));
+    let p_s1 = engine1.policy_for(1, None);
+    let p_s1_l0 = engine1.policy_for(1, Some(0));
+
+    // Identical (ruleset, canonical exclude_rules) MUST share exact Arc<CrsRuleSet>
+    assert!(Arc::ptr_eq(&p_global.crs, &p_s0.crs));
+    assert!(Arc::ptr_eq(&p_global.crs, &p_s0_l0.crs));
+    assert!(Arc::ptr_eq(&p_global.crs, &p_s1.crs));
+    assert!(Arc::ptr_eq(&p_global.crs, &p_s1_l0.crs));
+
+    // Distinct ruleset MUST NOT share Arc<CrsRuleSet>
+    assert!(!Arc::ptr_eq(&p_global.crs, &p_s0_l1_strict.crs));
+
+    // Tier-1 reload MUST reuse Arc<CrsRuleSet> pointers from `prev`
+    let engine2 = WafEngine::compile(&cfg, &overlay, Some(&engine1))?;
+    assert!(Arc::ptr_eq(&p_global.crs, &engine2.global_policy().crs));
+    assert!(Arc::ptr_eq(
+        &p_s0_l0.crs,
+        &engine2.policy_for(0, Some(0)).crs
+    ));
+    assert!(Arc::ptr_eq(
+        &p_s0_l1_strict.crs,
+        &engine2.policy_for(0, Some(1)).crs
+    ));
+
+    // Changing custom_rules MUST invalidate cached Arc<CrsRuleSet> and recompile fresh
+    let custom_rule = CustomRuleSpec {
+        id: 990_001,
+        category: RuleCategory::Custom,
+        severity: CrsSeverity::Critical,
+        paranoia_level: 1,
+        targets: RuleTargets::URI,
+        description: "test custom rule".to_owned(),
+        anchors: vec!["/forbidden-custom".to_owned()],
+        pattern: r"/forbidden-custom".to_owned(),
+    };
+    let engine3 = WafEngine::compile_with_extensions(
+        &cfg,
+        &overlay,
+        &[custom_rule],
+        AsnAcl::default(),
+        None,
+        Some(&engine2),
+    )?;
+    assert!(!Arc::ptr_eq(
+        &engine2.global_policy().crs,
+        &engine3.global_policy().crs
+    ));
+    assert!(Arc::ptr_eq(
+        &engine3.global_policy().crs,
+        &engine3.policy_for(1, Some(0)).crs
+    ));
+
     Ok(())
 }

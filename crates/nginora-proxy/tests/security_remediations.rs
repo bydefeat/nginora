@@ -1172,6 +1172,7 @@ async fn sec_005_055_ssrf_ipv4_mapped_ipv6_dynamic_uds_bounded_dns_and_mirror() 
         listener_metrics: nginora_telemetry::ListenerMetricsHandle::new("127.0.0.1:18092"),
         is_tls: false,
         proxy_protocol: false,
+        multi_listener: false,
         snapshot: snap,
         acme_http01: Http01ChallengeMap::new(),
         telemetry: Arc::new(TelemetryHandle::minimal()?),

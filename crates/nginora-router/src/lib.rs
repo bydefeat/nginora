@@ -364,23 +364,21 @@ impl HttpRouter {
     }
 
     /// Returns the compiled [`VirtualHostRouter`] for `listener_addr`, falling back from
-    /// IP-specific `ip:port` to wildcard `0.0.0.0:port` or `[::]:port` if needed.
+    /// IP-specific `ip:port` to wildcard `0.0.0.0:port` or `[::]:port` (matching IP family first
+    /// on the stack without heap allocations).
     #[must_use]
     pub fn virtual_host_router(&self, listener_addr: &str) -> Option<&VirtualHostRouter> {
         if let Some(router) = self.listeners.get(listener_addr) {
             return Some(router);
         }
-        if let Some((_, port)) = listener_addr.rsplit_once(':') {
-            let v4_wild = format!("0.0.0.0:{port}");
-            if let Some(router) = self.listeners.get(v4_wild.as_str()) {
-                return Some(router);
-            }
-            let v6_wild = format!("[::]:{port}");
-            if let Some(router) = self.listeners.get(v6_wild.as_str()) {
-                return Some(router);
-            }
+        let (_, port) = listener_addr.rsplit_once(':')?;
+        if listener_addr.starts_with('[') {
+            lookup_wildcard_listener(&self.listeners, b"[::]:", port)
+                .or_else(|| lookup_wildcard_listener(&self.listeners, b"0.0.0.0:", port))
+        } else {
+            lookup_wildcard_listener(&self.listeners, b"0.0.0.0:", port)
+                .or_else(|| lookup_wildcard_listener(&self.listeners, b"[::]:", port))
         }
-        None
     }
 
     /// Looks up a [`CompiledServer`] by dense [`ServerId`] in $O(1)$.
@@ -729,6 +727,22 @@ impl HttpRouter {
             steps,
         })
     }
+}
+
+fn lookup_wildcard_listener<'a>(
+    listeners: &'a AHashMap<Box<str>, VirtualHostRouter>,
+    prefix: &[u8],
+    port: &str,
+) -> Option<&'a VirtualHostRouter> {
+    let mut buf = [0_u8; 32];
+    let total = prefix.len().checked_add(port.len())?;
+    let dst_prefix = buf.get_mut(..prefix.len())?;
+    dst_prefix.copy_from_slice(prefix);
+    let dst_port = buf.get_mut(prefix.len()..total)?;
+    dst_port.copy_from_slice(port.as_bytes());
+    let key_bytes = buf.get(..total)?;
+    let key = std::str::from_utf8(key_bytes).ok()?;
+    listeners.get(key)
 }
 
 /// Resolves Nginx + Nginora header inheritance (`add_header` / `proxy_set_header`):

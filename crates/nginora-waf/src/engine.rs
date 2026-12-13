@@ -10,10 +10,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use ahash::AHashSet;
 use crossbeam_utils::CachePadded;
 use nginora_config::{
     AccessRule, JsChallengeConfig, LimitConnDirective, LimitExceptConfig, LimitReqDirective,
     LocationConfig, NginoraConfig, RuntimeOverlay, SecretString, ServerConfig, WafConfig, WafMode,
+    WafRuleset,
 };
 use serde::{Deserialize, Serialize};
 
@@ -164,8 +166,9 @@ pub struct ScopedWafPolicy {
     pub limit_reqs: Vec<LimitReqDirective>,
     /// Scoped `limit_conn` rules.
     pub limit_conns: Vec<LimitConnDirective>,
-    /// Precompiled linear-time OWASP CRS rule set for this scope.
-    pub crs: CrsRuleSet,
+    /// Precompiled linear-time OWASP CRS rule set for this scope (shared across identical
+    /// `(ruleset, exclude_rules)` scopes and Tier-1 reloads via `Arc`).
+    pub crs: Arc<CrsRuleSet>,
     /// Stateless HMAC JS/PoW challenge engine for this scope.
     pub challenge_engine: JsChallengeEngine,
     /// `true` when an explicit `js_challenge {}` block was configured on this scope (enabling
@@ -173,11 +176,74 @@ pub struct ScopedWafPolicy {
     pub always_challenge_browsers: bool,
 }
 
-struct ScopedCompileExtra<'a> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CrsCacheKey {
+    ruleset: WafRuleset,
+    exclude_rules: Vec<u32>,
+}
+
+impl CrsCacheKey {
+    fn new(ruleset: &WafRuleset, exclude_rules: &[u32]) -> Self {
+        let mut sorted = exclude_rules.to_vec();
+        sorted.sort_unstable();
+        sorted.dedup();
+        Self {
+            ruleset: ruleset.clone(),
+            exclude_rules: sorted,
+        }
+    }
+}
+
+struct CrsRuleCache<'a> {
+    prev_custom_rules_match: bool,
+    prev_entries: &'a [(CrsCacheKey, Arc<CrsRuleSet>)],
+    active: Vec<(CrsCacheKey, Arc<CrsRuleSet>)>,
+}
+
+impl<'a> CrsRuleCache<'a> {
+    fn new(
+        prev_custom_rules_match: bool,
+        prev_entries: &'a [(CrsCacheKey, Arc<CrsRuleSet>)],
+    ) -> Self {
+        Self {
+            prev_custom_rules_match,
+            prev_entries,
+            active: Vec::new(),
+        }
+    }
+
+    fn get_or_compile(
+        &mut self,
+        ruleset: &WafRuleset,
+        exclude_rules: &[u32],
+        custom_rules: &[CustomRuleSpec],
+    ) -> Result<Arc<CrsRuleSet>, WafError> {
+        let key = CrsCacheKey::new(ruleset, exclude_rules);
+        if let Some((_, existing)) = self.active.iter().find(|(k, _)| k == &key) {
+            return Ok(Arc::clone(existing));
+        }
+        if self.prev_custom_rules_match
+            && let Some((_, prev_arc)) = self.prev_entries.iter().find(|(k, _)| k == &key)
+        {
+            self.active.push((key, Arc::clone(prev_arc)));
+            return Ok(Arc::clone(prev_arc));
+        }
+        let compiled = Arc::new(CrsRuleSet::compile(ruleset, exclude_rules, custom_rules)?);
+        self.active.push((key, Arc::clone(&compiled)));
+        Ok(compiled)
+    }
+
+    fn into_active(self) -> Vec<(CrsCacheKey, Arc<CrsRuleSet>)> {
+        self.active
+    }
+}
+
+struct ScopedCompileExtra<'a, 'c> {
     limit_except: Option<&'a LimitExceptConfig>,
     custom_rules: &'a [CustomRuleSpec],
     replay_cache: Option<Arc<NonceReplayCache>>,
     fallback_secret: Option<&'a SecretString>,
+    crs_cache: Option<&'a mut CrsRuleCache<'c>>,
 }
 
 impl ScopedWafPolicy {
@@ -201,6 +267,7 @@ impl ScopedWafPolicy {
                 custom_rules,
                 replay_cache,
                 fallback_secret: None,
+                crs_cache: None,
             },
         )
     }
@@ -210,14 +277,23 @@ impl ScopedWafPolicy {
         access_rules: &[AccessRule],
         limit_reqs: Vec<LimitReqDirective>,
         limit_conns: Vec<LimitConnDirective>,
-        extra: ScopedCompileExtra<'_>,
+        extra: ScopedCompileExtra<'_, '_>,
     ) -> Result<Self, WafError> {
         let acl = AccessControlList::compile(access_rules)?;
         let limit_except = match extra.limit_except {
             Some(le) => Some(CompiledLimitExcept::compile(le)?),
             None => None,
         };
-        let crs = CrsRuleSet::compile(&config.ruleset, &config.exclude_rules, extra.custom_rules)?;
+        let crs = match extra.crs_cache {
+            Some(cache) => {
+                cache.get_or_compile(&config.ruleset, &config.exclude_rules, extra.custom_rules)?
+            }
+            None => Arc::new(CrsRuleSet::compile(
+                &config.ruleset,
+                &config.exclude_rules,
+                extra.custom_rules,
+            )?),
+        };
         let always_challenge_browsers = config.js_challenge.is_some();
         let js_cfg = config.js_challenge.clone().unwrap_or_default();
         let challenge_engine = JsChallengeEngine::compile_with_fallback(
@@ -420,6 +496,7 @@ pub struct WafEngine {
     global_policy: Arc<ScopedWafPolicy>,
     servers: Vec<CompiledServerWaf>,
     custom_rules: Vec<CustomRuleSpec>,
+    crs_cache: Vec<(CrsCacheKey, Arc<CrsRuleSet>)>,
     stats: Arc<WafStatsCounters>,
 }
 
@@ -501,6 +578,15 @@ impl WafEngine {
             base_http_waf.mode = mode_ov;
         }
 
+        let mut build_state = PolicyBuildState {
+            crs_cache: CrsRuleCache::new(
+                prev.is_some_and(|p| p.custom_rules == custom_rules),
+                prev.map_or(&[], |p| p.crs_cache.as_slice()),
+            ),
+            seen_rule_ids: AHashSet::new(),
+            all_rule_ids: Vec::new(),
+        };
+
         let scope_builder = PolicyBuildEnv {
             overlay,
             custom_rules,
@@ -518,15 +604,11 @@ impl WafEngine {
                 custom_rules,
                 replay_cache: Some(Arc::clone(&replay_cache)),
                 fallback_secret: Some(&fallback_challenge_secret),
+                crs_cache: Some(&mut build_state.crs_cache),
             },
         )?);
 
-        let mut all_rule_ids: Vec<u32> = global_policy
-            .crs
-            .rule_catalog()
-            .iter()
-            .map(|&(id, _, _)| id)
-            .collect();
+        build_state.record_catalog(global_policy.crs.rule_catalog());
 
         let mut servers = Vec::with_capacity(http.servers.len());
         for (srv_idx, srv) in http.servers.iter().enumerate() {
@@ -536,12 +618,12 @@ impl WafEngine {
                 &base_http_waf,
                 http_overlay_mode.is_some(),
                 &scope_builder,
-                &mut all_rule_ids,
+                &mut build_state,
             )?;
             servers.push(compiled_srv);
         }
 
-        let stats = Arc::new(WafStatsCounters::new(all_rule_ids));
+        let stats = Arc::new(WafStatsCounters::new(build_state.all_rule_ids));
 
         Ok(Self {
             real_ip,
@@ -556,6 +638,7 @@ impl WafEngine {
             global_policy,
             servers,
             custom_rules: custom_rules.to_vec(),
+            crs_cache: build_state.crs_cache.into_active(),
             stats,
         })
     }
@@ -1195,6 +1278,25 @@ struct PolicyBuildEnv<'a> {
     fallback_secret: &'a SecretString,
 }
 
+struct PolicyBuildState<'a> {
+    crs_cache: CrsRuleCache<'a>,
+    seen_rule_ids: AHashSet<u32>,
+    all_rule_ids: Vec<u32>,
+}
+
+impl PolicyBuildState<'_> {
+    fn record_catalog(
+        &mut self,
+        catalog: &[(u32, crate::crs::RuleCategory, crate::crs::CrsSeverity)],
+    ) {
+        for &(id, _, _) in catalog {
+            if self.seen_rule_ids.insert(id) {
+                self.all_rule_ids.push(id);
+            }
+        }
+    }
+}
+
 #[derive(Clone)]
 struct InheritedScopeState<'a> {
     waf_cfg: WafConfig,
@@ -1261,7 +1363,7 @@ fn compile_server_waf(
     http_waf: &WafConfig,
     http_has_overlay_mode: bool,
     env: &PolicyBuildEnv<'_>,
-    all_rule_ids: &mut Vec<u32>,
+    build_state: &mut PolicyBuildState<'_>,
 ) -> Result<CompiledServerWaf, WafError> {
     let srv_mode_ov = lookup_server_overlay_mode(env.overlay, srv_idx, &srv.server_names);
     let srv_waf_cfg = merge_inherited_waf_config_with_overlay(
@@ -1283,14 +1385,11 @@ fn compile_server_waf(
             custom_rules: env.custom_rules,
             replay_cache: Some(Arc::clone(env.replay_cache)),
             fallback_secret: Some(env.fallback_secret),
+            crs_cache: Some(&mut build_state.crs_cache),
         },
     )?);
 
-    for &(id, _, _) in server_policy.crs.rule_catalog() {
-        if !all_rule_ids.contains(&id) {
-            all_rule_ids.push(id);
-        }
-    }
+    build_state.record_catalog(server_policy.crs.rule_catalog());
 
     let parent_state = InheritedScopeState {
         waf_cfg: srv_waf_cfg,
@@ -1310,7 +1409,7 @@ fn compile_server_waf(
         &srv.locations,
         &srv_ctx,
         &parent_state,
-        all_rule_ids,
+        build_state,
         &mut location_policies,
         0,
     )?;
@@ -1331,7 +1430,7 @@ fn flatten_locations_preorder_dfs(
     locations: &[LocationConfig],
     srv_ctx: &ServerFlattenCtx<'_>,
     parent: &InheritedScopeState<'_>,
-    all_rule_ids: &mut Vec<u32>,
+    build_state: &mut PolicyBuildState<'_>,
     out: &mut Vec<Arc<ScopedWafPolicy>>,
     depth: usize,
 ) -> Result<(), WafError> {
@@ -1384,14 +1483,11 @@ fn flatten_locations_preorder_dfs(
                 custom_rules: env.custom_rules,
                 replay_cache: Some(Arc::clone(env.replay_cache)),
                 fallback_secret: Some(env.fallback_secret),
+                crs_cache: Some(&mut build_state.crs_cache),
             },
         )?);
 
-        for &(id, _, _) in policy.crs.rule_catalog() {
-            if !all_rule_ids.contains(&id) {
-                all_rule_ids.push(id);
-            }
-        }
+        build_state.record_catalog(policy.crs.rule_catalog());
 
         // Pre-order DFS: push parent location BEFORE recursing into `nested_locations`, matching
         // `LocationRouter` and `SnapshotCompiler::compile_locations_ext_with_ctx` 1-for-1!
@@ -1409,7 +1505,7 @@ fn flatten_locations_preorder_dfs(
                 &loc.nested_locations,
                 srv_ctx,
                 &child_parent,
-                all_rule_ids,
+                build_state,
                 out,
                 depth.saturating_add(1),
             )?;
