@@ -10,6 +10,9 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 #[cfg(unix)]
 use tokio::net::UnixStream;
+use tokio::net::tcp::{OwnedReadHalf as TcpOwnedReadHalf, OwnedWriteHalf as TcpOwnedWriteHalf};
+#[cfg(unix)]
+use tokio::net::unix::{OwnedReadHalf as UnixOwnedReadHalf, OwnedWriteHalf as UnixOwnedWriteHalf};
 
 use crate::error::FastCgiError;
 
@@ -123,6 +126,111 @@ impl FastCgiStream {
             Err(err) if err.kind() == io::ErrorKind::WouldBlock => true,
             // Ok(0) = EOF, Ok(>0) = unexpected bytes on an idle connection, Err(_) = broken.
             Ok(_) | Err(_) => false,
+        }
+    }
+
+    /// Splits this connection into independent owned read and write halves so `FCGI_STDIN` can
+    /// be streamed concurrently while `FCGI_STDOUT` is read.
+    #[must_use]
+    pub fn into_split(self) -> (FastCgiReadHalf, FastCgiWriteHalf) {
+        match self {
+            Self::Tcp(stream) => {
+                let (read, write) = stream.into_split();
+                (FastCgiReadHalf::Tcp(read), FastCgiWriteHalf::Tcp(write))
+            }
+            #[cfg(unix)]
+            Self::Unix(stream) => {
+                let (read, write) = stream.into_split();
+                (FastCgiReadHalf::Unix(read), FastCgiWriteHalf::Unix(write))
+            }
+        }
+    }
+}
+
+/// Owned read half of a split [`FastCgiStream`].
+#[derive(Debug)]
+pub enum FastCgiReadHalf {
+    /// Owned TCP read half.
+    Tcp(TcpOwnedReadHalf),
+    /// Owned Unix Domain Socket read half.
+    #[cfg(unix)]
+    Unix(UnixOwnedReadHalf),
+}
+
+/// Owned write half of a split [`FastCgiStream`].
+#[derive(Debug)]
+pub enum FastCgiWriteHalf {
+    /// Owned TCP write half.
+    Tcp(TcpOwnedWriteHalf),
+    /// Owned Unix Domain Socket write half.
+    #[cfg(unix)]
+    Unix(UnixOwnedWriteHalf),
+}
+
+impl FastCgiReadHalf {
+    /// Reunites a split [`FastCgiReadHalf`] and [`FastCgiWriteHalf`] back into a single
+    /// [`FastCgiStream`] so healthy keepalive sockets can be returned to [`crate::FastCgiPool`].
+    pub fn reunite(self, write: FastCgiWriteHalf) -> Result<FastCgiStream, FastCgiError> {
+        match (self, write) {
+            (Self::Tcp(r), FastCgiWriteHalf::Tcp(w)) => {
+                r.reunite(w).map(FastCgiStream::Tcp).map_err(|err| {
+                    FastCgiError::Protocol(format!("failed to reunite TCP halves: {err}"))
+                })
+            }
+            #[cfg(unix)]
+            (Self::Unix(r), FastCgiWriteHalf::Unix(w)) => {
+                r.reunite(w).map(FastCgiStream::Unix).map_err(|err| {
+                    FastCgiError::Protocol(format!("failed to reunite UDS halves: {err}"))
+                })
+            }
+            #[cfg(unix)]
+            _ => Err(FastCgiError::Protocol(
+                "mismatched FastCGI read/write stream transport halves".to_owned(),
+            )),
+        }
+    }
+}
+
+impl AsyncRead for FastCgiReadHalf {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Tcp(stream) => Pin::new(stream).poll_read(cx, buf),
+            #[cfg(unix)]
+            Self::Unix(stream) => Pin::new(stream).poll_read(cx, buf),
+        }
+    }
+}
+
+impl AsyncWrite for FastCgiWriteHalf {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        match self.get_mut() {
+            Self::Tcp(stream) => Pin::new(stream).poll_write(cx, buf),
+            #[cfg(unix)]
+            Self::Unix(stream) => Pin::new(stream).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Tcp(stream) => Pin::new(stream).poll_flush(cx),
+            #[cfg(unix)]
+            Self::Unix(stream) => Pin::new(stream).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Tcp(stream) => Pin::new(stream).poll_shutdown(cx),
+            #[cfg(unix)]
+            Self::Unix(stream) => Pin::new(stream).poll_shutdown(cx),
         }
     }
 }

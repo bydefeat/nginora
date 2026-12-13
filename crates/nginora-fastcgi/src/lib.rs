@@ -19,7 +19,9 @@ pub mod protocol;
 pub mod response;
 pub mod transport;
 
-pub use client::{FastCgiClient, FastCgiRequestOptions, FastCgiResponseStream};
+pub use client::{
+    AsyncReadBody, FastCgiBodyStream, FastCgiClient, FastCgiRequestOptions, FastCgiResponseStream,
+};
 pub use error::FastCgiError;
 pub use nginora_config::FastCgiConfig;
 pub use params::{
@@ -27,17 +29,18 @@ pub use params::{
     FastCgiRequestMeta, SplitPathInfo, http_header_to_cgi_name,
 };
 pub use pool::{
-    DEFAULT_MAX_ACTIVE_PER_ENDPOINT, FastCgiPool, FastCgiPoolConfig, FastCgiPoolStats,
-    PooledConnection,
+    DEFAULT_MAX_ACTIVE_PER_ENDPOINT, FailoverDecision, FastCgiNextUpstreamPolicy, FastCgiPool,
+    FastCgiPoolConfig, FastCgiPoolStats, PooledConnection,
 };
 pub use protocol::{
     BeginRequestBody, DEFAULT_REQUEST_ID, EndRequestBody, FCGI_HEADER_LEN, FCGI_KEEP_CONN,
     FCGI_MAX_CONTENT_LEN, FCGI_VERSION_1, ProtocolStatus, Record, RecordHeader, RecordType, Role,
     decode_name_value_pairs, encode_name_value, read_record, write_begin_request,
-    write_empty_record, write_params_records, write_record, write_stream_records,
+    write_empty_record, write_empty_record_async, write_params_records, write_record,
+    write_stream_records, write_stream_records_async,
 };
 pub use response::{
-    CgiHeaderParser, DEFAULT_MAX_HEADER_BYTES, FastCgiResponse, FastCgiResponseHead,
-    HeaderParseStep, parse_cgi_headers,
+    AccelBuffering, AccelExpires, CgiHeaderParser, DEFAULT_MAX_HEADER_BYTES, FastCgiResponse,
+    FastCgiResponseHead, FastCgiResponseHeaders, HeaderParseStep, parse_cgi_headers,
 };
-pub use transport::{FastCgiEndpoint, FastCgiStream};
+pub use transport::{FastCgiEndpoint, FastCgiReadHalf, FastCgiStream, FastCgiWriteHalf};

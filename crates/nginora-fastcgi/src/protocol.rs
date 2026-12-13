@@ -3,7 +3,7 @@
 //! All decoding uses bounds-checked slice operations (zero panics, zero unchecked indexing).
 
 use bytes::{BufMut, Bytes, BytesMut};
-use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use crate::error::FastCgiError;
 
@@ -396,6 +396,61 @@ pub fn write_stream_records(
     if terminate {
         write_empty_record(dst, record_type, request_id);
     }
+}
+
+/// Writes an empty (0-length) FastCGI stream terminator record directly to an async writer.
+pub async fn write_empty_record_async<W>(
+    writer: &mut W,
+    record_type: RecordType,
+    request_id: u16,
+) -> Result<(), FastCgiError>
+where
+    W: AsyncWrite + Unpin,
+{
+    let header = RecordHeader::new(record_type, request_id, 0).to_bytes();
+    writer.write_all(&header).await?;
+    Ok(())
+}
+
+/// Streams an arbitrary-length payload directly to an async writer as `<= 65,535`-byte FastCGI
+/// records (`FCGI_STDIN`, `FCGI_PARAMS`, `FCGI_DATA`, etc.) without copying the payload into an
+/// intermediate framing buffer.
+///
+/// If `terminate` is `true`, appends a zero-length terminator record.
+pub async fn write_stream_records_async<W>(
+    writer: &mut W,
+    record_type: RecordType,
+    request_id: u16,
+    payload: &[u8],
+    terminate: bool,
+) -> Result<(), FastCgiError>
+where
+    W: AsyncWrite + Unpin,
+{
+    let zeros = [0u8; 8];
+    for chunk in payload.chunks(FCGI_MAX_CONTENT_LEN) {
+        let content_length = chunk.len() as u16;
+        let padding_length = padding_for(chunk.len());
+        let header = RecordHeader {
+            version: FCGI_VERSION_1,
+            record_type,
+            request_id,
+            content_length,
+            padding_length,
+        }
+        .to_bytes();
+        writer.write_all(&header).await?;
+        writer.write_all(chunk).await?;
+        if padding_length > 0
+            && let Some(pad) = zeros.get(..usize::from(padding_length))
+        {
+            writer.write_all(pad).await?;
+        }
+    }
+    if terminate {
+        write_empty_record_async(writer, record_type, request_id).await?;
+    }
+    Ok(())
 }
 
 /// Encodes a FastCGI variable-length integer (1 byte if `< 128`, 4 bytes big-endian with MSB set

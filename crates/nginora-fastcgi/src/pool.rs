@@ -4,6 +4,7 @@
 //! across socket I/O `.await` points) and atomic counters for lock-free observability.
 
 use std::collections::{HashMap, VecDeque};
+use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -175,6 +176,19 @@ impl PooledConnection {
         self.stream.as_mut().ok_or_else(|| {
             FastCgiError::Protocol("pooled FastCGI stream already consumed".to_owned())
         })
+    }
+
+    /// Takes ownership of the underlying [`FastCgiStream`] so it can be split for concurrent
+    /// full-duplex streaming while keeping the pool's active connection guard alive.
+    pub fn take_stream(&mut self) -> Result<FastCgiStream, FastCgiError> {
+        self.stream.take().ok_or_else(|| {
+            FastCgiError::Protocol("pooled FastCGI stream already consumed".to_owned())
+        })
+    }
+
+    /// Restores a reunited [`FastCgiStream`] prior to calling [`Self::release`].
+    pub fn restore_stream(&mut self, stream: FastCgiStream) {
+        self.stream = Some(stream);
     }
 
     /// Returns `true` if this connection was reused from the idle keepalive pool.
@@ -438,5 +452,268 @@ impl FastCgiPool {
         let created = Arc::new(EndpointPool::new(self.inner.config.max_active_per_endpoint));
         map.insert(endpoint.clone(), Arc::clone(&created));
         created
+    }
+
+    /// Acquires a connection from the first healthy endpoint in `endpoints` according to `policy`
+    /// (`fastcgi_next_upstream` connect-phase failover).
+    ///
+    /// Returns the checked-out [`PooledConnection`] and its index inside `endpoints`.
+    pub async fn acquire_next_upstream(
+        &self,
+        endpoints: &[FastCgiEndpoint],
+        connect_timeout: Duration,
+        allow_reuse: bool,
+        policy: FastCgiNextUpstreamPolicy,
+    ) -> Result<(PooledConnection, usize), FastCgiError> {
+        let attempt_limit = policy.effective_attempts(endpoints.len())?;
+        let started = Instant::now();
+        let mut last_err: Option<FastCgiError> = None;
+
+        for (idx, endpoint) in endpoints.iter().take(attempt_limit).enumerate() {
+            if idx > 0 && policy.budget_exceeded(started) {
+                break;
+            }
+
+            match self.acquire(endpoint, connect_timeout, allow_reuse).await {
+                Ok(conn) => return Ok((conn, idx)),
+                Err(err) => {
+                    let has_more = idx + 1 < attempt_limit && !policy.budget_exceeded(started);
+                    if has_more && policy.should_retry_error(&err) {
+                        last_err = Some(err);
+                        continue;
+                    }
+                    return Err(err);
+                }
+            }
+        }
+
+        Err(last_err.unwrap_or_else(|| {
+            FastCgiError::InvalidEndpoint("no FastCGI endpoints available".to_owned())
+        }))
+    }
+
+    /// Executes an async FastCGI operation across multiple `endpoints` with `fastcgi_next_upstream`
+    /// failover on connect, protocol, timeout, invalid-header, or 5xx status failures occurring
+    /// before response body streaming begins.
+    pub async fn execute_next_upstream<T, F, Fut>(
+        &self,
+        endpoints: &[FastCgiEndpoint],
+        policy: FastCgiNextUpstreamPolicy,
+        mut attempt_fn: F,
+    ) -> Result<T, FastCgiError>
+    where
+        F: FnMut(FastCgiPool, FastCgiEndpoint, usize) -> Fut,
+        Fut: Future<Output = Result<FailoverDecision<T>, FastCgiError>>,
+    {
+        let attempt_limit = policy.effective_attempts(endpoints.len())?;
+        let started = Instant::now();
+        let mut last_err: Option<FastCgiError> = None;
+
+        for (idx, endpoint) in endpoints.iter().take(attempt_limit).enumerate() {
+            if idx > 0 && policy.budget_exceeded(started) {
+                break;
+            }
+
+            let has_more = idx + 1 < attempt_limit && !policy.budget_exceeded(started);
+            match attempt_fn(self.clone(), endpoint.clone(), idx).await {
+                Ok(FailoverDecision::Success(val)) => return Ok(val),
+                Ok(FailoverDecision::RetryableStatus { status, value }) => {
+                    if has_more && policy.should_retry_status(status) {
+                        drop(value);
+                        continue;
+                    }
+                    return Ok(value);
+                }
+                Err(err) => {
+                    if has_more && policy.should_retry_error(&err) {
+                        last_err = Some(err);
+                        continue;
+                    }
+                    return Err(err);
+                }
+            }
+        }
+
+        Err(last_err.unwrap_or_else(|| {
+            FastCgiError::InvalidEndpoint("no FastCGI endpoints available".to_owned())
+        }))
+    }
+}
+
+/// Outcome of a single endpoint attempt inside [`FastCgiPool::execute_next_upstream`].
+#[derive(Debug)]
+pub enum FailoverDecision<T> {
+    /// Endpoint produced a final non-retryable response before body streaming began.
+    Success(T),
+    /// Endpoint returned an HTTP status header before body streaming began that may trigger
+    /// `fastcgi_next_upstream` failover (e.g., `500`, `502`, `503`, `504`).
+    RetryableStatus {
+        /// Upstream CGI `Status` code.
+        status: u16,
+        /// Partial response value (dropped if failover continues, returned if attempts exhaust).
+        value: T,
+    },
+}
+
+/// Retry policy matching Nginx `fastcgi_next_upstream`, `fastcgi_next_upstream_tries`, and
+/// `fastcgi_next_upstream_timeout`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FastCgiNextUpstreamPolicy {
+    /// Disable failover completely (`fastcgi_next_upstream off`).
+    pub disabled: bool,
+    /// Retry on connect, socket I/O, or FastCGI wire protocol errors (`error`).
+    pub on_error: bool,
+    /// Retry on connect, send, or read timeouts before headers arrive (`timeout`).
+    pub on_timeout: bool,
+    /// Retry on invalid or truncated CGI response headers (`invalid_header`).
+    pub on_invalid_header: bool,
+    /// Retry on CGI `Status: 500` (`http_500`).
+    pub on_http_500: bool,
+    /// Retry on CGI `Status: 502` (`http_502`).
+    pub on_http_502: bool,
+    /// Retry on CGI `Status: 503` or backend/pool overload (`http_503`).
+    pub on_http_503: bool,
+    /// Retry on CGI `Status: 504` (`http_504`).
+    pub on_http_504: bool,
+    /// Retry on CGI `Status: 429` (`http_429`).
+    pub on_http_429: bool,
+    /// Maximum total endpoints to attempt (`0` = try each endpoint in the list once).
+    pub max_tries: usize,
+    /// Optional cumulative failover time budget (`fastcgi_next_upstream_timeout`).
+    pub timeout: Option<Duration>,
+}
+
+impl Default for FastCgiNextUpstreamPolicy {
+    /// Matches Nginx default: `fastcgi_next_upstream error timeout;`.
+    fn default() -> Self {
+        Self {
+            disabled: false,
+            on_error: true,
+            on_timeout: true,
+            on_invalid_header: false,
+            on_http_500: false,
+            on_http_502: false,
+            on_http_503: false,
+            on_http_504: false,
+            on_http_429: false,
+            max_tries: 0,
+            timeout: None,
+        }
+    }
+}
+
+impl FastCgiNextUpstreamPolicy {
+    /// Disables failover (`fastcgi_next_upstream off`).
+    #[must_use]
+    pub const fn off() -> Self {
+        Self {
+            disabled: true,
+            on_error: false,
+            on_timeout: false,
+            on_invalid_header: false,
+            on_http_500: false,
+            on_http_502: false,
+            on_http_503: false,
+            on_http_504: false,
+            on_http_429: false,
+            max_tries: 1,
+            timeout: None,
+        }
+    }
+
+    /// Enables failover on transport/protocol errors, timeouts, invalid headers, and all 5xx
+    /// status codes (`error timeout invalid_header http_500 http_502 http_503 http_504`).
+    #[must_use]
+    pub const fn on_errors_and_5xx() -> Self {
+        Self {
+            disabled: false,
+            on_error: true,
+            on_timeout: true,
+            on_invalid_header: true,
+            on_http_500: true,
+            on_http_502: true,
+            on_http_503: true,
+            on_http_504: true,
+            on_http_429: false,
+            max_tries: 0,
+            timeout: None,
+        }
+    }
+
+    /// Sets the maximum number of endpoint attempts (`0` = all provided endpoints).
+    #[must_use]
+    pub const fn with_max_tries(mut self, max_tries: usize) -> Self {
+        self.max_tries = max_tries;
+        self
+    }
+
+    /// Sets the cumulative failover time budget (`fastcgi_next_upstream_timeout`).
+    #[must_use]
+    pub const fn with_timeout(mut self, timeout: Option<Duration>) -> Self {
+        self.timeout = timeout;
+        self
+    }
+
+    /// Returns `true` if `err` should fail over to the next FastCGI endpoint.
+    #[must_use]
+    pub const fn should_retry_error(&self, err: &FastCgiError) -> bool {
+        if self.disabled {
+            return false;
+        }
+        match err {
+            FastCgiError::Io(_)
+            | FastCgiError::Protocol(_)
+            | FastCgiError::UnknownRole
+            | FastCgiError::RequestAborted { .. } => self.on_error,
+            FastCgiError::ConnectTimeout(_)
+            | FastCgiError::SendTimeout(_)
+            | FastCgiError::ReadTimeout(_) => self.on_timeout,
+            FastCgiError::HeaderParse(_) => self.on_invalid_header,
+            FastCgiError::BackendOverloaded | FastCgiError::PoolOverloaded { .. } => {
+                self.on_http_503 || self.on_error
+            }
+            FastCgiError::InvalidEndpoint(_)
+            | FastCgiError::InvalidSplitPathInfo { .. }
+            | FastCgiError::ParamTooLarge(_)
+            | FastCgiError::InvalidParam(_) => false,
+        }
+    }
+
+    /// Returns `true` if an upstream CGI `Status` code should trigger failover before body
+    /// streaming begins.
+    #[must_use]
+    pub const fn should_retry_status(&self, status: u16) -> bool {
+        if self.disabled {
+            return false;
+        }
+        match status {
+            500 => self.on_http_500,
+            502 => self.on_http_502,
+            503 => self.on_http_503,
+            504 => self.on_http_504,
+            429 => self.on_http_429,
+            _ => false,
+        }
+    }
+
+    fn effective_attempts(&self, endpoint_count: usize) -> Result<usize, FastCgiError> {
+        if endpoint_count == 0 {
+            return Err(FastCgiError::InvalidEndpoint(
+                "no FastCGI endpoints provided".to_owned(),
+            ));
+        }
+        if self.disabled {
+            return Ok(1);
+        }
+        if self.max_tries == 0 {
+            Ok(endpoint_count)
+        } else {
+            Ok(self.max_tries.min(endpoint_count))
+        }
+    }
+
+    fn budget_exceeded(&self, started: Instant) -> bool {
+        self.timeout
+            .is_some_and(|limit| !limit.is_zero() && started.elapsed() >= limit)
     }
 }
