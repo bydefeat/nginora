@@ -4,9 +4,10 @@
 //! so malformed ASN.1 inputs can never panic.
 
 use nginora_config::SecretString;
+use openssl::pkey::PKey;
+use openssl::rsa::Rsa;
 use rcgen::{
     CertificateParams, DistinguishedName, KeyPair, PKCS_ECDSA_P256_SHA256, PKCS_ECDSA_P384_SHA384,
-    PKCS_RSA_SHA256,
 };
 use time::{Date, Month, PrimitiveDateTime, Time};
 
@@ -22,18 +23,22 @@ pub enum AcmeKeyType {
     EcdsaP384,
     /// RSA 2048-bit (`rsa-2048`).
     Rsa2048,
+    /// RSA 4096-bit (`rsa-4096`).
+    Rsa4096,
 }
 
 impl AcmeKeyType {
-    /// Parses a `key_type` configuration string (`ecdsa-p256`, `ecdsa-p384`, `rsa-2048`).
+    /// Parses a `key_type` configuration string (`ecdsa-p256`, `ecdsa-p384`, `rsa-2048`, `rsa-4096`).
     pub fn parse(raw: &str) -> Result<Self, AcmeError> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "" | "ecdsa-p256" | "p256" => Ok(Self::EcdsaP256),
             "ecdsa-p384" | "p384" => Ok(Self::EcdsaP384),
             "rsa-2048" | "rsa2048" => Ok(Self::Rsa2048),
+            "rsa-4096" | "rsa4096" => Ok(Self::Rsa4096),
             other => Err(AcmeError::UnsupportedKeyType {
                 key_type: other.to_owned(),
-                reason: "expected one of `ecdsa-p256`, `ecdsa-p384`, or `rsa-2048`".to_owned(),
+                reason: "expected one of `ecdsa-p256`, `ecdsa-p384`, `rsa-2048`, or `rsa-4096`"
+                    .to_owned(),
             }),
         }
     }
@@ -45,6 +50,7 @@ impl AcmeKeyType {
             Self::EcdsaP256 => "ecdsa-p256",
             Self::EcdsaP384 => "ecdsa-p384",
             Self::Rsa2048 => "rsa-2048",
+            Self::Rsa4096 => "rsa-4096",
         }
     }
 }
@@ -79,16 +85,8 @@ pub fn generate_csr(
         match key_type {
             AcmeKeyType::EcdsaP256 => KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)?,
             AcmeKeyType::EcdsaP384 => KeyPair::generate_for(&PKCS_ECDSA_P384_SHA384)?,
-            AcmeKeyType::Rsa2048 => {
-                KeyPair::generate_for(&PKCS_RSA_SHA256).map_err(|err| {
-                    AcmeError::UnsupportedKeyType {
-                        key_type: key_type.as_str().to_owned(),
-                        reason: format!(
-                            "pure-Rust ring crypto provider does not generate fresh RSA keys ({err}); use `ecdsa-p256`/`ecdsa-p384` or supply an existing PKCS#8 RSA key"
-                        ),
-                    }
-                })?
-            }
+            AcmeKeyType::Rsa2048 => generate_rsa_key_pair(2048, key_type)?,
+            AcmeKeyType::Rsa4096 => generate_rsa_key_pair(4096, key_type)?,
         }
     };
 
@@ -101,6 +99,28 @@ pub fn generate_csr(
         privkey_pem: SecretString::new(key_pair.serialize_pem()),
         key_type,
     })
+}
+
+fn generate_rsa_key_pair(bits: u32, key_type: AcmeKeyType) -> Result<KeyPair, AcmeError> {
+    let rsa = Rsa::generate(bits).map_err(|err| AcmeError::UnsupportedKeyType {
+        key_type: key_type.as_str().to_owned(),
+        reason: format!("OpenSSL RSA-{bits} key generation failed: {err}"),
+    })?;
+    let pkey = PKey::from_rsa(rsa).map_err(|err| AcmeError::UnsupportedKeyType {
+        key_type: key_type.as_str().to_owned(),
+        reason: format!("OpenSSL PKey conversion failed: {err}"),
+    })?;
+    let pem_bytes =
+        pkey.private_key_to_pem_pkcs8()
+            .map_err(|err| AcmeError::UnsupportedKeyType {
+                key_type: key_type.as_str().to_owned(),
+                reason: format!("OpenSSL PKCS#8 PEM export failed: {err}"),
+            })?;
+    let pem_str = std::str::from_utf8(&pem_bytes).map_err(|err| AcmeError::UnsupportedKeyType {
+        key_type: key_type.as_str().to_owned(),
+        reason: format!("OpenSSL PKCS#8 PEM is not valid UTF-8: {err}"),
+    })?;
+    Ok(KeyPair::from_pem(pem_str)?)
 }
 
 /// Generates a PKCS#10 CSR on Tokio's `spawn_blocking` pool so worker threads never stall on keygen.
