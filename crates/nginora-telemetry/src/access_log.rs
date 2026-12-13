@@ -8,8 +8,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use nginora_config::AccessLogConfig;
-use serde::Serialize;
+use nginora_config::{AccessLogConfig, LocationConfig, NginoraConfig};
+use serde::{Deserialize, Serialize};
 use time::{Month, OffsetDateTime};
 use tokio::fs::OpenOptions;
 use tokio::io::{AsyncWrite, AsyncWriteExt};
@@ -18,6 +18,7 @@ use tokio::sync::{mpsc, oneshot};
 use crate::error::TelemetryError;
 use crate::metrics::MetricsRegistry;
 use crate::request_id::RequestId;
+use crate::syslog::{AsyncSyslogSender, SyslogServer, SyslogTargetConfig, resolve_local_hostname};
 use crate::trace::TraceId;
 
 /// Default bounded MPSC queue capacity for Data Plane → Access Log Writer (`docs/ARCHITECTURE.md` §7).
@@ -787,7 +788,11 @@ impl Drop for QueuedRecord {
 }
 
 enum WriterCommand {
-    Record(QueuedRecord),
+    Record {
+        queued: QueuedRecord,
+        formatter_override: Option<Arc<AccessLogFormatter>>,
+        syslog_override: Option<Arc<SyslogTargetConfig>>,
+    },
     Flush(oneshot::Sender<Result<(), String>>),
     Reopen(oneshot::Sender<Result<(), String>>),
     Shutdown(oneshot::Sender<Result<(), String>>),
@@ -800,6 +805,11 @@ enum SinkBackend {
     },
     Stdout(tokio::io::Stdout),
     Stderr(tokio::io::Stderr),
+    Syslog {
+        config: SyslogTargetConfig,
+        sender: AsyncSyslogSender,
+        hostname: String,
+    },
     Custom(Pin<Box<dyn AsyncWrite + Send>>),
 }
 
@@ -821,6 +831,23 @@ impl SinkBackend {
                 stderr.write_all(bytes).await?;
                 stderr.flush().await
             }
+            Self::Syslog {
+                config,
+                sender,
+                hostname,
+            } => {
+                let mut pkt = Vec::with_capacity(256);
+                let now = SystemTime::now();
+                for line in bytes.split(|&b| b == b'\n') {
+                    if line.is_empty() {
+                        continue;
+                    }
+                    pkt.clear();
+                    config.format_rfc3164_into(now, None, hostname, line, &mut pkt);
+                    sender.send(&pkt).await?;
+                }
+                Ok(())
+            }
             Self::Custom(writer) => {
                 writer.write_all(bytes).await?;
                 writer.flush().await
@@ -833,6 +860,7 @@ impl SinkBackend {
             Self::File { file, .. } => file.flush().await,
             Self::Stdout(stdout) => stdout.flush().await,
             Self::Stderr(stderr) => stderr.flush().await,
+            Self::Syslog { .. } => Ok(()),
             Self::Custom(writer) => writer.flush().await,
         }
     }
@@ -1027,6 +1055,15 @@ impl AccessLogPipeline {
         let sink = match config.target.as_str() {
             "stdout" | "/dev/stdout" => SinkBackend::Stdout(tokio::io::stdout()),
             "stderr" | "/dev/stderr" => SinkBackend::Stderr(tokio::io::stderr()),
+            target if SyslogTargetConfig::is_syslog_target(target) => {
+                let syslog_cfg = SyslogTargetConfig::parse(target)?;
+                let sender = AsyncSyslogSender::open(&syslog_cfg.server).await?;
+                SinkBackend::Syslog {
+                    config: syslog_cfg,
+                    sender,
+                    hostname: resolve_local_hostname(),
+                }
+            }
             file_path => {
                 let path = PathBuf::from(file_path);
                 let file = open_append_file(&path).await?;
@@ -1098,93 +1135,22 @@ impl AccessLogPipeline {
 
     fn spawn_writer_task(
         formatter: AccessLogFormatter,
-        mut sink: SinkBackend,
+        sink: SinkBackend,
         metrics: Arc<MetricsRegistry>,
         channel_capacity: usize,
         max_queued_bytes: usize,
         buffer_bytes: usize,
         flush_interval: Duration,
     ) -> Self {
-        let cap = channel_capacity.max(1);
-        let byte_cap = max_queued_bytes.max(64);
-        let queued_bytes = Arc::new(AtomicUsize::new(0));
-        let (tx, mut rx) = mpsc::channel::<WriterCommand>(cap);
         let shared_formatter = Arc::new(formatter);
-        let writer_formatter = Arc::clone(&shared_formatter);
-
-        tokio::spawn(async move {
-            let alloc_cap = buffer_bytes.max(1024);
-            let mut write_buf = Vec::with_capacity(alloc_cap);
-            let mut ticker = tokio::time::interval(flush_interval);
-            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-
-            loop {
-                tokio::select! {
-                    maybe_cmd = rx.recv() => {
-                        match maybe_cmd {
-                            Some(WriterCommand::Record(queued)) => {
-                                let formatted_ok = writer_formatter
-                                    .format_into(&queued.record, &mut write_buf)
-                                    .is_ok();
-                                drop(queued);
-                                if formatted_ok && write_buf.len() >= buffer_bytes {
-                                    if let Err(err) = sink.write_all_and_flush(&write_buf).await {
-                                        tracing::warn!(error = %err, "access_log write error");
-                                    }
-                                    write_buf.clear();
-                                }
-                            }
-                            Some(WriterCommand::Flush(ack)) => {
-                                let res = sink
-                                    .write_all_and_flush(&write_buf)
-                                    .await
-                                    .map_err(|e| e.to_string());
-                                write_buf.clear();
-                                let _ = ack.send(res);
-                            }
-                            Some(WriterCommand::Reopen(ack)) => {
-                                // Flush buffered bytes to the old rotated file before reopening!
-                                let flush_res = sink.write_all_and_flush(&write_buf).await;
-                                write_buf.clear();
-                                let res = match flush_res {
-                                    Ok(()) => sink.reopen().await.map_err(|e| e.to_string()),
-                                    Err(err) => Err(err.to_string()),
-                                };
-                                let _ = ack.send(res);
-                            }
-                            Some(WriterCommand::Shutdown(ack)) => {
-                                // Drain any records already enqueued before Shutdown.
-                                while let Ok(queued_cmd) = rx.try_recv() {
-                                    if let WriterCommand::Record(queued) = queued_cmd {
-                                        let _ = writer_formatter.format_into(&queued.record, &mut write_buf);
-                                    }
-                                }
-                                let res = sink
-                                    .write_all_and_flush(&write_buf)
-                                    .await
-                                    .map_err(|e| e.to_string());
-                                write_buf.clear();
-                                let _ = ack.send(res);
-                                return;
-                            }
-                            None => {
-                                let _ = sink.write_all_and_flush(&write_buf).await;
-                                write_buf.clear();
-                                return;
-                            }
-                        }
-                    }
-                    _ = ticker.tick() => {
-                        if !write_buf.is_empty() {
-                            if let Err(err) = sink.write_all_and_flush(&write_buf).await {
-                                tracing::warn!(error = %err, "periodic access_log flush error");
-                            }
-                            write_buf.clear();
-                        }
-                    }
-                }
-            }
-        });
+        let (tx, queued_bytes, byte_cap) = spawn_shared_writer_task(
+            Arc::clone(&shared_formatter),
+            sink,
+            channel_capacity,
+            max_queued_bytes,
+            buffer_bytes,
+            flush_interval,
+        );
 
         Self {
             enabled: true,
@@ -1274,7 +1240,11 @@ impl AccessLogPipeline {
             reserved_bytes: needed,
             queued_bytes: Arc::clone(&self.queued_bytes),
         };
-        match tx.try_send(WriterCommand::Record(guard)) {
+        match tx.try_send(WriterCommand::Record {
+            queued: guard,
+            formatter_override: None,
+            syslog_override: None,
+        }) {
             Ok(()) => true,
             Err(_) => {
                 // `guard` dropped here, automatically refunding `reserved_bytes`.
@@ -1346,4 +1316,887 @@ impl AccessLogPipeline {
             Err(e) => Err(TelemetryError::WriterClosed(e.to_string())),
         }
     }
+}
+
+fn spawn_shared_writer_task(
+    default_formatter: Arc<AccessLogFormatter>,
+    mut sink: SinkBackend,
+    channel_capacity: usize,
+    max_queued_bytes: usize,
+    buffer_bytes: usize,
+    flush_interval: Duration,
+) -> (mpsc::Sender<WriterCommand>, Arc<AtomicUsize>, usize) {
+    let cap = channel_capacity.max(1);
+    let byte_cap = max_queued_bytes.max(64);
+    let queued_bytes = Arc::new(AtomicUsize::new(0));
+    let (tx, mut rx) = mpsc::channel::<WriterCommand>(cap);
+
+    tokio::spawn(async move {
+        let alloc_cap = buffer_bytes.max(1024);
+        let mut write_buf = Vec::with_capacity(alloc_cap);
+        let mut syslog_line_buf = Vec::with_capacity(512);
+        let mut syslog_pkt_buf = Vec::with_capacity(640);
+        let mut ticker = tokio::time::interval(flush_interval);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+        loop {
+            tokio::select! {
+                maybe_cmd = rx.recv() => {
+                    match maybe_cmd {
+                        Some(WriterCommand::Record {
+                            queued,
+                            formatter_override,
+                            syslog_override,
+                        }) => {
+                            let fmt = formatter_override.as_deref().unwrap_or(&default_formatter);
+                            if let SinkBackend::Syslog {
+                                config,
+                                sender,
+                                hostname,
+                            } = &mut sink
+                            {
+                                syslog_line_buf.clear();
+                                if fmt.format_into(&queued.record, &mut syslog_line_buf).is_ok() {
+                                    let effective_cfg = syslog_override.as_deref().unwrap_or(config);
+                                    syslog_pkt_buf.clear();
+                                    effective_cfg.format_rfc3164_into(
+                                        queued.record.timestamp,
+                                        None,
+                                        hostname,
+                                        &syslog_line_buf,
+                                        &mut syslog_pkt_buf,
+                                    );
+                                    drop(queued);
+                                    if let Err(err) = sender.send(&syslog_pkt_buf).await {
+                                        tracing::warn!(error = %err, "access_log syslog send error");
+                                    }
+                                }
+                            } else {
+                                let formatted_ok = fmt
+                                    .format_into(&queued.record, &mut write_buf)
+                                    .is_ok();
+                                drop(queued);
+                                if formatted_ok && write_buf.len() >= buffer_bytes {
+                                    if let Err(err) = sink.write_all_and_flush(&write_buf).await {
+                                        tracing::warn!(error = %err, "access_log write error");
+                                    }
+                                    write_buf.clear();
+                                }
+                            }
+                        }
+                        Some(WriterCommand::Flush(ack)) => {
+                            let res = sink
+                                .write_all_and_flush(&write_buf)
+                                .await
+                                .map_err(|e| e.to_string());
+                            write_buf.clear();
+                            let _ = ack.send(res);
+                        }
+                        Some(WriterCommand::Reopen(ack)) => {
+                            // Flush buffered bytes to the old rotated file before reopening!
+                            let flush_res = sink.write_all_and_flush(&write_buf).await;
+                            write_buf.clear();
+                            let res = match flush_res {
+                                Ok(()) => sink.reopen().await.map_err(|e| e.to_string()),
+                                Err(err) => Err(err.to_string()),
+                            };
+                            let _ = ack.send(res);
+                        }
+                        Some(WriterCommand::Shutdown(ack)) => {
+                            // Drain any records already enqueued before Shutdown.
+                            while let Ok(queued_cmd) = rx.try_recv() {
+                                if let WriterCommand::Record {
+                                    queued,
+                                    formatter_override,
+                                    syslog_override,
+                                } = queued_cmd
+                                {
+                                    let fmt = formatter_override.as_deref().unwrap_or(&default_formatter);
+                                    if let SinkBackend::Syslog {
+                                        config,
+                                        sender,
+                                        hostname,
+                                    } = &mut sink
+                                    {
+                                        syslog_line_buf.clear();
+                                        if fmt.format_into(&queued.record, &mut syslog_line_buf).is_ok() {
+                                            let effective_cfg =
+                                                syslog_override.as_deref().unwrap_or(config);
+                                            syslog_pkt_buf.clear();
+                                            effective_cfg.format_rfc3164_into(
+                                                queued.record.timestamp,
+                                                None,
+                                                hostname,
+                                                &syslog_line_buf,
+                                                &mut syslog_pkt_buf,
+                                            );
+                                            drop(queued);
+                                            let _ = sender.send(&syslog_pkt_buf).await;
+                                        }
+                                    } else {
+                                        let _ = fmt.format_into(&queued.record, &mut write_buf);
+                                    }
+                                }
+                            }
+                            let res = sink
+                                .write_all_and_flush(&write_buf)
+                                .await
+                                .map_err(|e| e.to_string());
+                            write_buf.clear();
+                            let _ = ack.send(res);
+                            return;
+                        }
+                        None => {
+                            let _ = sink.write_all_and_flush(&write_buf).await;
+                            write_buf.clear();
+                            return;
+                        }
+                    }
+                }
+                _ = ticker.tick() => {
+                    if !write_buf.is_empty() {
+                        if let Err(err) = sink.write_all_and_flush(&write_buf).await {
+                            tracing::warn!(error = %err, "periodic access_log flush error");
+                        }
+                        write_buf.clear();
+                    }
+                }
+            }
+        }
+    });
+
+    (tx, queued_bytes, byte_cap)
+}
+
+/// Dense identifier referencing a deduplicated `(canonical_target, formatter)` sink inside
+/// [`AccessLogRegistry`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct AccessLogSinkId(pub u32);
+
+impl AccessLogSinkId {
+    /// Creates an [`AccessLogSinkId`] from a zero-based slot index.
+    #[inline]
+    #[must_use]
+    pub const fn new(id: u32) -> Self {
+        Self(id)
+    }
+
+    /// Returns the zero-based slice index for this sink.
+    #[inline]
+    #[must_use]
+    pub const fn index(self) -> usize {
+        self.0 as usize
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum CanonicalLogTarget {
+    Stdout,
+    Stderr,
+    File(PathBuf),
+    Syslog(SyslogServer),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct CanonicalWriterKey {
+    target: CanonicalLogTarget,
+    buffer_bytes: usize,
+    flush_interval: Duration,
+}
+
+/// Handle to a deduplicated background access-log writer task.
+#[derive(Debug, Clone)]
+pub struct SharedLogWriter {
+    key: CanonicalWriterKey,
+    tx: mpsc::Sender<WriterCommand>,
+    queued_bytes: Arc<AtomicUsize>,
+    max_queued_bytes: usize,
+}
+
+impl SharedLogWriter {
+    async fn send_control(
+        &self,
+        cmd_fn: impl FnOnce(oneshot::Sender<Result<(), String>>) -> WriterCommand,
+    ) -> Result<(), TelemetryError> {
+        let (ack_tx, ack_rx) = oneshot::channel();
+        self.tx
+            .send(cmd_fn(ack_tx))
+            .await
+            .map_err(|e| TelemetryError::WriterClosed(e.to_string()))?;
+        match ack_rx.await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(io_msg)) => Err(TelemetryError::Io(std::io::Error::other(io_msg))),
+            Err(e) => Err(TelemetryError::WriterClosed(e.to_string())),
+        }
+    }
+
+    /// Flushes buffered log lines for this writer.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TelemetryError`] if the writer exited or flushing failed.
+    pub async fn flush(&self) -> Result<(), TelemetryError> {
+        self.send_control(WriterCommand::Flush).await
+    }
+
+    /// Atomically reopens file-backed descriptors (`SIGUSR1`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TelemetryError`] if flushing or reopening the target file failed.
+    pub async fn reopen(&self) -> Result<(), TelemetryError> {
+        self.send_control(WriterCommand::Reopen).await
+    }
+
+    /// Drains queued records, flushes, and shuts down this writer task gracefully.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TelemetryError`] if final flush failed.
+    pub async fn shutdown(&self) -> Result<(), TelemetryError> {
+        self.send_control(WriterCommand::Shutdown).await
+    }
+
+    fn try_send_record(
+        &self,
+        record: AccessLogRecord,
+        formatter: &Arc<AccessLogFormatter>,
+        syslog: Option<&Arc<SyslogTargetConfig>>,
+        metrics: &MetricsRegistry,
+    ) -> bool {
+        let needed = record.estimated_bytes();
+        let mut cur = self.queued_bytes.load(Ordering::Acquire);
+        let reserved = loop {
+            let Some(next) = cur.checked_add(needed) else {
+                break false;
+            };
+            if next > self.max_queued_bytes {
+                break false;
+            }
+            match self.queued_bytes.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break true,
+                Err(actual) => cur = actual,
+            }
+        };
+        if !reserved {
+            metrics.inc_access_log_dropped();
+            return false;
+        }
+
+        let guard = QueuedRecord {
+            record: Box::new(record),
+            reserved_bytes: needed,
+            queued_bytes: Arc::clone(&self.queued_bytes),
+        };
+        match self.tx.try_send(WriterCommand::Record {
+            queued: guard,
+            formatter_override: Some(Arc::clone(formatter)),
+            syslog_override: syslog.cloned(),
+        }) {
+            Ok(()) => true,
+            Err(_) => {
+                metrics.inc_access_log_dropped();
+                false
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct CompiledAccessLogSink {
+    writer_idx: usize,
+    formatter: Arc<AccessLogFormatter>,
+    syslog: Option<Arc<SyslogTargetConfig>>,
+    uses_raw_tls_fingerprint: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SinkDedupeKey {
+    writer_key: CanonicalWriterKey,
+    format_name_or_json: String,
+    syslog: Option<SyslogTargetConfig>,
+}
+
+/// Deduplicated, scope-aware registry of `access_log` sinks across `http`, `server`, and
+/// `location` scopes (`NGN-SEC-061`).
+///
+/// - Identical canonical file/syslog targets share a single background writer task (preventing
+///   duplicate file descriptors or interleaved buffered writes).
+/// - Each scope (`http`, `server[i]`, `location[i][j]`) receives an immutable
+///   `Vec<AccessLogSinkId>` honoring Nginx inheritance and `access_log off;`.
+/// - Supports lock-free `SIGHUP` `reconfigure()` (reusing unchanged writers) and `SIGUSR1`
+///   `reopen_all()`.
+#[derive(Debug, Clone)]
+pub struct AccessLogRegistry {
+    writers: Vec<SharedLogWriter>,
+    sinks: Vec<CompiledAccessLogSink>,
+    http_sinks: Vec<AccessLogSinkId>,
+    http_explicit_off: bool,
+    server_sinks: Vec<Vec<AccessLogSinkId>>,
+    location_sinks: Vec<Vec<Vec<AccessLogSinkId>>>,
+    all_sink_ids: Vec<AccessLogSinkId>,
+    metrics: Arc<MetricsRegistry>,
+}
+
+impl AccessLogRegistry {
+    /// Creates an empty [`AccessLogRegistry`] with zero active writers.
+    #[must_use]
+    pub const fn empty(metrics: Arc<MetricsRegistry>) -> Self {
+        Self {
+            writers: Vec::new(),
+            sinks: Vec::new(),
+            http_sinks: Vec::new(),
+            http_explicit_off: false,
+            server_sinks: Vec::new(),
+            location_sinks: Vec::new(),
+            all_sink_ids: Vec::new(),
+            metrics,
+        }
+    }
+
+    /// Synchronously validates all `access_log` format names and `syslog:` specifications
+    /// across `http`, `servers`, and nested `locations` without opening files or sockets.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TelemetryError`] on an unknown `log_format` or malformed `syslog:` target.
+    pub fn validate_config(config: &NginoraConfig) -> Result<(), TelemetryError> {
+        validate_scope_logs(&config.http.access_logs, &config.http.log_formats)?;
+        for srv in &config.http.servers {
+            validate_scope_logs(&srv.access_logs, &config.http.log_formats)?;
+            for loc in &srv.locations {
+                validate_location_logs_recursive(loc, &config.http.log_formats)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Opens and deduplicates all configured `access_log` writers and computes scoped
+    /// [`AccessLogSinkId`] tables for `http`, `server`, and flattened pre-order `location` scopes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TelemetryError`] if format compilation, `syslog:` parsing, or file/socket opening
+    /// fails.
+    pub async fn open(
+        config: &NginoraConfig,
+        prefix_dir: Option<&Path>,
+        metrics: Arc<MetricsRegistry>,
+    ) -> Result<Self, TelemetryError> {
+        let empty = Self::empty(Arc::clone(&metrics));
+        let (registry, _) = empty.reconfigure(config, prefix_dir).await?;
+        Ok(registry)
+    }
+
+    /// Reconfigures writers and scope tables for `config`, reusing unchanged live writers and
+    /// returning retired writers that are no longer needed so the caller can shut them down after
+    /// an atomic `ArcSwap::store`.
+    ///
+    /// If opening any newly added sink fails, any freshly spawned writers are rolled back cleanly
+    /// while all reused writers remain untouched.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TelemetryError`] if compiling a `log_format` or opening a new target fails.
+    pub async fn reconfigure(
+        &self,
+        config: &NginoraConfig,
+        prefix_dir: Option<&Path>,
+    ) -> Result<(Self, Vec<SharedLogWriter>), TelemetryError> {
+        Self::validate_config(config)?;
+
+        let mut new_writers: Vec<SharedLogWriter> = Vec::new();
+        let mut newly_spawned: Vec<SharedLogWriter> = Vec::new();
+        let mut new_sinks: Vec<CompiledAccessLogSink> = Vec::new();
+        let mut sink_dedup: Vec<SinkDedupeKey> = Vec::new();
+
+        let build_res = async {
+            let http_explicit_off = !config.http.access_logs.is_empty()
+                && config
+                    .http
+                    .access_logs
+                    .iter()
+                    .all(is_disabled_access_log_cfg);
+
+            let mut build_ctx = SinkBuildCtx {
+                custom_formats: &config.http.log_formats,
+                prefix_dir,
+                existing_writers: &self.writers,
+                new_writers: &mut new_writers,
+                newly_spawned: &mut newly_spawned,
+                new_sinks: &mut new_sinks,
+                sink_dedup: &mut sink_dedup,
+            };
+
+            let http_sinks = compile_scope_sinks(&config.http.access_logs, &mut build_ctx).await?;
+
+            let mut server_sinks = Vec::with_capacity(config.http.servers.len());
+            let mut location_sinks = Vec::with_capacity(config.http.servers.len());
+
+            for srv in &config.http.servers {
+                let srv_effective = if srv.access_logs.is_empty() {
+                    http_sinks.clone()
+                } else {
+                    compile_scope_sinks(&srv.access_logs, &mut build_ctx).await?
+                };
+
+                let mut flat_locs = Vec::new();
+                compile_location_sinks_recursive(
+                    &srv.locations,
+                    &srv_effective,
+                    &mut build_ctx,
+                    &mut flat_locs,
+                )
+                .await?;
+
+                server_sinks.push(srv_effective);
+                location_sinks.push(flat_locs);
+            }
+
+            let all_sink_ids: Vec<AccessLogSinkId> = (0..new_sinks.len())
+                .filter_map(|idx| u32::try_from(idx).ok().map(AccessLogSinkId::new))
+                .collect();
+
+            Ok::<Self, TelemetryError>(Self {
+                writers: new_writers,
+                sinks: new_sinks,
+                http_sinks,
+                http_explicit_off,
+                server_sinks,
+                location_sinks,
+                all_sink_ids,
+                metrics: Arc::clone(&self.metrics),
+            })
+        }
+        .await;
+
+        let new_registry = match build_res {
+            Ok(reg) => reg,
+            Err(err) => {
+                for spawned in newly_spawned {
+                    let _ = spawned.shutdown().await;
+                }
+                return Err(err);
+            }
+        };
+
+        let retired = self
+            .writers
+            .iter()
+            .filter(|old_w| !new_registry.writers.iter().any(|nw| nw.key == old_w.key))
+            .cloned()
+            .collect();
+
+        Ok((new_registry, retired))
+    }
+
+    /// Number of deduplicated underlying writer tasks (unique canonical targets).
+    #[inline]
+    #[must_use]
+    pub fn writer_count(&self) -> usize {
+        self.writers.len()
+    }
+
+    /// Number of distinct `(canonical_target, formatter)` sinks.
+    #[inline]
+    #[must_use]
+    pub fn sink_count(&self) -> usize {
+        self.sinks.len()
+    }
+
+    /// Returns the effective [`AccessLogSinkId`] slice for the `http` scope.
+    #[inline]
+    #[must_use]
+    pub fn http_sinks(&self) -> &[AccessLogSinkId] {
+        &self.http_sinks
+    }
+
+    /// Returns the effective [`AccessLogSinkId`] slice for `server_idx` (falls back to `http_sinks`
+    /// if `server_idx` is out of range).
+    #[inline]
+    #[must_use]
+    pub fn server_sinks(&self, server_idx: usize) -> &[AccessLogSinkId] {
+        self.server_sinks
+            .get(server_idx)
+            .map_or(&self.http_sinks, Vec::as_slice)
+    }
+
+    /// Returns the effective [`AccessLogSinkId`] slice for `(server_idx, location_idx)` (falls
+    /// back to `server_sinks(server_idx)` if `location_idx` is out of range).
+    #[inline]
+    #[must_use]
+    pub fn location_sinks(&self, server_idx: usize, location_idx: usize) -> &[AccessLogSinkId] {
+        self.location_sinks
+            .get(server_idx)
+            .and_then(|locs| locs.get(location_idx))
+            .map_or_else(|| self.server_sinks(server_idx), Vec::as_slice)
+    }
+
+    /// Resolves the effective [`AccessLogSinkId`] list for optional `(server_idx, location_idx)`.
+    #[inline]
+    #[must_use]
+    pub fn effective_sinks(
+        &self,
+        server_idx: Option<usize>,
+        location_idx: Option<usize>,
+    ) -> &[AccessLogSinkId] {
+        match (server_idx, location_idx) {
+            (Some(s), Some(l)) => self.location_sinks(s, l),
+            (Some(s), None) => self.server_sinks(s),
+            (None, _) => self.http_sinks(),
+        }
+    }
+
+    /// Returns the sink IDs used by legacy unscoped [`crate::TelemetryHandle::log_access`].
+    #[inline]
+    #[must_use]
+    pub fn legacy_unscoped_sinks(&self) -> &[AccessLogSinkId] {
+        if !self.http_sinks.is_empty() {
+            &self.http_sinks
+        } else if self.http_explicit_off {
+            &[]
+        } else {
+            &self.all_sink_ids
+        }
+    }
+
+    /// Returns `true` if any sink in `sinks` references `$ssl_ja3_string` or `$ssl_ja4_r`.
+    #[must_use]
+    pub fn sinks_use_raw_tls_fingerprint(&self, sinks: &[AccessLogSinkId]) -> bool {
+        sinks.iter().any(|id| {
+            self.sinks
+                .get(id.index())
+                .is_some_and(|s| s.uses_raw_tls_fingerprint)
+        })
+    }
+
+    /// Returns `true` if any active sink across all scopes references `$ssl_ja3_string` or `$ssl_ja4_r`.
+    #[must_use]
+    pub fn any_uses_raw_tls_fingerprint(&self) -> bool {
+        self.sinks.iter().any(|s| s.uses_raw_tls_fingerprint)
+    }
+
+    /// Dispatches `record` non-blockingly ONLY to the specified `sinks` (`access_log off;` passes
+    /// an empty slice and returns immediately).
+    ///
+    /// Performs zero `AccessLogRecord` clones when `sinks.len() <= 1`.
+    pub fn try_log_sinks(&self, sinks: &[AccessLogSinkId], record: AccessLogRecord) -> bool {
+        if sinks.is_empty() {
+            return true;
+        }
+        let mut all_ok = true;
+        let mut current = Some(record);
+        let last_idx = sinks.len().saturating_sub(1);
+
+        for (pos, sink_id) in sinks.iter().enumerate() {
+            let Some(sink) = self.sinks.get(sink_id.index()) else {
+                continue;
+            };
+            let Some(writer) = self.writers.get(sink.writer_idx) else {
+                continue;
+            };
+            let rec_to_send = if pos == last_idx {
+                current.take()
+            } else {
+                current.as_ref().cloned()
+            };
+            if let Some(rec) = rec_to_send
+                && !writer.try_send_record(
+                    rec,
+                    &sink.formatter,
+                    sink.syslog.as_ref(),
+                    &self.metrics,
+                )
+            {
+                all_ok = false;
+            }
+        }
+        all_ok
+    }
+
+    /// Dispatches `record` non-blockingly ONLY to the effective sinks for `(server_idx, location_idx)`.
+    pub fn try_log_scope(
+        &self,
+        server_idx: Option<usize>,
+        location_idx: Option<usize>,
+        record: AccessLogRecord,
+    ) -> bool {
+        let sinks = self.effective_sinks(server_idx, location_idx);
+        self.try_log_sinks(sinks, record)
+    }
+
+    /// Flushes all deduplicated background writers.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first [`TelemetryError`] encountered.
+    pub async fn flush_all(&self) -> Result<(), TelemetryError> {
+        for writer in &self.writers {
+            writer.flush().await?;
+        }
+        Ok(())
+    }
+
+    /// Atomically reopens all deduplicated file-backed writers (`SIGUSR1`).
+    ///
+    /// # Errors
+    ///
+    /// Returns the first [`TelemetryError`] encountered.
+    pub async fn reopen_all(&self) -> Result<(), TelemetryError> {
+        for writer in &self.writers {
+            writer.reopen().await?;
+        }
+        Ok(())
+    }
+
+    /// Gracefully drains and shuts down all deduplicated writers.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first [`TelemetryError`] encountered.
+    pub async fn shutdown_all(&self) -> Result<(), TelemetryError> {
+        for writer in &self.writers {
+            writer.shutdown().await?;
+        }
+        Ok(())
+    }
+}
+
+fn is_disabled_access_log_cfg(cfg: &AccessLogConfig) -> bool {
+    cfg.off || cfg.target == "off" || cfg.target == "/dev/null" || cfg.target.is_empty()
+}
+
+fn validate_scope_logs(
+    logs: &[AccessLogConfig],
+    custom_formats: &BTreeMap<String, String>,
+) -> Result<(), TelemetryError> {
+    for log_cfg in logs {
+        if is_disabled_access_log_cfg(log_cfg) {
+            continue;
+        }
+        let _ = AccessLogFormatter::compile(&log_cfg.format, custom_formats)?;
+        if SyslogTargetConfig::is_syslog_target(&log_cfg.target) {
+            let _ = SyslogTargetConfig::parse(&log_cfg.target)?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_location_logs_recursive(
+    loc: &LocationConfig,
+    custom_formats: &BTreeMap<String, String>,
+) -> Result<(), TelemetryError> {
+    validate_scope_logs(&loc.access_logs, custom_formats)?;
+    for nested in &loc.nested_locations {
+        validate_location_logs_recursive(nested, custom_formats)?;
+    }
+    Ok(())
+}
+
+fn resolve_open_path(raw: &str, prefix_dir: Option<&Path>) -> PathBuf {
+    let p = Path::new(raw);
+    if p.is_absolute() {
+        p.to_path_buf()
+    } else if let Some(prefix) = prefix_dir {
+        prefix.join(p)
+    } else {
+        p.to_path_buf()
+    }
+}
+
+async fn canonicalize_file_target(open_path: &Path) -> PathBuf {
+    let mut normalized = PathBuf::new();
+    for comp in open_path.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                let _ = normalized.pop();
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    if let Ok(meta) = tokio::fs::symlink_metadata(&normalized).await
+        && !meta.file_type().is_symlink()
+        && let Ok(canon) = tokio::fs::canonicalize(&normalized).await
+    {
+        return canon;
+    }
+    if let Some(parent) = normalized.parent()
+        && !parent.as_os_str().is_empty()
+        && let Some(file_name) = normalized.file_name()
+        && let Ok(p_meta) = tokio::fs::symlink_metadata(parent).await
+        && !p_meta.file_type().is_symlink()
+        && let Ok(canon_parent) = tokio::fs::canonicalize(parent).await
+    {
+        return canon_parent.join(file_name);
+    }
+    normalized
+}
+
+struct SinkBuildCtx<'a> {
+    custom_formats: &'a BTreeMap<String, String>,
+    prefix_dir: Option<&'a Path>,
+    existing_writers: &'a [SharedLogWriter],
+    new_writers: &'a mut Vec<SharedLogWriter>,
+    newly_spawned: &'a mut Vec<SharedLogWriter>,
+    new_sinks: &'a mut Vec<CompiledAccessLogSink>,
+    sink_dedup: &'a mut Vec<SinkDedupeKey>,
+}
+
+async fn compile_scope_sinks(
+    logs: &[AccessLogConfig],
+    ctx: &mut SinkBuildCtx<'_>,
+) -> Result<Vec<AccessLogSinkId>, TelemetryError> {
+    if logs.is_empty() || logs.iter().all(is_disabled_access_log_cfg) {
+        return Ok(Vec::new());
+    }
+
+    let mut ids = Vec::with_capacity(logs.len());
+    for log_cfg in logs {
+        if is_disabled_access_log_cfg(log_cfg) {
+            continue;
+        }
+        let formatter = Arc::new(AccessLogFormatter::compile(
+            &log_cfg.format,
+            ctx.custom_formats,
+        )?);
+        let buffer_bytes = log_cfg
+            .buffer
+            .map_or(DEFAULT_ACCESS_LOG_BUFFER_BYTES, |b| b.as_usize());
+        let flush_interval = log_cfg
+            .flush
+            .map_or(DEFAULT_ACCESS_LOG_FLUSH_INTERVAL, |d| d.as_duration())
+            .max(Duration::from_millis(10));
+
+        let (canon_target, open_file_path, syslog_cfg) = match log_cfg.target.as_str() {
+            "stdout" | "/dev/stdout" => (CanonicalLogTarget::Stdout, None, None),
+            "stderr" | "/dev/stderr" => (CanonicalLogTarget::Stderr, None, None),
+            target if SyslogTargetConfig::is_syslog_target(target) => {
+                let parsed = SyslogTargetConfig::parse(target)?;
+                let canon_srv = parsed.server.canonical_key();
+                (CanonicalLogTarget::Syslog(canon_srv), None, Some(parsed))
+            }
+            file_target => {
+                let open_path = resolve_open_path(file_target, ctx.prefix_dir);
+                let canon = canonicalize_file_target(&open_path).await;
+                (CanonicalLogTarget::File(canon), Some(open_path), None)
+            }
+        };
+
+        let writer_key = CanonicalWriterKey {
+            target: canon_target,
+            buffer_bytes,
+            flush_interval,
+        };
+
+        let writer_idx = if let Some(idx) = ctx.new_writers.iter().position(|w| w.key == writer_key)
+        {
+            idx
+        } else if let Some(reused) = ctx.existing_writers.iter().find(|w| w.key == writer_key) {
+            let idx = ctx.new_writers.len();
+            ctx.new_writers.push(reused.clone());
+            idx
+        } else {
+            let backend = match &writer_key.target {
+                CanonicalLogTarget::Stdout => SinkBackend::Stdout(tokio::io::stdout()),
+                CanonicalLogTarget::Stderr => SinkBackend::Stderr(tokio::io::stderr()),
+                CanonicalLogTarget::File(_) => {
+                    let path = open_file_path.unwrap_or_default();
+                    let file = open_append_file(&path).await?;
+                    SinkBackend::File { path, file }
+                }
+                CanonicalLogTarget::Syslog(_) => {
+                    let cfg = syslog_cfg.clone().ok_or_else(|| {
+                        TelemetryError::InvalidSyslogSpec("missing parsed syslog config".to_owned())
+                    })?;
+                    let sender = AsyncSyslogSender::open(&cfg.server).await?;
+                    SinkBackend::Syslog {
+                        config: cfg,
+                        sender,
+                        hostname: resolve_local_hostname(),
+                    }
+                }
+            };
+
+            let (tx, queued_bytes, max_queued_bytes) = spawn_shared_writer_task(
+                Arc::clone(&formatter),
+                backend,
+                DEFAULT_ACCESS_LOG_CHANNEL_CAPACITY,
+                DEFAULT_ACCESS_LOG_MAX_QUEUED_BYTES,
+                buffer_bytes,
+                flush_interval,
+            );
+            let writer = SharedLogWriter {
+                key: writer_key.clone(),
+                tx,
+                queued_bytes,
+                max_queued_bytes,
+            };
+            ctx.newly_spawned.push(writer.clone());
+            let idx = ctx.new_writers.len();
+            ctx.new_writers.push(writer);
+            idx
+        };
+
+        let dedupe_key = SinkDedupeKey {
+            writer_key,
+            format_name_or_json: if log_cfg.format.is_empty() {
+                "combined".to_owned()
+            } else {
+                log_cfg.format.clone()
+            },
+            syslog: syslog_cfg.clone(),
+        };
+
+        let sink_id =
+            if let Some(existing_idx) = ctx.sink_dedup.iter().position(|k| *k == dedupe_key) {
+                AccessLogSinkId::new(u32::try_from(existing_idx).unwrap_or(u32::MAX))
+            } else {
+                let idx = ctx.new_sinks.len();
+                let id = AccessLogSinkId::new(u32::try_from(idx).unwrap_or(u32::MAX));
+                let uses_raw = formatter.uses_raw_tls_fingerprint();
+                ctx.sink_dedup.push(dedupe_key);
+                ctx.new_sinks.push(CompiledAccessLogSink {
+                    writer_idx,
+                    formatter,
+                    syslog: syslog_cfg.map(Arc::new),
+                    uses_raw_tls_fingerprint: uses_raw,
+                });
+                id
+            };
+
+        if !ids.contains(&sink_id) {
+            ids.push(sink_id);
+        }
+    }
+
+    Ok(ids)
+}
+
+fn compile_location_sinks_recursive<'a>(
+    locations: &'a [LocationConfig],
+    parent_sinks: &'a [AccessLogSinkId],
+    ctx: &'a mut SinkBuildCtx<'_>,
+    out_locs: &'a mut Vec<Vec<AccessLogSinkId>>,
+) -> Pin<Box<dyn std::future::Future<Output = Result<(), TelemetryError>> + Send + 'a>> {
+    Box::pin(async move {
+        for loc in locations {
+            let eff_sinks = if loc.access_logs.is_empty() {
+                parent_sinks.to_vec()
+            } else {
+                compile_scope_sinks(&loc.access_logs, ctx).await?
+            };
+            out_locs.push(eff_sinks.clone());
+            if !loc.nested_locations.is_empty() {
+                compile_location_sinks_recursive(&loc.nested_locations, &eff_sinks, ctx, out_locs)
+                    .await?;
+            }
+        }
+        Ok(())
+    })
 }
