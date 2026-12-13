@@ -20,6 +20,7 @@ use nginora_router::{
     CompiledProxyPass, HttpRouter, LocationId, ProxyPassRewriter, RouteExplanation, RouterError,
     ServerId, TemplateString,
 };
+use nginora_telemetry::RouteMetricsHandle;
 use nginora_waf::{WafEngine, WafError};
 use sha2::{Digest as Sha2Digest, Sha256};
 use thiserror::Error;
@@ -248,6 +249,10 @@ pub struct CompiledRouteExt {
     pub proxy_templates_need_req_headers: bool,
     /// `true` if cache key / bypass / `no_cache` templates require `request_headers`.
     pub cache_templates_need_req_headers: bool,
+    /// `true` if effective `proxy_set_headers` explicitly overrides the outbound `Host` header.
+    pub sets_host_header: bool,
+    /// Lock-free cached Prometheus handle for `(server_label, location_pattern)`.
+    pub metrics: Arc<RouteMetricsHandle>,
 }
 
 impl std::fmt::Debug for CompiledRouteExt {
@@ -264,7 +269,7 @@ impl std::fmt::Debug for CompiledRouteExt {
 #[derive(Debug, Clone)]
 pub struct CompiledServerExt {
     /// Primary `server_name` label for bounded-cardinality Prometheus metrics.
-    pub metrics_label: Box<str>,
+    pub metrics_label: Arc<str>,
     /// Downstream `ssl_verify_client` policy (`"off"`, `"on"`, `"optional"`, `"optional_no_ca"`) for `421` check.
     pub verify_client_policy: Box<str>,
     /// SHA-256 fingerprint of `ssl_client_certificate` if configured (`NGN-SEC-036`).
@@ -835,13 +840,14 @@ fn compile_server_ext(
     caches: &BTreeMap<String, Arc<CacheZoneRuntime>>,
 ) -> Result<CompiledServerExt, SnapshotCompileError> {
     let http = &effective.http;
-    let metrics_label: Box<str> = srv_cfg
-        .server_names
-        .first()
-        .filter(|s| !s.is_empty())
-        .cloned()
-        .unwrap_or_else(|| format!("server_{srv_idx}"))
-        .into_boxed_str();
+    let metrics_label: Arc<str> = Arc::from(
+        srv_cfg
+            .server_names
+            .first()
+            .filter(|s| !s.is_empty())
+            .cloned()
+            .unwrap_or_else(|| format!("server_{srv_idx}")),
+    );
 
     let verify_client_policy: Box<str> = srv_cfg
         .ssl
@@ -901,6 +907,7 @@ fn compile_server_ext(
         resolve_access_log_enabled(http_access_log_enabled, &srv_cfg.access_logs);
     let mut flat_routes = Vec::new();
     let root_parent = ParentLocationContext {
+        server_metrics_label: Arc::clone(&metrics_label),
         add_headers: &srv_add_dirs,
         proxy_headers: &srv_proxy_dirs,
         body_limit: srv_body_limit,
@@ -943,6 +950,7 @@ fn resolve_access_log_enabled(parent_enabled: bool, scope_logs: &[AccessLogConfi
 }
 
 struct ParentLocationContext<'a> {
+    server_metrics_label: Arc<str>,
     add_headers: &'a [HeaderDirective],
     proxy_headers: &'a [HeaderDirective],
     body_limit: u64,
@@ -1102,6 +1110,13 @@ fn compile_locations_ext_with_ctx(
             .is_some_and(TemplateString::needs_req_headers)
             || cache_bypass.iter().any(TemplateString::needs_req_headers)
             || no_cache.iter().any(TemplateString::needs_req_headers);
+        let sets_host_header = eff_proxy
+            .iter()
+            .any(|h| h.name.eq_ignore_ascii_case("host"));
+        let metrics = Arc::new(RouteMetricsHandle::new(
+            Arc::clone(&parent.server_metrics_label),
+            Arc::from(loc.pattern.as_str()),
+        ));
 
         out.push(CompiledRouteExt {
             upstream_id,
@@ -1150,10 +1165,13 @@ fn compile_locations_ext_with_ctx(
             access_log_enabled: eff_access_log,
             proxy_templates_need_req_headers,
             cache_templates_need_req_headers,
+            sets_host_header,
+            metrics,
         });
 
         if !loc.nested_locations.is_empty() {
             let child_ctx = ParentLocationContext {
+                server_metrics_label: Arc::clone(&parent.server_metrics_label),
                 add_headers: &eff_add,
                 proxy_headers: &eff_proxy,
                 body_limit: eff_body_limit,

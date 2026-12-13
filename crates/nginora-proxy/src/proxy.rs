@@ -36,8 +36,8 @@ use nginora_router::{
     validate_and_normalize_host,
 };
 use nginora_telemetry::{
-    AccessLogRecord, RequestId, SpanStatus, TRACEPARENT_HEADER, TRACESTATE_HEADER, TelemetryHandle,
-    TraceParentHeader, TraceSpanHandle,
+    AccessLogRecord, ListenerMetricsHandle, RequestId, SpanStatus, TRACEPARENT_HEADER,
+    TRACESTATE_HEADER, TelemetryHandle, TraceParentHeader, TraceSpanHandle,
 };
 use nginora_waf::{
     AsnGeoMetadata, BodyGateDecision, CHALLENGE_VERIFY_PATH, ConnGuard, FloodGuard,
@@ -176,6 +176,7 @@ impl<const N: usize> std::fmt::Write for StackAscii<N> {
 /// can be passed concurrently to [`VarEngine::new`] (`NGN-SEC-061`).
 macro_rules! make_var_ctx {
     ($proxy:expr, $session:expr, $ctx:expr, $req_headers:expr) => {{
+        ensure_request_id_slot(&mut $ctx.request_id, &$proxy.telemetry, $session);
         let scheme = if $proxy.is_tls || $ctx.tls_meta.is_some() {
             "https"
         } else {
@@ -201,7 +202,7 @@ macro_rules! make_var_ctx {
             realip_remote_addr: $ctx.peer_ip_str.as_str(),
             server_port: srv_port,
             server_name: &$ctx.matched_server_name,
-            request_id: $ctx.request_id.as_str(),
+            request_id: $ctx.request_id.as_ref().map_or("", RequestId::as_str),
             content_type: $session
                 .req_header()
                 .headers
@@ -284,8 +285,9 @@ pub struct MirrorTask {
 pub struct NginoraCtx {
     /// Monotonic request start timestamp (`$request_time`).
     pub started_at: Instant,
-    /// Unique `$request_id`.
-    pub request_id: RequestId,
+    /// Lazily minted `$request_id` (populated only on downstream error, variable access,
+    /// `proxy_pass`, `fastcgi_pass`, or active access logging).
+    pub request_id: Option<RequestId>,
     /// Pinned immutable configuration snapshot for the entire lifetime of this request.
     pub snapshot: Option<Arc<RuntimeSnapshot>>,
     /// Raw immediate downstream peer IP (`$realip_remote_addr`).
@@ -416,11 +418,39 @@ pub struct NginoraCtx {
     conn_counted: bool,
 }
 
+impl NginoraCtx {
+    #[inline]
+    fn ensure_request_id(&mut self, telemetry: &TelemetryHandle, session: &Session) -> RequestId {
+        ensure_request_id_slot(&mut self.request_id, telemetry, session)
+    }
+}
+
+#[inline]
+fn ensure_request_id_slot(
+    slot: &mut Option<RequestId>,
+    telemetry: &TelemetryHandle,
+    session: &Session,
+) -> RequestId {
+    if let Some(id) = *slot {
+        return id;
+    }
+    let incoming = session
+        .req_header()
+        .headers
+        .get("x-request-id")
+        .and_then(|v| v.to_str().ok());
+    let id = telemetry.next_request_id(incoming);
+    *slot = Some(id);
+    id
+}
+
 /// Shared Pingora `ProxyHttp` Data Plane service instance bound per listener socket.
 #[derive(Clone)]
 pub struct NginoraProxy {
     /// Normalized listener address key (e.g. `"0.0.0.0:80"`, `"0.0.0.0:443"`).
     pub listener_key: String,
+    /// Lock-free cached Prometheus gauge handle for `nginora_connections_active{listener}`.
+    pub listener_metrics: ListenerMetricsHandle,
     /// Whether this listener terminates TLS (`$scheme = "https"`).
     pub is_tls: bool,
     /// Whether this listener expects PROXY protocol headers.
@@ -456,10 +486,13 @@ impl NginoraProxy {
         acme_http01: Http01ChallengeMap,
         telemetry: Arc<TelemetryHandle>,
     ) -> Self {
+        let listener_key = listener_key.into();
+        let listener_metrics = ListenerMetricsHandle::new(listener_key.as_str());
         let (mirror_tx, mirror_rx) = mpsc::channel(DEFAULT_MIRROR_QUEUE_CAPACITY);
         spawn_mirror_drain_worker(mirror_rx);
         Self {
-            listener_key: listener_key.into(),
+            listener_key,
+            listener_metrics,
             is_tls,
             proxy_protocol: false,
             snapshot,
@@ -656,27 +689,39 @@ impl NginoraProxy {
             None
         };
 
-        let dyn_vars = self.resolve_dynamic_policy_vars(session, ctx, snap, policy);
-        let status_str = ret.status.to_string();
-
-        let sent = LocalResponseWriter::write_buffered(
-            session,
-            ret.status,
-            content_type,
-            &extra,
-            body,
-            policy,
-            &|var| {
-                if var == "status" {
-                    return Some(Cow::Borrowed(status_str.as_str()));
-                }
-                dyn_vars
-                    .iter()
-                    .find(|(k, _)| k == var)
-                    .map(|(_, v)| Cow::Borrowed(v.as_str()))
-            },
-        )
-        .await?;
+        let sent = if policy.has_dynamic_headers() {
+            let dyn_vars = self.resolve_dynamic_policy_vars(session, ctx, snap, policy);
+            let status_str = ret.status.to_string();
+            LocalResponseWriter::write_buffered(
+                session,
+                ret.status,
+                content_type,
+                &extra,
+                body,
+                policy,
+                &|var| {
+                    if var == "status" {
+                        return Some(Cow::Borrowed(status_str.as_str()));
+                    }
+                    dyn_vars
+                        .iter()
+                        .find(|(k, _)| k == var)
+                        .map(|(_, v)| Cow::Borrowed(v.as_str()))
+                },
+            )
+            .await?
+        } else {
+            LocalResponseWriter::write_buffered(
+                session,
+                ret.status,
+                content_type,
+                &extra,
+                body,
+                policy,
+                &|_| None,
+            )
+            .await?
+        };
 
         ctx.local_status = Some(ret.status);
         ctx.response_bytes_sent = sent as u64;
@@ -772,7 +817,8 @@ impl NginoraProxy {
         status: u16,
     ) -> PingoraResult<bool> {
         let policy = Self::active_response_policy(snap, ctx);
-        let req_id_str = ctx.request_id.as_str().to_owned();
+        let req_id = ctx.ensure_request_id(&self.telemetry, session);
+        let req_id_str = req_id.as_str().to_owned();
         let reason = http::StatusCode::from_u16(status)
             .ok()
             .and_then(|s| s.canonical_reason())
@@ -1102,7 +1148,8 @@ impl NginoraProxy {
         };
 
         let mut extra_vars = HashMap::new();
-        extra_vars.insert("request_id".to_owned(), ctx.request_id.as_str().to_owned());
+        let req_id = ctx.ensure_request_id(&self.telemetry, session);
+        extra_vars.insert("request_id".to_owned(), req_id.as_str().to_owned());
         extra_vars.insert("host".to_owned(), ctx.normalized_host.clone());
 
         ctx.upstream_start = Some(Instant::now());
@@ -1149,7 +1196,10 @@ impl NginoraProxy {
             let _ = resp.append_header(hn, hv);
         }
 
-        let req_id_str = ctx.request_id.as_str().to_owned();
+        let req_id_str = ctx
+            .ensure_request_id(&self.telemetry, session)
+            .as_str()
+            .to_owned();
         let mut compressor = LocalResponseWriter::begin_streaming(
             session,
             resp,
@@ -1313,13 +1363,11 @@ impl ProxyHttp for NginoraProxy {
 
     fn new_ctx(&self) -> Self::CTX {
         self.active_requests.fetch_add(1, Ordering::Relaxed);
-        self.telemetry
-            .metrics
-            .inc_connections_active(&self.listener_key);
+        self.listener_metrics.inc_active(&self.telemetry.metrics);
 
         NginoraCtx {
             started_at: Instant::now(),
-            request_id: self.telemetry.next_request_id(None),
+            request_id: None,
             snapshot: None,
             peer_ip: None,
             peer_ip_str: StackAscii::new(),
@@ -1397,33 +1445,29 @@ impl ProxyHttp for NginoraProxy {
         let snap = self.snapshot.load_full();
         ctx.snapshot = Some(Arc::clone(&snap));
 
-        // 2. Refresh `$request_id` (preserving sanitized incoming `X-Request-ID`) and start W3C trace span
-        // before early protocol validation so rejected malformed requests are still traced and logged.
-        let incoming_req_id = session
-            .req_header()
-            .headers
-            .get("x-request-id")
-            .and_then(|v| v.to_str().ok());
-        ctx.request_id = self.telemetry.next_request_id(incoming_req_id);
-
+        // 2. Only initialize W3C trace span eagerly when OTel tracing is enabled or the caller
+        //    supplied an incoming `traceparent` header; otherwise `upstream_request_filter`
+        //    emits a zero-span-allocation fast-path `traceparent` if proxying upstream.
         let incoming_tp = session
             .req_header()
             .headers
             .get(TRACEPARENT_HEADER)
             .and_then(|v| v.to_str().ok());
-        let incoming_ts = session
-            .req_header()
-            .headers
-            .get(TRACESTATE_HEADER)
-            .and_then(|v| v.to_str().ok());
-        let span =
-            self.telemetry
-                .tracer
-                .start_ingress_span("http.ingress", incoming_tp, incoming_ts);
-        let (tp_out, ts_out) = span.outbound_headers();
-        ctx.traceparent_out = Some(tp_out);
-        ctx.tracestate_out = ts_out;
-        ctx.trace_span = Some(span);
+        if self.telemetry.tracer.is_enabled() || incoming_tp.is_some() {
+            let incoming_ts = session
+                .req_header()
+                .headers
+                .get(TRACESTATE_HEADER)
+                .and_then(|v| v.to_str().ok());
+            let span =
+                self.telemetry
+                    .tracer
+                    .start_ingress_span("http.ingress", incoming_tp, incoming_ts);
+            let (tp_out, ts_out) = span.outbound_headers();
+            ctx.traceparent_out = Some(tp_out);
+            ctx.tracestate_out = ts_out;
+            ctx.trace_span = Some(span);
+        }
 
         // 3. Extract peer IP, optional PROXY protocol metadata (strictly gated on `self.proxy_protocol`),
         // and TLS handshake metadata (`TlsConnectionMeta`).
@@ -1530,7 +1574,7 @@ impl ProxyHttp for NginoraProxy {
             let raw_host = extract_raw_host(session.req_header());
             let srv_idx = self
                 .resolve_vhost_router(&snap)
-                .map(|vr| vr.match_host_fast(&raw_host).server_id.0 as usize)
+                .map(|vr| vr.match_host_fast(raw_host).server_id.0 as usize)
                 .unwrap_or(0);
             let loc_idx = normalize_request_uri(&ctx.raw_request_uri, snap.router.merge_slashes())
                 .ok()
@@ -1583,7 +1627,6 @@ impl ProxyHttp for NginoraProxy {
         if ctx.raw_request_uri.is_empty() {
             ctx.raw_request_uri = extract_raw_request_uri(session.req_header());
         }
-        let raw_host = extract_raw_host(session.req_header());
 
         // ====================================================================
         // Sub-phase 2a: Pre-Routing Intercepts (`acme-tls/1` 421, ACME HTTP-01,
@@ -1637,12 +1680,15 @@ impl ProxyHttp for NginoraProxy {
         }
 
         // 2a.3 Validate `Host` header syntax (`NGN-SEC-011` / RFC 9110: reject `@`, `/`, `?`, `#`, `\`, CTLs)
-        match validate_and_normalize_host(&raw_host) {
-            Ok(norm_host) => {
-                ctx.normalized_host = norm_host;
-            }
-            Err(_) => {
-                return self.emit_local_error(session, ctx, &snap, 400).await;
+        {
+            let raw_host = extract_raw_host(session.req_header());
+            match validate_and_normalize_host(raw_host) {
+                Ok(norm_host) => {
+                    ctx.normalized_host = norm_host;
+                }
+                Err(_) => {
+                    return self.emit_local_error(session, ctx, &snap, 400).await;
+                }
             }
         }
 
@@ -1659,9 +1705,10 @@ impl ProxyHttp for NginoraProxy {
                 }
                 form_buf.extend_from_slice(&chunk);
             }
+            let raw_host = extract_raw_host(session.req_header());
             let srv_idx = self
                 .resolve_vhost_router(&snap)
-                .map(|vr| vr.match_host_fast(&raw_host).server_id.0 as usize)
+                .map(|vr| vr.match_host_fast(raw_host).server_id.0 as usize)
                 .unwrap_or(0);
             let loc_idx = nginora_waf::parse_verify_form_body(&form_buf).and_then(|parsed| {
                 let rt_path = parsed
@@ -1750,19 +1797,30 @@ impl ProxyHttp for NginoraProxy {
             return self.emit_local_error(session, ctx, &snap, 404).await;
         };
 
-        let host_match = vhost_router.match_host(&raw_host);
-        ctx.matched_server = Some(host_match.server_id);
-        ctx.matched_server_name = host_match.matched_pattern.to_string();
-        if !host_match.captures.is_empty() {
-            ctx.vars.set_captures(host_match.captures);
-        }
-        for (k, v) in host_match.named_captures {
-            ctx.vars.set_named_capture(&k, v);
-        }
+        let matched_server_id = {
+            let raw_host = extract_raw_host(session.req_header());
+            let fast_host = vhost_router.match_host_fast(raw_host);
+            if fast_host.capturing_regex_index.is_some() {
+                let host_match = vhost_router.match_host(raw_host);
+                ctx.matched_server = Some(host_match.server_id);
+                ctx.matched_server_name = host_match.matched_pattern.to_string();
+                if !host_match.captures.is_empty() {
+                    ctx.vars.set_captures(host_match.captures);
+                }
+                for (k, v) in host_match.named_captures {
+                    ctx.vars.set_named_capture(&k, v);
+                }
+                host_match.server_id
+            } else {
+                ctx.matched_server = Some(fast_host.server_id);
+                ctx.matched_server_name = fast_host.matched_pattern.to_owned();
+                fast_host.server_id
+            }
+        };
 
         let (Some(compiled_srv), Some(srv_ext)) = (
-            snap.router.server(host_match.server_id),
-            snap.server_ext(host_match.server_id),
+            snap.router.server(matched_server_id),
+            snap.server_ext(matched_server_id),
         ) else {
             return self.emit_local_error(session, ctx, &snap, 500).await;
         };
@@ -1866,22 +1924,33 @@ impl ProxyHttp for NginoraProxy {
                 };
                 named_match.location_id
             } else {
-                let Some(loc_match) = compiled_srv
+                let Some(fast_loc) = compiled_srv
                     .location_router
-                    .match_location(&ctx.normalized_uri)
+                    .match_location_fast(&ctx.normalized_uri)
                 else {
                     return self.emit_local_error(session, ctx, &snap, 404).await;
                 };
-                if !loc_match.captures.is_empty() {
-                    ctx.vars.set_captures(loc_match.captures);
+                if fast_loc.needs_param_extraction {
+                    if let Some(loc_match) = compiled_srv
+                        .location_router
+                        .match_location(&ctx.normalized_uri)
+                    {
+                        if !loc_match.captures.is_empty() {
+                            ctx.vars.set_captures(loc_match.captures);
+                        }
+                        for (k, v) in loc_match.named_captures {
+                            ctx.vars.set_named_capture(&k, v);
+                        }
+                        if !loc_match.route_params.is_empty() {
+                            ctx.vars.set_route_params(loc_match.route_params);
+                        }
+                        loc_match.location_id
+                    } else {
+                        fast_loc.location_id
+                    }
+                } else {
+                    fast_loc.location_id
                 }
-                for (k, v) in loc_match.named_captures {
-                    ctx.vars.set_named_capture(&k, v);
-                }
-                if !loc_match.route_params.is_empty() {
-                    ctx.vars.set_route_params(loc_match.route_params);
-                }
-                loc_match.location_id
             };
 
             ctx.matched_location = Some(loc_id);
@@ -1972,7 +2041,7 @@ impl ProxyHttp for NginoraProxy {
             // ================================================================
 
             let waf_policy = snap.waf.policy_for(
-                host_match.server_id.0 as usize,
+                matched_server_id.0 as usize,
                 Some(route_ext.waf_location_index),
             );
 
@@ -2402,7 +2471,7 @@ impl ProxyHttp for NginoraProxy {
                         session,
                         ctx,
                         &snap,
-                        host_match.server_id,
+                        matched_server_id,
                         auth_uri,
                         &auth_cfg.set_vars,
                     )
@@ -2465,7 +2534,10 @@ impl ProxyHttp for NginoraProxy {
             // 2d.2 Static file serving (`root` / `alias` / `try_files`) when no upstream proxy is configured
             if active_proxy_pass.is_none() {
                 let outcome = {
-                    let req_id_str = ctx.request_id.as_str();
+                    let needs_req_id_var = route_ext.response_policy.has_dynamic_headers();
+                    let req_id_opt =
+                        needs_req_id_var.then(|| ctx.ensure_request_id(&self.telemetry, session));
+                    let req_id_str = req_id_opt.as_ref().map_or("", RequestId::as_str);
                     let uri_ref = ctx.normalized_uri.as_str();
                     let args_ref = ctx.query_args.as_str();
                     let is_args = if args_ref.is_empty() { "" } else { "?" };
@@ -2539,10 +2611,13 @@ impl ProxyHttp for NginoraProxy {
 
             // 2d.3 Upstream Proxy (`proxy_pass` / `grpc_pass`) -> compute target, cache key & bypasses!
             if let Some(pp) = active_proxy_pass {
-                let effective_raw_uri = if uri_rewritten_by_last {
-                    format_rewritten_raw_uri(&ctx.normalized_uri, &ctx.query_args)
+                let effective_raw_uri: Cow<'_, str> = if uri_rewritten_by_last {
+                    Cow::Owned(format_rewritten_raw_uri(
+                        &ctx.normalized_uri,
+                        &ctx.query_args,
+                    ))
                 } else {
-                    ctx.raw_request_uri.clone()
+                    Cow::Borrowed(&ctx.raw_request_uri)
                 };
                 let needs_hdrs = route_ext.proxy_templates_need_req_headers
                     || route_ext.cache_templates_need_req_headers;
@@ -2559,7 +2634,7 @@ impl ProxyHttp for NginoraProxy {
                         VarEngine::new(snap.router.var_tables(), &var_ctx, &mut ctx.vars);
                     let resolved_res = ProxyPassRewriter::rewrite(
                         pp,
-                        &effective_raw_uri,
+                        effective_raw_uri.as_ref(),
                         &mut var_eng,
                         uri_rewritten_by_break,
                     );
@@ -3231,8 +3306,14 @@ impl ProxyHttp for NginoraProxy {
             upstream_request.remove_header(&header::CONNECTION);
         }
 
-        // 3. Default `Host` to upstream authority unless overridden by `proxy_set_header Host ...`
-        if let Some(ref resolved) = ctx.resolved_proxy_pass {
+        let route_ext_opt = ctx
+            .matched_server
+            .and_then(|sid| snap.server_ext(sid))
+            .and_then(|s| ctx.matched_location.and_then(|lid| s.route(lid)));
+        let route_sets_host = route_ext_opt.is_some_and(|r| r.sets_host_header);
+
+        // 3. Default `Host` to upstream authority unless `proxy_set_header Host ...` explicitly overrides it
+        if !route_sets_host && let Some(ref resolved) = ctx.resolved_proxy_pass {
             let _ = upstream_request.insert_header(header::HOST, &resolved.authority);
         }
 
@@ -3245,10 +3326,7 @@ impl ProxyHttp for NginoraProxy {
             && (!c_loc.proxy_set_headers.is_empty() || !ctx.extra_proxy_set_headers.is_empty())
         {
             let needs_req_hdrs = !ctx.extra_proxy_set_headers.is_empty()
-                || snap
-                    .server_ext(sid)
-                    .and_then(|s| s.route(lid))
-                    .is_some_and(|r| r.proxy_templates_need_req_headers);
+                || route_ext_opt.is_some_and(|r| r.proxy_templates_need_req_headers);
             let extra_proxy_templates = if ctx.extra_proxy_set_headers.is_empty() {
                 Vec::new()
             } else {
@@ -3261,7 +3339,7 @@ impl ProxyHttp for NginoraProxy {
             };
             let var_ctx = make_var_ctx!(self, session, ctx, &req_headers_owned);
             let mut var_eng = VarEngine::new(snap.router.var_tables(), &var_ctx, &mut ctx.vars);
-            let mut scratch = BytesMut::with_capacity(64);
+            let mut scratch = BytesMut::new();
 
             for tmpl in c_loc
                 .proxy_set_headers
@@ -3302,11 +3380,13 @@ impl ProxyHttp for NginoraProxy {
 
         // 5. Inject `$request_id` and W3C `traceparent` / `tracestate`
         if !upstream_request.headers.contains_key("x-request-id") {
-            let _ = upstream_request.insert_header("x-request-id", ctx.request_id.as_str());
+            let req_id = ctx.ensure_request_id(&self.telemetry, session);
+            let _ = upstream_request.insert_header("x-request-id", req_id.as_str());
         }
-        if let Some(ref tp) = ctx.traceparent_out {
-            let _ = upstream_request.insert_header(TRACEPARENT_HEADER, tp.as_str());
-        }
+        let tp = ctx
+            .traceparent_out
+            .unwrap_or_else(|| self.telemetry.tracer.generate_fast_traceparent());
+        let _ = upstream_request.insert_header(TRACEPARENT_HEADER, tp.as_str());
         if let Some(ref ts) = ctx.tracestate_out {
             let _ = upstream_request.insert_header(TRACESTATE_HEADER, ts.as_str());
         }
@@ -3532,31 +3612,35 @@ impl ProxyHttp for NginoraProxy {
                 .and_then(|s| ctx.matched_location.and_then(|lid| s.route(lid)))
             && let Some(ref zone) = route_ext.cache_zone
         {
-            self.telemetry
+            route_ext
                 .metrics
-                .record_cache_request(&zone.name, cs_str);
+                .record_cache_request(&self.telemetry.metrics, &zone.name, cs_str);
         }
 
-        let dyn_vars = self.resolve_dynamic_policy_vars(session, ctx, &snap, policy);
-        let status_str = upstream_response.status.as_u16().to_string();
-        let cache_status_str = cache_hdr.unwrap_or("");
-        let up_addr_str = ctx.upstream_addrs.last().cloned().unwrap_or_default();
-
         let mut scratch = String::new();
-        policy.apply_headers(
-            upstream_response,
-            cache_hdr,
-            &mut scratch,
-            &|var| match var {
-                "status" => Some(Cow::Borrowed(status_str.as_str())),
-                "upstream_cache_status" => Some(Cow::Borrowed(cache_status_str)),
-                "upstream_addr" => Some(Cow::Borrowed(up_addr_str.as_str())),
-                _ => dyn_vars
-                    .iter()
-                    .find(|(k, _)| k == var)
-                    .map(|(_, v)| Cow::Borrowed(v.as_str())),
-            },
-        );
+        if policy.has_dynamic_headers() {
+            let dyn_vars = self.resolve_dynamic_policy_vars(session, ctx, &snap, policy);
+            let status_str = upstream_response.status.as_u16().to_string();
+            let cache_status_str = cache_hdr.unwrap_or("");
+            let up_addr_str = ctx.upstream_addrs.last().cloned().unwrap_or_default();
+
+            policy.apply_headers(
+                upstream_response,
+                cache_hdr,
+                &mut scratch,
+                &|var| match var {
+                    "status" => Some(Cow::Borrowed(status_str.as_str())),
+                    "upstream_cache_status" => Some(Cow::Borrowed(cache_status_str)),
+                    "upstream_addr" => Some(Cow::Borrowed(up_addr_str.as_str())),
+                    _ => dyn_vars
+                        .iter()
+                        .find(|(k, _)| k == var)
+                        .map(|(_, v)| Cow::Borrowed(v.as_str())),
+                },
+            );
+        } else {
+            policy.apply_headers(upstream_response, cache_hdr, &mut scratch, &|_| None);
+        }
         if let Ok(extra_hdrs) =
             self.eval_extra_add_headers(session, ctx, &snap, upstream_response.status.as_u16())
         {
@@ -3721,9 +3805,7 @@ impl ProxyHttp for NginoraProxy {
         if ctx.conn_counted {
             ctx.conn_counted = false;
             self.active_requests.fetch_sub(1, Ordering::Relaxed);
-            self.telemetry
-                .metrics
-                .dec_connections_active(&self.listener_key);
+            self.listener_metrics.dec_active(&self.telemetry.metrics);
         }
 
         let elapsed = ctx.started_at.elapsed();
@@ -3733,45 +3815,57 @@ impl ProxyHttp for NginoraProxy {
             .or(ctx.local_status)
             .unwrap_or_else(|| if e.is_some() { 502 } else { 200 });
 
-        let (srv_label, loc_label, epoch, access_log_enabled) = if let Some(ref snap) = ctx.snapshot
-        {
-            let s_ext = ctx.matched_server.and_then(|sid| snap.server_ext(sid));
-            let s_lbl = s_ext.map_or("_default", |s| s.metrics_label.as_ref());
-            let l_lbl = ctx
-                .matched_server
-                .and_then(|sid| snap.router.server(sid))
-                .and_then(|s| ctx.matched_location.and_then(|lid| s.location(lid)))
-                .map_or("_unmatched", |l| l.pattern.as_ref());
-            let al_enabled = s_ext.map_or_else(
-                || {
-                    snap.config.http.access_logs.is_empty()
-                        || !snap.config.http.access_logs.iter().all(|l| l.off)
-                },
-                |s| {
-                    ctx.matched_location
-                        .and_then(|lid| s.route(lid))
-                        .map_or(s.access_log_enabled, |r| r.access_log_enabled)
-                },
-            );
-            (s_lbl, l_lbl, snap.epoch, al_enabled)
-        } else {
-            ("_default", "_unmatched", 0, true)
-        };
+        let (srv_label, loc_label, route_metrics, epoch, access_log_enabled) =
+            if let Some(ref snap) = ctx.snapshot {
+                let s_ext = ctx.matched_server.and_then(|sid| snap.server_ext(sid));
+                let s_lbl = s_ext.map_or("_default", |s| s.metrics_label.as_ref());
+                let l_lbl = ctx
+                    .matched_server
+                    .and_then(|sid| snap.router.server(sid))
+                    .and_then(|s| ctx.matched_location.and_then(|lid| s.location(lid)))
+                    .map_or("_unmatched", |l| l.pattern.as_ref());
+                let route_ext =
+                    s_ext.and_then(|s| ctx.matched_location.and_then(|lid| s.route(lid)));
+                let al_enabled = s_ext.map_or_else(
+                    || {
+                        snap.config.http.access_logs.is_empty()
+                            || !snap.config.http.access_logs.iter().all(|l| l.off)
+                    },
+                    |s| route_ext.map_or(s.access_log_enabled, |r| r.access_log_enabled),
+                );
+                (
+                    s_lbl,
+                    l_lbl,
+                    route_ext.map(|r| &r.metrics),
+                    snap.epoch,
+                    al_enabled,
+                )
+            } else {
+                ("_default", "_unmatched", None, 0, true)
+            };
 
         let method_str = session.req_header().method.as_str();
-        self.telemetry.metrics.record_http_request(
-            srv_label,
-            loc_label,
-            method_str,
-            final_status,
-            elapsed,
-        );
+        if let Some(rm) = route_metrics {
+            rm.record_http_request(&self.telemetry.metrics, method_str, final_status, elapsed);
+        } else {
+            self.telemetry.metrics.record_http_request(
+                srv_label,
+                loc_label,
+                method_str,
+                final_status,
+                elapsed,
+            );
+        }
 
         if let (Some(up_name), Some(up_dur)) = (&ctx.upstream_name, ctx.upstream_elapsed) {
             let up_srv = ctx.upstream_addrs.last().map_or("unknown", String::as_str);
-            self.telemetry
-                .metrics
-                .record_upstream_request(up_name, up_srv, up_dur);
+            if let Some(rm) = route_metrics {
+                rm.record_upstream_request(&self.telemetry.metrics, up_name, up_srv, up_dur);
+            } else {
+                self.telemetry
+                    .metrics
+                    .record_upstream_request(up_name, up_srv, up_dur);
+            }
         }
 
         // NGN-SEC-067: Finish OpenTelemetry W3C span if started, AND emit structured `access_log`
@@ -3821,9 +3915,10 @@ impl ProxyHttp for NginoraProxy {
         let normalized_uri =
             (!ctx.normalized_uri.is_empty()).then(|| std::mem::take(&mut ctx.normalized_uri));
 
+        let request_id = ctx.ensure_request_id(&self.telemetry, session);
         let record = AccessLogRecord {
             timestamp: SystemTime::now(),
-            request_id: ctx.request_id,
+            request_id,
             trace_id,
             epoch,
             client_ip: client_ip_str,
@@ -3954,8 +4049,11 @@ impl ProxyRuntimeEngine {
         is_tls: bool,
         proxy_protocol: bool,
     ) -> NginoraProxy {
+        let listener_key = listener_key.into();
+        let listener_metrics = ListenerMetricsHandle::new(listener_key.as_str());
         NginoraProxy {
-            listener_key: listener_key.into(),
+            listener_key,
+            listener_metrics,
             is_tls,
             proxy_protocol,
             snapshot: Arc::clone(&self.snapshot),
@@ -4221,6 +4319,22 @@ fn collect_connection_nominated_headers(
     is_request: bool,
 ) -> SmallVec<[HeaderName; 4]> {
     let mut nominated = SmallVec::new();
+    let mut iter = headers.get_all(header::CONNECTION).iter();
+    let Some(first) = iter.next() else {
+        return nominated;
+    };
+    if iter.next().is_none()
+        && let Ok(s) = first.to_str()
+    {
+        let trimmed = s.trim();
+        if trimmed.is_empty()
+            || trimmed.eq_ignore_ascii_case("keep-alive")
+            || trimmed.eq_ignore_ascii_case("close")
+            || trimmed.eq_ignore_ascii_case("upgrade")
+        {
+            return nominated;
+        }
+    }
     for val in headers.get_all(header::CONNECTION) {
         for raw_tok in val.as_bytes().split(|&b| b == b',') {
             let trimmed = trim_ascii_bytes(raw_tok);
@@ -4317,18 +4431,16 @@ fn extract_proxy_protocol_meta(digest: Option<&Digest>) -> Option<ProxyProtocolC
     user_data.downcast_ref::<ProxyProtocolClientMeta>().copied()
 }
 
-fn extract_raw_host(req: &RequestHeader) -> String {
+fn extract_raw_host(req: &RequestHeader) -> &str {
     if let Some(hv) = req.headers.get(header::HOST) {
         return match hv.to_str() {
-            Ok(h) if !h.is_empty() => h.to_owned(),
-            Ok(_) => String::new(),
+            Ok(h) if !h.is_empty() => h,
+            Ok(_) => "",
             // Preserve invalid byte sentinel so `validate_and_normalize_host` rejects non-ASCII `Host` (`400`)!
-            Err(_) => "\x7f".to_owned(),
+            Err(_) => "\x7f",
         };
     }
-    req.uri
-        .authority()
-        .map_or_else(String::new, |a| a.as_str().to_owned())
+    req.uri.authority().map_or("", |a| a.as_str())
 }
 
 fn extract_raw_request_uri(req: &RequestHeader) -> String {

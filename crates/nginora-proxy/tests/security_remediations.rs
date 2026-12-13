@@ -1169,6 +1169,7 @@ async fn sec_005_055_ssrf_ipv4_mapped_ipv6_dynamic_uds_bounded_dns_and_mirror() 
     let (m_tx, mut m_rx) = tokio::sync::mpsc::channel(16);
     let custom_proxy = nginora_proxy::NginoraProxy {
         listener_key: "127.0.0.1:18092".to_owned(),
+        listener_metrics: nginora_telemetry::ListenerMetricsHandle::new("127.0.0.1:18092"),
         is_tls: false,
         proxy_protocol: false,
         snapshot: snap,
@@ -2702,5 +2703,96 @@ async fn round2_access_log_off_suppresses_location_logging() -> TestResult {
     );
 
     let _ = tokio::fs::remove_dir_all(&base).await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn round3_lazy_traceparent_and_static_add_header_parity() -> TestResult {
+    let conf = r#"
+        events {}
+        http {
+            add_header X-Global-Static "enabled" always;
+            server {
+                listen 127.0.0.1:18105 default_server;
+                server_name fast.example.com;
+
+                location /edge {
+                    return 200 "fast-edge";
+                }
+
+                location /proxy {
+                    proxy_pass http://127.0.0.1:18106;
+                }
+            }
+        }
+    "#;
+    let compiled =
+        compile_from_str(conf).map_err(|diags| format!("compile_from_str failed: {diags:?}"))?;
+    let engine = ProxyRuntimeEngine::bootstrap(
+        1,
+        &compiled.config,
+        &RuntimeOverlay::default(),
+        Arc::new(TelemetryHandle::minimal()?),
+        Http01ChallengeMap::new(),
+    )?;
+    let proxy = engine.proxy_for_listener("127.0.0.1:18105", false, false);
+
+    // 1. Static `add_header` works when `!policy.has_dynamic_headers()`.
+    {
+        let (mut sess, mut client) = create_loopback_session(
+            b"GET /edge HTTP/1.1\r\nHost: fast.example.com\r\nConnection: close\r\n\r\n",
+        )
+        .await?;
+        let mut ctx = proxy.new_ctx();
+        proxy.early_request_filter(&mut sess, &mut ctx).await?;
+        assert!(proxy.request_filter(&mut sess, &mut ctx).await?);
+        proxy.logging(&mut sess, None, &mut ctx).await;
+        drop(sess);
+        let wire = read_raw_response(&mut client).await?;
+        assert!(wire.starts_with("HTTP/1.1 200"), "wire={wire}");
+        assert!(
+            wire.contains("x-global-static: enabled"),
+            "missing static add_header: {wire}"
+        );
+    }
+
+    // 2. Proxied request injects valid 55-byte W3C `traceparent` and UUIDv7 `x-request-id`
+    // even when OTel span creation was lazily bypassed in `early_request_filter`.
+    {
+        let (mut sess, _client) = create_loopback_session(
+            b"GET /proxy HTTP/1.1\r\nHost: fast.example.com\r\nConnection: close\r\n\r\n",
+        )
+        .await?;
+        let mut ctx = proxy.new_ctx();
+        proxy.early_request_filter(&mut sess, &mut ctx).await?;
+        assert!(!proxy.request_filter(&mut sess, &mut ctx).await?);
+
+        let mut up_req = RequestHeader::build("GET", b"/proxy", None)?;
+        proxy
+            .upstream_request_filter(&mut sess, &mut up_req, &mut ctx)
+            .await?;
+
+        let tp = up_req
+            .headers
+            .get("traceparent")
+            .and_then(|v| v.to_str().ok())
+            .ok_or("missing upstream traceparent")?;
+        assert_eq!(tp.len(), 55, "expected 55-byte W3C traceparent, got {tp}");
+        assert!(tp.starts_with("00-"), "unexpected traceparent prefix: {tp}");
+
+        let rid = up_req
+            .headers
+            .get("x-request-id")
+            .and_then(|v| v.to_str().ok())
+            .ok_or("missing upstream x-request-id")?;
+        assert_eq!(
+            rid.len(),
+            36,
+            "expected 36-char UUIDv7 x-request-id, got {rid}"
+        );
+
+        proxy.logging(&mut sess, None, &mut ctx).await;
+    }
+
     Ok(())
 }

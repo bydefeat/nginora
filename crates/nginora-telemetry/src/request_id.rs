@@ -1,6 +1,7 @@
 //! Lock-free, zero-allocation `$request_id` generator (RFC 9562 UUIDv7 & 128-bit hex)
 //! with safe trusted incoming `X-Request-ID` header preservation.
 
+use std::cell::Cell;
 use std::collections::hash_map::RandomState;
 use std::fmt;
 use std::hash::{BuildHasher, Hash, Hasher};
@@ -16,12 +17,25 @@ pub const MAX_REQUEST_ID_LEN: usize = 64;
 
 const LOWER_HEX: [u8; 16] = *b"0123456789abcdef";
 
-/// Monotonic sequence counter guaranteeing uniqueness across concurrent threads even when
-/// thousands of IDs are generated within the same millisecond.
-static MONOTONIC_SEQ: AtomicU64 = AtomicU64::new(0);
+/// Assigns a disjoint thread prefix once per Tokio worker or thread (zero per-request atomic
+/// contention on hot request paths).
+static NEXT_WORKER_ID: AtomicU64 = AtomicU64::new(1);
 
-/// Separate monotonic counter for trace/span entropy generation.
-static ENTROPY_SEQ: AtomicU64 = AtomicU64::new(1);
+thread_local! {
+    static LOCAL_ENTROPY_STATE: (u64, Cell<u64>) = (
+        NEXT_WORKER_ID.fetch_add(1, Ordering::Relaxed),
+        Cell::new(0),
+    );
+}
+
+#[inline]
+fn next_thread_local_seq() -> (u64, u64) {
+    LOCAL_ENTROPY_STATE.with(|(worker_id, seq_cell)| {
+        let seq = seq_cell.get();
+        seq_cell.set(seq.wrapping_add(1));
+        (*worker_id, seq)
+    })
+}
 
 /// Per-process OS-seeded 128-bit random salt initialized once from `RandomState` (OS CSPRNG),
 /// process ID, and startup wall-clock nanoseconds.
@@ -58,17 +72,18 @@ const fn splitmix64(mut z: u64) -> u64 {
     z ^ (z >> 31)
 }
 
-/// Generates a non-zero 64-bit pseudo-random identifier suitable for W3C `SpanId`.
+/// Generates a non-zero 64-bit pseudo-random identifier suitable for W3C `SpanId` without
+/// cross-thread atomic contention or wall-clock syscalls.
 #[inline]
 pub(crate) fn next_non_zero_u64() -> u64 {
     let (salt_a, salt_b) = process_salt();
     loop {
-        let seq = ENTROPY_SEQ.fetch_add(1, Ordering::Relaxed);
-        let now_nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0_u64, |d| d.subsec_nanos().into());
+        let (worker_id, seq) = next_thread_local_seq();
         let candidate = splitmix64(
-            seq.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ salt_a ^ salt_b.rotate_left(23) ^ now_nanos,
+            seq.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                ^ worker_id.wrapping_mul(0xBF58_476D_1CE4_E5B9)
+                ^ salt_a
+                ^ salt_b.rotate_left(23),
         );
         if candidate != 0 {
             return candidate;
@@ -76,11 +91,13 @@ pub(crate) fn next_non_zero_u64() -> u64 {
     }
 }
 
-/// Generates a non-zero 128-bit pseudo-random identifier suitable for W3C `TraceId`.
+/// Generates a non-zero 128-bit pseudo-random identifier suitable for W3C `TraceId` without
+/// cross-thread atomic contention.
 #[inline]
 pub(crate) fn next_non_zero_bytes16() -> [u8; 16] {
     let hi = next_non_zero_u64();
-    let lo = splitmix64(hi ^ process_salt().1 ^ ENTROPY_SEQ.fetch_add(1, Ordering::Relaxed));
+    let (_, seq) = next_thread_local_seq();
+    let lo = splitmix64(hi ^ process_salt().1 ^ seq.wrapping_mul(0x94D0_49BB_1331_11EB));
     let mut out = [0_u8; 16];
     let hi_bytes = hi.to_be_bytes();
     let lo_bytes = lo.to_be_bytes();
@@ -111,14 +128,17 @@ pub fn generate_uuid_v7_bytes() -> [u8; 16] {
 #[inline]
 pub(crate) fn generate_uuid_v7_bytes_at(unix_ms: u64) -> [u8; 16] {
     let (salt_a, salt_b) = process_salt();
-    let seq = MONOTONIC_SEQ.fetch_add(1, Ordering::Relaxed);
+    let (worker_id, seq) = next_thread_local_seq();
 
-    // 12-bit monotonic counter in `rand_a` preserves sub-millisecond ordering.
+    // 12-bit monotonic counter in `rand_a` preserves sub-millisecond ordering per worker.
     let rand_a = (seq & 0x0FFF) as u16;
-    // Upper sequence bits + mixed entropy in `rand_b` prevents collisions even past 4096/ms.
-    let mixed =
-        splitmix64(seq.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ salt_a ^ unix_ms.rotate_left(13))
-            ^ salt_b.rotate_right((seq & 63) as u32);
+    // Disjoint (worker_id, seq) + OS salt in `rand_b` prevents collisions across threads & cores.
+    let mixed = splitmix64(
+        seq.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ worker_id.wrapping_mul(0x94D0_49BB_1331_11EB)
+            ^ salt_a
+            ^ unix_ms.rotate_left(13),
+    ) ^ salt_b.rotate_right((seq & 63) as u32);
     let rand_b = mixed & 0x3FFF_FFFF_FFFF_FFFF;
 
     let ts_be = unix_ms.to_be_bytes();

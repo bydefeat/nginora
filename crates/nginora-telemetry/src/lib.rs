@@ -48,8 +48,9 @@ pub use access_log::{
 pub use error::{TelemetryError, TraceContextError};
 pub use metrics::{
     DEFAULT_LATENCY_BUCKETS, DEFAULT_MAX_CONCURRENT_SCRAPES, DEFAULT_MAX_METRIC_SERIES,
-    METRIC_NAMES, METRIC_OVERFLOW_LABEL, MetricsRegistry, MetricsServer, PROMETHEUS_CONTENT_TYPE,
-    UpstreamHealthState, http_status_class, normalize_http_method,
+    ListenerMetricsHandle, METRIC_NAMES, METRIC_OVERFLOW_LABEL, MetricsRegistry, MetricsServer,
+    PROMETHEUS_CONTENT_TYPE, RouteMetricsHandle, UpstreamHealthState, http_status_class,
+    normalize_http_method,
 };
 pub use nginora_config::{AccessLogConfig, MetricsConfig, NginoraConfig, TracingConfig};
 pub use request_id::{

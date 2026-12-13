@@ -981,3 +981,62 @@ fn round2_crs_rule_gaps_and_benign_zero_false_positives() -> TestResult {
 
     Ok(())
 }
+
+#[test]
+fn round3_single_pass_null_byte_and_block_comment_evasion_scans() -> TestResult {
+    let crs = CrsRuleSet::compile(&WafRuleset::CrsCore, &[], &[])?;
+    let base = RequestInspectionInput {
+        method: "GET",
+        uri: "/api/search",
+        host: Some("api.example.com"),
+        ..RequestInspectionInput::default()
+    };
+
+    // Null bytes (`\0`, `%00`, `%2500`) across query/headers must trigger 920100 while clean `%20` stays 0.
+    for q in ["name=a\0b", "name=a%00b", "name=a%2500b"] {
+        let eval = crs.evaluate(
+            &RequestInspectionInput {
+                query: Some(q),
+                ..base.clone()
+            },
+            5,
+        );
+        assert!(
+            eval.matches.iter().any(|m| m.rule_id == 920_100),
+            "expected 920100 for query {q:?}, got {:?}",
+            eval.matches
+        );
+    }
+
+    // Comment-preserving dual-view evasion (`/*`, `%2f%2a`, `%2F%2A`, `%252f%252a`) must trigger XSS/SQLi.
+    for q in [
+        "q=<scr/*foo*/ipt>alert(1)</script>",
+        "q=%3Cscript%2f%2aevade%2a%2f%3Ealert(1)",
+        "q=%3Cscript%2F%2Aevade%2A%2F%3Ealert(1)",
+        "q=1%2520%252f%252a!50000UNION%252a%252f%2520SELECT%25201",
+    ] {
+        let eval = crs.evaluate(
+            &RequestInspectionInput {
+                query: Some(q),
+                ..base.clone()
+            },
+            5,
+        );
+        assert!(
+            eval.threshold_exceeded,
+            "expected dual-view block on {q:?}, got score={} matches={:?}",
+            eval.total_score, eval.matches
+        );
+    }
+
+    // Benign `%20` and `a*b` without null bytes or block-comment opens must remain score 0.
+    let benign = crs.evaluate(
+        &RequestInspectionInput {
+            query: Some("q=hello%20world&expr=3*5"),
+            ..base
+        },
+        5,
+    );
+    assert_eq!(benign.total_score, 0);
+    Ok(())
+}

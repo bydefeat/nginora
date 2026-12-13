@@ -9,10 +9,11 @@ use nginora_config::{
     TracingConfig,
 };
 use nginora_telemetry::{
-    AccessLogFormatter, AccessLogPipeline, AccessLogRecord, METRIC_NAMES, MetricsRegistry,
-    MetricsServer, OtelTracer, PROMETHEUS_CONTENT_TYPE, RequestId, RequestIdFormat,
-    RequestIdGenerator, SpanId, SpanKind, TelemetryHandle, TraceContextError, TraceId, TraceParent,
-    TraceState, UpstreamHealthState, W3cTracePropagator, http_status_class,
+    AccessLogFormatter, AccessLogPipeline, AccessLogRecord, ListenerMetricsHandle, METRIC_NAMES,
+    MetricsRegistry, MetricsServer, OtelTracer, PROMETHEUS_CONTENT_TYPE, RequestId,
+    RequestIdFormat, RequestIdGenerator, RouteMetricsHandle, SpanId, SpanKind, TelemetryHandle,
+    TraceContextError, TraceId, TraceParent, TraceState, UpstreamHealthState, W3cTracePropagator,
+    http_status_class,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -703,5 +704,66 @@ async fn access_log_non_blocking_backpressure_and_sigusr1_atomic_reopen() -> Tes
     assert!(active_contents.contains("/after-rotate/4"));
 
     let _ = tokio::fs::remove_dir_all(&test_dir).await;
+    Ok(())
+}
+
+#[test]
+fn round3_thread_local_request_id_uniqueness_and_cached_metrics_parity() -> TestResult {
+    // 1. Multi-threaded `RequestId::generate()` produces 100% unique 36-char RFC 9562 UUIDv7 IDs
+    // with zero cross-thread collisions and preserved single-thread monotonicity.
+    let mut handles = Vec::new();
+    for _ in 0..6 {
+        handles.push(std::thread::spawn(|| {
+            let mut batch = Vec::with_capacity(2000);
+            for _ in 0..2000 {
+                batch.push(RequestId::generate());
+            }
+            batch
+        }));
+    }
+
+    let mut all_ids = HashSet::with_capacity(12_000);
+    for handle in handles {
+        let batch = handle.join().map_err(|_| "worker thread panicked")?;
+        for id in batch {
+            assert_eq!(id.len(), 36);
+            assert!(all_ids.insert(id), "duplicate UUIDv7 generated: {id}");
+        }
+    }
+    assert_eq!(all_ids.len(), 12_000);
+
+    // 2. Cached `ListenerMetricsHandle` & `RouteMetricsHandle` preserve exact Prometheus exposition
+    // parity and lazily populate ONLY visited status classes / cache states.
+    let reg = MetricsRegistry::new()?;
+    let listener = ListenerMetricsHandle::new("0.0.0.0:8443");
+    listener.inc_active(&reg);
+    listener.inc_active(&reg);
+    listener.dec_active(&reg);
+
+    let route = RouteMetricsHandle::new("nginora.com", "/api/bench");
+    route.record_http_request(&reg, "GET", 200, Duration::from_millis(2));
+    route.record_http_request(&reg, "GET", 204, Duration::from_millis(3));
+    route.record_cache_request(&reg, "edge_cache", "HIT");
+    route.record_upstream_request(
+        &reg,
+        "demo_backend",
+        "127.0.0.1:19080",
+        Duration::from_millis(1),
+    );
+
+    // Only visited series were admitted: 1 (conn_active) + 1 (GET/2xx) + 1 (http_dur) +
+    // 1 (cache HIT) + 1 (upstream_dur) = 5 series (unvisited POST / 4xx / 5xx NOT pre-allocated).
+    assert_eq!(reg.active_series_count(), 5);
+
+    let text = reg.encode_text()?;
+    assert!(text.contains(r#"nginora_connections_active{listener="0.0.0.0:8443"} 1"#));
+    assert!(text.contains(
+        r#"nginora_http_requests_total{location="/api/bench",method="GET",server="nginora.com",status_class="2xx"} 2"#
+    ));
+    assert!(text.contains(r#"nginora_cache_requests_total{status="HIT",zone="edge_cache"} 1"#));
+    assert!(text.contains(
+        r#"nginora_upstream_request_duration_seconds_count{server="127.0.0.1:19080",upstream="demo_backend"} 1"#
+    ));
+
     Ok(())
 }

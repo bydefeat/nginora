@@ -635,11 +635,7 @@ impl CrsRuleSet {
         // Dual-view scan (`NGN-SEC-010`): if the decoded payload contained `/*`, also scan a
         // comment-preserving normalized view so non-SQL payloads placed inside short `/* ... */`
         // spans can never be hidden by SQL comment stripping.
-        if raw.contains("/*")
-            || raw.contains("%2f%2a")
-            || raw.contains("%2F%2A")
-            || raw.contains("%252f")
-        {
+        if may_contain_block_comment_open(raw) {
             let raw_view = normalize_payload_internal(raw, plus_as_space, false);
             if raw_view.as_ref() != normalized.as_ref() {
                 self.scan_normalized_view(raw_view.as_ref(), surface_target, surface_name, state);
@@ -1278,13 +1274,29 @@ fn find_byte_bounded(haystack: &[u8], start: usize, needle: u8, max_scan: usize)
 }
 
 #[inline]
+fn may_contain_block_comment_open(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    (bytes.contains(&b'*') && raw.contains("/*"))
+        || (bytes.contains(&b'%')
+            && (contains_ascii_case_insensitive_bytes(bytes, b"%2f%2a")
+                || contains_ascii_case_insensitive_bytes(bytes, b"%252f")))
+}
+
+#[inline]
 fn contains_null_byte_or_encoded(s: &str) -> bool {
     let bytes = s.as_bytes();
-    if bytes.contains(&0) {
-        return true;
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == 0 {
+            return true;
+        }
+        if b == b'%'
+            && (bytes.get(i..i + 3) == Some(b"%00".as_slice())
+                || bytes.get(i..i + 5) == Some(b"%2500".as_slice()))
+        {
+            return true;
+        }
     }
-    contains_ascii_case_insensitive_bytes(bytes, b"%00")
-        || contains_ascii_case_insensitive_bytes(bytes, b"%2500")
+    false
 }
 
 #[inline]

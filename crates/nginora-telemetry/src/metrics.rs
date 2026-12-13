@@ -5,15 +5,17 @@
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
 use std::net::SocketAddr;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use nginora_config::{MetricsConfig, ReloadTier};
 use prometheus::{
-    Encoder, GaugeVec, HistogramOpts, HistogramVec, IntCounter, IntCounterVec, IntGauge,
+    Encoder, GaugeVec, Histogram, HistogramOpts, HistogramVec, IntCounter, IntCounterVec, IntGauge,
     IntGaugeVec, Opts, Registry, TextEncoder,
 };
+
+static NEXT_REGISTRY_ID: AtomicU64 = AtomicU64::new(1);
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::{Semaphore, watch};
@@ -328,6 +330,7 @@ impl SeriesCardinalityGuard {
 /// ignore impossible arity mismatches rather than panicking.
 #[derive(Clone)]
 pub struct MetricsRegistry {
+    registry_id: u64,
     registry: Registry,
     cardinality: Arc<SeriesCardinalityGuard>,
     /// `nginora_http_requests_total{server, location, method, status_class}`
@@ -549,6 +552,7 @@ impl MetricsRegistry {
         registry.register(Box::new(mirror_dropped_total.clone()))?;
 
         Ok(Self {
+            registry_id: NEXT_REGISTRY_ID.fetch_add(1, Ordering::Relaxed),
             registry,
             cardinality: Arc::new(SeriesCardinalityGuard::new(max_series)),
             http_requests_total,
@@ -569,6 +573,13 @@ impl MetricsRegistry {
             access_log_dropped_total,
             mirror_dropped_total,
         })
+    }
+
+    /// Returns a process-unique numeric identifier for this [`MetricsRegistry`] instance.
+    #[inline]
+    #[must_use]
+    pub const fn id(&self) -> u64 {
+        self.registry_id
     }
 
     /// Returns a reference to the underlying [`prometheus::Registry`].
@@ -991,6 +1002,354 @@ impl MetricsRegistry {
     pub fn encode_text(&self) -> Result<String, TelemetryError> {
         let bytes = self.encode_bytes()?;
         Ok(String::from_utf8(bytes)?)
+    }
+
+    #[inline]
+    pub(crate) fn resolve_connections_active_gauge(&self, listener: &str) -> Option<IntGauge> {
+        let label = if self.cardinality.admit(6, &[listener]) {
+            listener
+        } else {
+            METRIC_OVERFLOW_LABEL
+        };
+        self.connections_active
+            .get_metric_with_label_values(&[label])
+            .ok()
+    }
+
+    #[inline]
+    pub(crate) fn resolve_http_counter(
+        &self,
+        server: &str,
+        location: &str,
+        norm_method: &'static str,
+        status_class: &'static str,
+    ) -> Option<IntCounter> {
+        let req_labels = if self
+            .cardinality
+            .admit(1, &[server, location, norm_method, status_class])
+        {
+            [server, location, norm_method, status_class]
+        } else {
+            [
+                METRIC_OVERFLOW_LABEL,
+                METRIC_OVERFLOW_LABEL,
+                norm_method,
+                status_class,
+            ]
+        };
+        self.http_requests_total
+            .get_metric_with_label_values(&req_labels)
+            .ok()
+    }
+
+    #[inline]
+    pub(crate) fn resolve_http_duration_hist(
+        &self,
+        server: &str,
+        location: &str,
+    ) -> Option<Histogram> {
+        let dur_labels = if self.cardinality.admit(2, &[server, location]) {
+            [server, location]
+        } else {
+            [METRIC_OVERFLOW_LABEL, METRIC_OVERFLOW_LABEL]
+        };
+        self.http_request_duration_seconds
+            .get_metric_with_label_values(&dur_labels)
+            .ok()
+    }
+
+    #[inline]
+    pub(crate) fn resolve_cache_counter(&self, zone: &str, status: &str) -> Option<IntCounter> {
+        let labels = if self.cardinality.admit(14, &[zone, status]) {
+            [zone, status]
+        } else {
+            [METRIC_OVERFLOW_LABEL, METRIC_OVERFLOW_LABEL]
+        };
+        self.cache_requests_total
+            .get_metric_with_label_values(&labels)
+            .ok()
+    }
+
+    #[inline]
+    pub(crate) fn resolve_upstream_duration_hist(
+        &self,
+        upstream: &str,
+        server: &str,
+    ) -> Option<Histogram> {
+        let labels = if self.cardinality.admit(3, &[upstream, server]) {
+            [upstream, server]
+        } else {
+            [METRIC_OVERFLOW_LABEL, METRIC_OVERFLOW_LABEL]
+        };
+        self.upstream_request_duration_seconds
+            .get_metric_with_label_values(&labels)
+            .ok()
+    }
+}
+
+#[inline]
+const fn status_class_index(status: u16) -> Option<(usize, &'static str)> {
+    match status {
+        100..=199 => Some((0, "1xx")),
+        200..=299 => Some((1, "2xx")),
+        300..=399 => Some((2, "3xx")),
+        400..=499 => Some((3, "4xx")),
+        500..=599 => Some((4, "5xx")),
+        _ => None,
+    }
+}
+
+#[inline]
+fn cache_status_index(status: &str) -> Option<(usize, &'static str)> {
+    if status == "HIT" {
+        Some((0, "HIT"))
+    } else if status == "MISS" {
+        Some((1, "MISS"))
+    } else if status == "BYPASS" {
+        Some((2, "BYPASS"))
+    } else if status == "STALE" {
+        Some((3, "STALE"))
+    } else if status == "EXPIRED" {
+        Some((4, "EXPIRED"))
+    } else {
+        None
+    }
+}
+
+/// Lock-free cached handle for `nginora_connections_active{listener}`.
+///
+/// Resolves the underlying atomic Prometheus `IntGauge` once on first request via `OnceLock`,
+/// eliminating per-request `RwLock` + SipHash overhead in the data plane while keeping
+/// cardinality enforcement exact.
+#[derive(Debug)]
+pub struct ListenerMetricsHandle {
+    listener: Arc<str>,
+    gauge: OnceLock<(u64, Option<IntGauge>)>,
+}
+
+impl Clone for ListenerMetricsHandle {
+    fn clone(&self) -> Self {
+        Self::new(Arc::clone(&self.listener))
+    }
+}
+
+impl ListenerMetricsHandle {
+    /// Creates a lazy cached handle bound to `listener`.
+    #[must_use]
+    pub fn new(listener: impl Into<Arc<str>>) -> Self {
+        Self {
+            listener: listener.into(),
+            gauge: OnceLock::new(),
+        }
+    }
+
+    #[inline]
+    fn fast_gauge(&self, metrics: &MetricsRegistry) -> Option<&IntGauge> {
+        let (cached_id, opt_gauge) = self.gauge.get_or_init(|| {
+            (
+                metrics.id(),
+                metrics.resolve_connections_active_gauge(&self.listener),
+            )
+        });
+        if *cached_id == metrics.id() {
+            opt_gauge.as_ref()
+        } else {
+            None
+        }
+    }
+
+    /// Increments `nginora_connections_active` lock-free once initialized.
+    #[inline]
+    pub fn inc_active(&self, metrics: &MetricsRegistry) {
+        if let Some(g) = self.fast_gauge(metrics) {
+            g.inc();
+        } else {
+            metrics.inc_connections_active(&self.listener);
+        }
+    }
+
+    /// Decrements `nginora_connections_active` lock-free once initialized.
+    #[inline]
+    pub fn dec_active(&self, metrics: &MetricsRegistry) {
+        if let Some(g) = self.fast_gauge(metrics) {
+            g.dec();
+        } else {
+            metrics.dec_connections_active(&self.listener);
+        }
+    }
+}
+
+/// Lock-free cached handle for per-route Prometheus request counters, latency histograms,
+/// cache lookups, and upstream latency histograms.
+///
+/// Slots are lazily resolved via `OnceLock` ONLY when a given `(method, status_class)` or
+/// cache status is actually observed, preserving exact `SeriesCardinalityGuard` accounting.
+#[derive(Debug)]
+pub struct RouteMetricsHandle {
+    server: Arc<str>,
+    location: Arc<str>,
+    duration_hist: OnceLock<(u64, Option<Histogram>)>,
+    get_counters: [OnceLock<(u64, Option<IntCounter>)>; 5],
+    post_counters: [OnceLock<(u64, Option<IntCounter>)>; 5],
+    cache_counters: [OnceLock<(u64, String, Option<IntCounter>)>; 5],
+    upstream_hist: OnceLock<(u64, String, String, Option<Histogram>)>,
+}
+
+impl Clone for RouteMetricsHandle {
+    fn clone(&self) -> Self {
+        Self::new(Arc::clone(&self.server), Arc::clone(&self.location))
+    }
+}
+
+impl RouteMetricsHandle {
+    /// Creates a lazy cached handle bound to `(server, location)`.
+    #[must_use]
+    pub fn new(server: impl Into<Arc<str>>, location: impl Into<Arc<str>>) -> Self {
+        Self {
+            server: server.into(),
+            location: location.into(),
+            duration_hist: OnceLock::new(),
+            get_counters: [
+                OnceLock::new(),
+                OnceLock::new(),
+                OnceLock::new(),
+                OnceLock::new(),
+                OnceLock::new(),
+            ],
+            post_counters: [
+                OnceLock::new(),
+                OnceLock::new(),
+                OnceLock::new(),
+                OnceLock::new(),
+                OnceLock::new(),
+            ],
+            cache_counters: [
+                OnceLock::new(),
+                OnceLock::new(),
+                OnceLock::new(),
+                OnceLock::new(),
+                OnceLock::new(),
+            ],
+            upstream_hist: OnceLock::new(),
+        }
+    }
+
+    /// Records `nginora_http_requests_total` and `nginora_http_request_duration_seconds`
+    /// without per-request Prometheus `RwLock` lookups on warm routes.
+    #[inline]
+    pub fn record_http_request(
+        &self,
+        metrics: &MetricsRegistry,
+        method: &str,
+        status: u16,
+        duration: Duration,
+    ) {
+        let fast_method = if method.eq_ignore_ascii_case("GET") {
+            Some((&self.get_counters, "GET"))
+        } else if method.eq_ignore_ascii_case("POST") {
+            Some((&self.post_counters, "POST"))
+        } else {
+            None
+        };
+
+        let Some((slots, norm_method)) = fast_method else {
+            metrics.record_http_request(&self.server, &self.location, method, status, duration);
+            return;
+        };
+        let Some((idx, status_class)) = status_class_index(status) else {
+            metrics.record_http_request(&self.server, &self.location, method, status, duration);
+            return;
+        };
+        let Some(counter_slot) = slots.get(idx) else {
+            metrics.record_http_request(&self.server, &self.location, method, status, duration);
+            return;
+        };
+
+        let reg_id = metrics.id();
+        let (c_id, opt_counter) = counter_slot.get_or_init(|| {
+            (
+                reg_id,
+                metrics.resolve_http_counter(
+                    &self.server,
+                    &self.location,
+                    norm_method,
+                    status_class,
+                ),
+            )
+        });
+        let (h_id, opt_hist) = self.duration_hist.get_or_init(|| {
+            (
+                reg_id,
+                metrics.resolve_http_duration_hist(&self.server, &self.location),
+            )
+        });
+
+        if *c_id != reg_id || *h_id != reg_id {
+            metrics.record_http_request(&self.server, &self.location, method, status, duration);
+            return;
+        }
+        if let Some(counter) = opt_counter {
+            counter.inc();
+        }
+        if let Some(hist) = opt_hist {
+            hist.observe(duration.as_secs_f64());
+        }
+    }
+
+    /// Records `nginora_cache_requests_total` without per-request `RwLock` lookups on warm zones.
+    #[inline]
+    pub fn record_cache_request(&self, metrics: &MetricsRegistry, zone: &str, status: &str) {
+        let Some((idx, canonical_status)) = cache_status_index(status) else {
+            metrics.record_cache_request(zone, status);
+            return;
+        };
+        let Some(slot) = self.cache_counters.get(idx) else {
+            metrics.record_cache_request(zone, status);
+            return;
+        };
+        let reg_id = metrics.id();
+        let (cached_id, cached_zone, opt_counter) = slot.get_or_init(|| {
+            (
+                reg_id,
+                zone.to_owned(),
+                metrics.resolve_cache_counter(zone, canonical_status),
+            )
+        });
+        if *cached_id == reg_id && cached_zone == zone {
+            if let Some(counter) = opt_counter {
+                counter.inc();
+            }
+        } else {
+            metrics.record_cache_request(zone, status);
+        }
+    }
+
+    /// Records `nginora_upstream_request_duration_seconds` without per-request `RwLock` lookups
+    /// when `(upstream, peer_addr)` matches the cached handle.
+    #[inline]
+    pub fn record_upstream_request(
+        &self,
+        metrics: &MetricsRegistry,
+        upstream: &str,
+        peer_addr: &str,
+        duration: Duration,
+    ) {
+        let reg_id = metrics.id();
+        let (cached_id, cached_up, cached_peer, opt_hist) = self.upstream_hist.get_or_init(|| {
+            (
+                reg_id,
+                upstream.to_owned(),
+                peer_addr.to_owned(),
+                metrics.resolve_upstream_duration_hist(upstream, peer_addr),
+            )
+        });
+        if *cached_id == reg_id && cached_up == upstream && cached_peer == peer_addr {
+            if let Some(hist) = opt_hist {
+                hist.observe(duration.as_secs_f64());
+            }
+        } else {
+            metrics.record_upstream_request(upstream, peer_addr, duration);
+        }
     }
 }
 

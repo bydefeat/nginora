@@ -1451,6 +1451,15 @@ impl OtelTracer {
             .start()
     }
 
+    /// Fast-path unsampled W3C `traceparent` generator (`00-<trace_id>-<span_id>-00`) used
+    /// when OTel export is disabled and the client did not supply an incoming `traceparent`,
+    /// avoiding `SpanBuilder` and `Instant::now()` overhead on the hot path.
+    #[inline]
+    #[must_use]
+    pub fn generate_fast_traceparent(&self) -> TraceParentHeader {
+        TraceParent::new(TraceId::generate(), SpanId::generate(), false).encode_header()
+    }
+
     #[inline]
     fn should_sample(&self, trace_id: TraceId) -> bool {
         if !self.inner.enabled || self.inner.never_sample {

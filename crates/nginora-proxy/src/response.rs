@@ -466,6 +466,9 @@ impl CompiledResponsePolicy {
         if !cfg.gzip && !cfg.brotli && !cfg.zstd {
             return None;
         }
+        if !cfg.gzip_vary && accept_encoding.is_none() {
+            return None;
+        }
         let status = resp.status.as_u16();
         if status < 200 || status == 204 || status == 206 || status == 304 {
             return None;
@@ -850,14 +853,12 @@ impl LocalResponseWriter {
                 .req_header()
                 .headers
                 .get(header::ACCEPT_ENCODING)
-                .and_then(|v| v.to_str().ok())
-                .map(str::to_owned);
-            if let Some(enc) = policy.negotiate_compression(
-                &mut resp,
-                accept_enc.as_deref(),
-                Some(final_body.len()),
-            ) && let Some(compressed) =
-                compress_full_body(enc, policy.compression.gzip_comp_level, &final_body)
+                .and_then(|v| v.to_str().ok());
+            let negotiated =
+                policy.negotiate_compression(&mut resp, accept_enc, Some(final_body.len()));
+            if let Some(enc) = negotiated
+                && let Some(compressed) =
+                    compress_full_body(enc, policy.compression.gzip_comp_level, &final_body)
             {
                 final_body = compressed;
             }
