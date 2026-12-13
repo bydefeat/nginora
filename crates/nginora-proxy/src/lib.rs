@@ -10,13 +10,17 @@
 //! `NginoraProxy` (`impl ProxyHttp`), dynamic SNI `CertStore`, load balancing, active health
 //! checks, TTL-aware DNS discovery, static file serving, compression, and HTTP caching.
 
+pub mod auth;
 pub mod cache;
+pub mod http3;
 pub mod proxy;
 pub mod proxy_protocol;
 pub mod response;
 pub mod snapshot;
+pub mod stream;
 pub mod tls;
 pub mod upstream;
+pub mod wasm;
 
 #[cfg(feature = "cache")]
 pub use cache::compute_vary_hash;
