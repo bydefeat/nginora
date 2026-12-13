@@ -16,8 +16,9 @@ use hickory_resolver::config::{NameServerConfigGroup, ResolverConfig, ResolverOp
 use hickory_resolver::name_server::TokioConnectionProvider;
 use ipnet::IpNet;
 use nginora_config::{
-    DnsResolverConfig, HealthCheckConfig, HealthCheckType, LbAlgorithm, RuntimeOverlay,
-    ServerOverrideState, UpstreamConfig, UpstreamServerConfig,
+    DnsResolverConfig, DynamicUpstreamServer, HealthCheckConfig, HealthCheckType, LbAlgorithm,
+    RuntimeOverlay, ServerOverrideState, UpstreamConfig, UpstreamServerConfig,
+    UpstreamServerOverride,
 };
 use pingora_core::protocols::l4::socket::SocketAddr as PingoraSocketAddr;
 use pingora_core::server::ShutdownWatch;
@@ -269,14 +270,18 @@ impl PeerRuntime {
         }
         let now = monotonic_ms(self.clock_origin);
         if now >= until {
-            // Half-open recovery window reached: clear circuit so a probe request is admitted.
-            let _ = self.passive_unhealthy_until_ms.compare_exchange(
-                until,
-                0,
-                Ordering::AcqRel,
-                Ordering::Relaxed,
-            );
-            self.passive_fails.store(0, Ordering::Release);
+            // Half-open recovery window reached: clear circuit so a probe request is admitted,
+            // and arm the `slow_start` recovery clock if configured.
+            if self
+                .passive_unhealthy_until_ms
+                .compare_exchange(until, 0, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+            {
+                self.passive_fails.store(0, Ordering::Release);
+                if self.slow_start_ms.is_some() {
+                    self.recovered_at_ms.store(now.max(1), Ordering::Release);
+                }
+            }
             true
         } else {
             false
@@ -380,7 +385,7 @@ impl PeerRuntime {
         if self.passive_unhealthy_until_ms.load(Ordering::Relaxed) != 0 {
             self.passive_unhealthy_until_ms.store(0, Ordering::Release);
             self.recovered_at_ms
-                .store(monotonic_ms(self.clock_origin), Ordering::Release);
+                .store(monotonic_ms(self.clock_origin).max(1), Ordering::Release);
         }
     }
 
@@ -403,7 +408,7 @@ impl PeerRuntime {
                         .store(ProbeErrorKind::None as u8, Ordering::Release);
                     if !was_healthy {
                         self.recovered_at_ms
-                            .store(monotonic_ms(self.clock_origin), Ordering::Release);
+                            .store(monotonic_ms(self.clock_origin).max(1), Ordering::Release);
                     }
                 }
             }
@@ -643,6 +648,10 @@ pub struct UpstreamPool {
     peer_set: ArcSwap<PeerSet>,
     /// Unresolved hostname templates `(server_cfg, host, port)` managed by `DnsDiscoveryService`.
     dns_targets: Vec<(UpstreamServerConfig, String, u16)>,
+    /// Active `RuntimeOverlay` server overrides retained across DNS discovery refreshes.
+    server_overrides: BTreeMap<String, UpstreamServerOverride>,
+    /// Active `RuntimeOverlay` dynamic servers retained across DNS discovery refreshes.
+    dynamic_servers: Vec<DynamicUpstreamServer>,
     /// Monotonic round-robin & PRNG cursor.
     rr_cursor: CachePadded<AtomicUsize>,
     /// Remaining DNS TTL in seconds (for `GET /v1/upstreams/{name}`).
@@ -727,6 +736,8 @@ impl UpstreamPool {
             algorithm: cfg.lb.clone(),
             peer_set: ArcSwap::from_pointee(set),
             dns_targets,
+            server_overrides: overrides.cloned().unwrap_or_default(),
+            dynamic_servers: dyn_servers.cloned().unwrap_or_default(),
             rr_cursor: CachePadded::new(AtomicUsize::new(0)),
             dns_ttl_secs: AtomicU64::new(0),
             clock_origin,
@@ -767,7 +778,8 @@ impl UpstreamPool {
             .sum()
     }
 
-    /// Atomically merges freshly resolved DNS peers while preserving static peers and warm health state.
+    /// Atomically merges freshly resolved DNS peers while preserving static peers, active
+    /// `RuntimeOverlay` `server_overrides` / `dynamic_servers`, and warm health state.
     pub fn update_resolved_dns_peers(
         &self,
         resolved_by_host: &BTreeMap<(String, u16), Vec<InetSocketAddr>>,
@@ -787,10 +799,11 @@ impl UpstreamPool {
                 if let Some(existing) = existing_by_addr.get(&srv.addr) {
                     next_peers.push(Arc::clone(existing));
                 } else {
+                    let ov = self.server_overrides.get(&srv.addr);
                     next_peers.push(Arc::new(PeerRuntime::from_config(
                         srv,
-                        None,
-                        None,
+                        ov.and_then(|o| o.weight),
+                        ov.map(|o| o.state),
                         None,
                         self.clock_origin,
                     )));
@@ -805,15 +818,42 @@ impl UpstreamPool {
                     if let Some(existing) = existing_by_addr.get(&key) {
                         next_peers.push(Arc::clone(existing));
                     } else {
+                        // Preserve per-IP override if present, else fall back to hostname template override
+                        let ov = self
+                            .server_overrides
+                            .get(&key)
+                            .or_else(|| self.server_overrides.get(&srv_cfg.addr));
                         next_peers.push(Arc::new(PeerRuntime::from_config(
                             srv_cfg,
-                            None,
-                            None,
+                            ov.and_then(|o| o.weight),
+                            ov.map(|o| o.state),
                             Some(inet),
                             self.clock_origin,
                         )));
                     }
                 }
+            }
+        }
+
+        // Preserve overlay dynamic_servers across DNS refreshes
+        for dyn_srv in &self.dynamic_servers {
+            if let Some(existing) = existing_by_addr.get(&dyn_srv.addr) {
+                next_peers.push(Arc::clone(existing));
+            } else {
+                let synth = UpstreamServerConfig {
+                    addr: dyn_srv.addr.clone(),
+                    weight: dyn_srv.weight.max(1),
+                    backup: dyn_srv.backup,
+                    ..UpstreamServerConfig::default()
+                };
+                let ov = self.server_overrides.get(&dyn_srv.addr);
+                next_peers.push(Arc::new(PeerRuntime::from_config(
+                    &synth,
+                    ov.and_then(|o| o.weight),
+                    ov.map(|o| o.state),
+                    None,
+                    self.clock_origin,
+                )));
             }
         }
 
@@ -873,9 +913,16 @@ impl UpstreamPool {
         let is_eligible = |peer: &Arc<PeerRuntime>| -> bool {
             peer.is_healthy() && !input.attempted_addrs.iter().any(|a| a == &peer.addr_str)
         };
+        let any_slow_start = peers.iter().any(|p| p.effective_weight() < p.weight.max(1));
 
         match &self.algorithm {
-            LbAlgorithm::WeightedRoundRobin => self.select_swrr(peers, schedule, &is_eligible),
+            LbAlgorithm::WeightedRoundRobin => {
+                if any_slow_start {
+                    self.select_weighted_rr_dynamic(peers, &is_eligible)
+                } else {
+                    self.select_swrr(peers, schedule, &is_eligible)
+                }
+            }
             LbAlgorithm::LeastConn => {
                 let mut best: Option<&Arc<PeerRuntime>> = None;
                 let mut best_score = u64::MAX;
@@ -903,43 +950,66 @@ impl UpstreamPool {
             }
             LbAlgorithm::IpHash => {
                 let hash = compute_nginx_ip_hash(input.client_ip);
-                self.select_hashed_index(peers, schedule, hash, &is_eligible)
+                if any_slow_start {
+                    self.select_hashed_effective_weight(peers, hash, &is_eligible)
+                } else {
+                    self.select_hashed_index(peers, schedule, hash, &is_eligible)
+                }
             }
             LbAlgorithm::Hash { consistent, .. } => {
                 let key_bytes = input.hash_key.unwrap_or(b"");
+                let hash = fnv1a_64(key_bytes);
                 if *consistent && let Some(ring) = ketama {
                     let mut ring_idx = ring.node_idx(key_bytes);
-                    for _ in 0..peers.len().saturating_mul(4).max(8) {
+                    let mut deferred: Option<&Arc<PeerRuntime>> = None;
+                    for step in 0..peers.len().saturating_mul(4).max(8) {
                         if let Some(inet) = ring.get_addr(&mut ring_idx)
                             && let Some(&p_idx) = inet_to_idx.get(inet)
                             && let Some(peer) = peers.get(p_idx)
                             && is_eligible(peer)
-                            && let Some(g) = peer.try_acquire_conn()
                         {
-                            return Some(g);
+                            let base_w = u64::from(peer.weight.max(1));
+                            let eff_w = u64::from(peer.effective_weight().max(1));
+                            if eff_w < base_w && (hash.wrapping_add(step as u64) % base_w) >= eff_w
+                            {
+                                if deferred.is_none() {
+                                    deferred = Some(peer);
+                                }
+                                continue;
+                            }
+                            if let Some(g) = peer.try_acquire_conn() {
+                                return Some(g);
+                            }
                         }
                     }
+                    if let Some(peer) = deferred
+                        && let Some(g) = peer.try_acquire_conn()
+                    {
+                        return Some(g);
+                    }
                 }
-                let hash = fnv1a_64(key_bytes);
-                self.select_hashed_index(peers, schedule, hash, &is_eligible)
+                if any_slow_start {
+                    self.select_hashed_effective_weight(peers, hash, &is_eligible)
+                } else {
+                    self.select_hashed_index(peers, schedule, hash, &is_eligible)
+                }
             }
             LbAlgorithm::Random { two, least_conn } => {
                 let seed = splitmix64(self.rr_cursor.fetch_add(1, Ordering::Relaxed) as u64);
-                let idx_a = (seed as usize) % peers.len();
                 if !*two || peers.len() == 1 {
-                    if let Some(p) = peers.get(idx_a)
-                        && is_eligible(p)
-                        && let Some(g) = p.try_acquire_conn()
-                    {
+                    if let Some(g) = self.select_weighted_random(peers, seed, &is_eligible) {
                         return Some(g);
                     }
                     return self.select_linear_fallback(peers, &is_eligible);
                 }
-                let idx_b = ((seed >> 32) as usize) % (peers.len() - 1);
-                let idx_b = if idx_b >= idx_a { idx_b + 1 } else { idx_b };
-                let cand_a = peers.get(idx_a).filter(|p| is_eligible(p));
-                let cand_b = peers.get(idx_b).filter(|p| is_eligible(p));
-                let preferred = match (cand_a, cand_b) {
+                let cand_a = self.pick_weighted_peer(peers, seed, None, &is_eligible);
+                let cand_b = self.pick_weighted_peer(
+                    peers,
+                    splitmix64(seed.wrapping_add(1)),
+                    cand_a.map(|(idx, _)| idx),
+                    &is_eligible,
+                );
+                let preferred = match (cand_a.map(|(_, p)| p), cand_b.map(|(_, p)| p)) {
                     (Some(a), Some(b)) => {
                         if *least_conn {
                             let score_a = (a.active_connections() as u64 + 1) * 1024
@@ -965,6 +1035,121 @@ impl UpstreamPool {
                 self.select_linear_fallback(peers, &is_eligible)
             }
         }
+    }
+
+    fn select_weighted_rr_dynamic<F>(
+        &self,
+        peers: &[Arc<PeerRuntime>],
+        is_eligible: &F,
+    ) -> Option<ActiveConnGuard>
+    where
+        F: Fn(&Arc<PeerRuntime>) -> bool,
+    {
+        let total_eff: u64 = peers
+            .iter()
+            .filter(|p| is_eligible(p))
+            .map(|p| u64::from(p.effective_weight().max(1)))
+            .sum();
+        if total_eff > 0 {
+            let cursor = self.rr_cursor.fetch_add(1, Ordering::Relaxed) as u64;
+            let target = cursor % total_eff;
+            let mut acc = 0_u64;
+            for peer in peers {
+                if !is_eligible(peer) {
+                    continue;
+                }
+                acc = acc.saturating_add(u64::from(peer.effective_weight().max(1)));
+                if target < acc
+                    && let Some(g) = peer.try_acquire_conn()
+                {
+                    return Some(g);
+                }
+            }
+        }
+        self.select_linear_fallback(peers, is_eligible)
+    }
+
+    fn select_hashed_effective_weight<F>(
+        &self,
+        peers: &[Arc<PeerRuntime>],
+        hash: u64,
+        is_eligible: &F,
+    ) -> Option<ActiveConnGuard>
+    where
+        F: Fn(&Arc<PeerRuntime>) -> bool,
+    {
+        let total_eff: u64 = peers
+            .iter()
+            .map(|p| u64::from(p.effective_weight().max(1)))
+            .sum();
+        if total_eff > 0 && !peers.is_empty() {
+            let target = hash % total_eff;
+            let mut acc = 0_u64;
+            let mut start_idx = 0_usize;
+            for (idx, peer) in peers.iter().enumerate() {
+                acc = acc.saturating_add(u64::from(peer.effective_weight().max(1)));
+                if target < acc {
+                    start_idx = idx;
+                    break;
+                }
+            }
+            for step in 0..peers.len() {
+                let idx = (start_idx.wrapping_add(step)) % peers.len();
+                if let Some(peer) = peers.get(idx)
+                    && is_eligible(peer)
+                    && let Some(g) = peer.try_acquire_conn()
+                {
+                    return Some(g);
+                }
+            }
+        }
+        self.select_linear_fallback(peers, is_eligible)
+    }
+
+    fn pick_weighted_peer<'a, F>(
+        &self,
+        peers: &'a [Arc<PeerRuntime>],
+        seed: u64,
+        exclude_idx: Option<usize>,
+        is_eligible: &F,
+    ) -> Option<(usize, &'a Arc<PeerRuntime>)>
+    where
+        F: Fn(&Arc<PeerRuntime>) -> bool,
+    {
+        let total_eff: u64 = peers
+            .iter()
+            .enumerate()
+            .filter(|(idx, p)| Some(*idx) != exclude_idx && is_eligible(p))
+            .map(|(_, p)| u64::from(p.effective_weight().max(1)))
+            .sum();
+        if total_eff == 0 {
+            return None;
+        }
+        let target = seed % total_eff;
+        let mut acc = 0_u64;
+        for (idx, peer) in peers.iter().enumerate() {
+            if Some(idx) == exclude_idx || !is_eligible(peer) {
+                continue;
+            }
+            acc = acc.saturating_add(u64::from(peer.effective_weight().max(1)));
+            if target < acc {
+                return Some((idx, peer));
+            }
+        }
+        None
+    }
+
+    fn select_weighted_random<F>(
+        &self,
+        peers: &[Arc<PeerRuntime>],
+        seed: u64,
+        is_eligible: &F,
+    ) -> Option<ActiveConnGuard>
+    where
+        F: Fn(&Arc<PeerRuntime>) -> bool,
+    {
+        let (_, peer) = self.pick_weighted_peer(peers, seed, None, is_eligible)?;
+        peer.try_acquire_conn()
     }
 
     fn select_swrr<F>(
@@ -1304,80 +1489,532 @@ pub async fn probe_peer_once(
             }
             Ok(started.elapsed())
         }
-        HealthCheckType::Grpc => probe_grpc_health(inet, timeout, http_client, started).await,
+        HealthCheckType::Grpc => {
+            let _ = http_client;
+            probe_grpc_health(inet, timeout, started).await
+        }
     }
+}
+
+const H2_PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+
+fn push_h2_frame(out: &mut Vec<u8>, frame_type: u8, flags: u8, stream_id: u32, payload: &[u8]) {
+    let len = payload.len();
+    out.push(((len >> 16) & 0xff) as u8);
+    out.push(((len >> 8) & 0xff) as u8);
+    out.push((len & 0xff) as u8);
+    out.push(frame_type);
+    out.push(flags);
+    out.extend_from_slice(&(stream_id & 0x7fff_ffff).to_be_bytes());
+    out.extend_from_slice(payload);
+}
+
+fn push_hpack_int(out: &mut Vec<u8>, prefix_bits: u8, prefix_mask: u8, mut val: usize) {
+    let max_prefix = (1_usize << prefix_bits) - 1;
+    if val < max_prefix {
+        out.push(prefix_mask | (val as u8));
+        return;
+    }
+    out.push(prefix_mask | (max_prefix as u8));
+    val -= max_prefix;
+    while val >= 128 {
+        out.push(((val & 0x7f) as u8) | 0x80);
+        val >>= 7;
+    }
+    out.push(val as u8);
+}
+
+fn push_hpack_str(out: &mut Vec<u8>, s: &[u8]) {
+    push_hpack_int(out, 7, 0x00, s.len());
+    out.extend_from_slice(s);
+}
+
+fn build_grpc_health_request_bytes(authority: &str) -> Vec<u8> {
+    let mut headers = Vec::with_capacity(96);
+    headers.push(0x83); // :method: POST (static 3)
+    headers.push(0x86); // :scheme: http (static 6)
+    push_hpack_int(&mut headers, 4, 0x00, 4); // :path (static 4)
+    push_hpack_str(&mut headers, b"/grpc.health.v1.Health/Check");
+    push_hpack_int(&mut headers, 4, 0x00, 1); // :authority (static 1)
+    push_hpack_str(&mut headers, authority.as_bytes());
+    push_hpack_int(&mut headers, 4, 0x00, 31); // content-type (static 31)
+    push_hpack_str(&mut headers, b"application/grpc");
+    headers.push(0x00); // te (literal name + value without indexing)
+    push_hpack_str(&mut headers, b"te");
+    push_hpack_str(&mut headers, b"trailers");
+
+    let mut wire = Vec::with_capacity(H2_PREFACE.len() + 9 + 9 + headers.len() + 9 + 5);
+    wire.extend_from_slice(H2_PREFACE);
+    push_h2_frame(&mut wire, 0x04, 0x00, 0, &[]); // SETTINGS
+    push_h2_frame(&mut wire, 0x01, 0x04, 1, &headers); // HEADERS (END_HEADERS)
+    push_h2_frame(&mut wire, 0x00, 0x01, 1, &[0, 0, 0, 0, 0]); // DATA (END_STREAM + 5-byte gRPC frame)
+    wire
+}
+
+const HPACK_STATIC_TABLE: &[(&str, &str)] = &[
+    (":authority", ""),
+    (":method", "GET"),
+    (":method", "POST"),
+    (":path", "/"),
+    (":path", "/index.html"),
+    (":scheme", "http"),
+    (":scheme", "https"),
+    (":status", "200"),
+    (":status", "204"),
+    (":status", "206"),
+    (":status", "304"),
+    (":status", "400"),
+    (":status", "404"),
+    (":status", "500"),
+    ("accept-charset", ""),
+    ("accept-encoding", "gzip, deflate"),
+    ("accept-language", ""),
+    ("accept-ranges", ""),
+    ("accept", ""),
+    ("access-control-allow-origin", ""),
+    ("age", ""),
+    ("allow", ""),
+    ("authorization", ""),
+    ("cache-control", ""),
+    ("content-disposition", ""),
+    ("content-encoding", ""),
+    ("content-language", ""),
+    ("content-length", ""),
+    ("content-location", ""),
+    ("content-range", ""),
+    ("content-type", ""),
+    ("cookie", ""),
+    ("date", ""),
+    ("etag", ""),
+    ("expect", ""),
+    ("expires", ""),
+    ("from", ""),
+    ("host", ""),
+    ("if-match", ""),
+    ("if-modified-since", ""),
+    ("if-none-match", ""),
+    ("if-range", ""),
+    ("if-unmodified-since", ""),
+    ("last-modified", ""),
+    ("link", ""),
+    ("location", ""),
+    ("max-forwards", ""),
+    ("proxy-authenticate", ""),
+    ("proxy-authorization", ""),
+    ("range", ""),
+    ("referer", ""),
+    ("refresh", ""),
+    ("retry-after", ""),
+    ("server", ""),
+    ("set-cookie", ""),
+    ("strict-transport-security", ""),
+    ("transfer-encoding", ""),
+    ("user-agent", ""),
+    ("vary", ""),
+    ("via", ""),
+    ("www-authenticate", ""),
+];
+
+const HPACK_HUFFMAN_CODES: [u32; 256] = [
+    0x1ff8, 0x7fffd8, 0xfffffe2, 0xfffffe3, 0xfffffe4, 0xfffffe5, 0xfffffe6, 0xfffffe7, 0xfffffe8,
+    0xffffea, 0x3ffffffc, 0xfffffe9, 0xfffffea, 0x3ffffffd, 0xfffffeb, 0xfffffec, 0xfffffed,
+    0xfffffee, 0xfffffef, 0xffffff0, 0xffffff1, 0xffffff2, 0x3ffffffe, 0xffffff3, 0xffffff4,
+    0xffffff5, 0xffffff6, 0xffffff7, 0xffffff8, 0xffffff9, 0xffffffa, 0xffffffb, 0x14, 0x3f8,
+    0x3f9, 0xffa, 0x1ff9, 0x15, 0xf8, 0x7fa, 0x3fa, 0x3fb, 0xf9, 0x7fb, 0xfa, 0x16, 0x17, 0x18,
+    0x0, 0x1, 0x2, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f, 0x5c, 0xfb, 0x7ffc, 0x20, 0xffb,
+    0x3fc, 0x1ffa, 0x21, 0x5d, 0x5e, 0x5f, 0x60, 0x61, 0x62, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68,
+    0x69, 0x6a, 0x6b, 0x6c, 0x6d, 0x6e, 0x6f, 0x70, 0x71, 0x72, 0xfc, 0x73, 0xfd, 0x1ffb, 0x7fff0,
+    0x1ffc, 0x3ffc, 0x22, 0x7ffd, 0x3, 0x23, 0x4, 0x24, 0x5, 0x25, 0x26, 0x27, 0x6, 0x74, 0x75,
+    0x28, 0x29, 0x2a, 0x7, 0x2b, 0x76, 0x2c, 0x8, 0x9, 0x2d, 0x77, 0x78, 0x79, 0x7a, 0x7b, 0x7ffe,
+    0x7fc, 0x3ffd, 0x1ffd, 0xffffffc, 0xfffe6, 0x3fffd2, 0xfffe7, 0xfffe8, 0x3fffd3, 0x3fffd4,
+    0x3fffd5, 0x7fffd9, 0x3fffd6, 0x7fffda, 0x7fffdb, 0x7fffdc, 0x7fffdd, 0x7fffde, 0xffffeb,
+    0x7fffdf, 0xffffec, 0xffffed, 0x3fffd7, 0x7fffe0, 0xffffee, 0x7fffe1, 0x7fffe2, 0x7fffe3,
+    0x7fffe4, 0x1fffdc, 0x3fffd8, 0x7fffe5, 0x3fffd9, 0x7fffe6, 0x7fffe7, 0xffffef, 0x3fffda,
+    0x1fffdd, 0xfffe9, 0x3fffdb, 0x3fffdc, 0x7fffe8, 0x7fffe9, 0x1fffde, 0x7fffea, 0x3fffdd,
+    0x3fffde, 0xfffff0, 0x1fffdf, 0x3fffdf, 0x7fffeb, 0x7fffec, 0x1fffe0, 0x1fffe1, 0x3fffe0,
+    0x1fffe2, 0x7fffed, 0x3fffe1, 0x7fffee, 0x7fffef, 0xfffea, 0x3fffe2, 0x3fffe3, 0x3fffe4,
+    0x7ffff0, 0x3fffe5, 0x3fffe6, 0x7ffff1, 0x3ffffe0, 0x3ffffe1, 0xfffeb, 0x7fff1, 0x3fffe7,
+    0x7ffff2, 0x3fffe8, 0x1ffffec, 0x3ffffe2, 0x3ffffe3, 0x3ffffe4, 0x7ffffde, 0x7ffffdf,
+    0x3ffffe5, 0xfffff1, 0x1ffffed, 0x7fff2, 0x1fffe3, 0x3ffffe6, 0x7ffffe0, 0x7ffffe1, 0x3ffffe7,
+    0x7ffffe2, 0xfffff2, 0x1fffe4, 0x1fffe5, 0x3ffffe8, 0x3ffffe9, 0xffffffd, 0x7ffffe3, 0x7ffffe4,
+    0x7ffffe5, 0xfffec, 0xfffff3, 0xfffed, 0x1fffe6, 0x3fffe9, 0x1fffe7, 0x1fffe8, 0x7ffff3,
+    0x3fffea, 0x3fffeb, 0x1ffffee, 0x1ffffef, 0xfffff4, 0xfffff5, 0x3ffffea, 0x7ffff4, 0x3ffffeb,
+    0x7ffffe6, 0x3ffffec, 0x3ffffed, 0x7ffffe7, 0x7ffffe8, 0x7ffffe9, 0x7ffffea, 0x7ffffeb,
+    0xffffffe, 0x7ffffec, 0x7ffffed, 0x7ffffee, 0x7ffffef, 0x7fffff0, 0x3ffffee,
+];
+
+const HPACK_HUFFMAN_LENGTHS: [u8; 256] = [
+    13, 23, 28, 28, 28, 28, 28, 28, 28, 24, 30, 28, 28, 30, 28, 28, 28, 28, 28, 28, 28, 28, 30, 28,
+    28, 28, 28, 28, 28, 28, 28, 28, 6, 10, 10, 12, 13, 6, 8, 11, 10, 10, 8, 11, 8, 6, 6, 6, 5, 5,
+    5, 6, 6, 6, 6, 6, 6, 6, 7, 8, 15, 6, 12, 10, 13, 6, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7,
+    7, 7, 7, 7, 7, 7, 7, 7, 8, 7, 8, 13, 19, 13, 14, 6, 15, 5, 6, 5, 6, 5, 6, 6, 6, 5, 7, 7, 6, 6,
+    6, 5, 6, 7, 6, 5, 5, 6, 7, 7, 7, 7, 7, 15, 11, 14, 13, 28, 20, 22, 20, 20, 22, 22, 22, 23, 22,
+    23, 23, 23, 23, 23, 24, 23, 24, 24, 22, 23, 24, 23, 23, 23, 23, 21, 22, 23, 22, 23, 23, 24, 22,
+    21, 20, 22, 22, 23, 23, 21, 23, 22, 22, 24, 21, 22, 23, 23, 21, 21, 22, 21, 23, 22, 23, 23, 20,
+    22, 22, 22, 23, 22, 22, 23, 26, 26, 20, 19, 22, 23, 22, 25, 26, 26, 26, 27, 27, 26, 24, 25, 19,
+    21, 26, 27, 27, 26, 27, 24, 21, 21, 26, 26, 28, 27, 27, 27, 20, 24, 20, 21, 22, 21, 21, 23, 22,
+    22, 25, 25, 24, 24, 26, 23, 26, 27, 26, 26, 27, 27, 27, 27, 27, 28, 27, 27, 27, 27, 27, 26,
+];
+
+fn decode_hpack_huffman(raw: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(raw.len() * 2);
+    let mut acc: u32 = 0;
+    let mut bits: u8 = 0;
+    for &byte in raw {
+        for shift in (0..8).rev() {
+            acc = (acc << 1) | u32::from((byte >> shift) & 1);
+            bits = bits.saturating_add(1);
+            if bits > 30 {
+                return None;
+            }
+            if bits >= 5 {
+                let mut matched = None;
+                for sym in 0..256_usize {
+                    if HPACK_HUFFMAN_LENGTHS.get(sym) == Some(&bits)
+                        && HPACK_HUFFMAN_CODES.get(sym) == Some(&acc)
+                    {
+                        matched = Some(sym as u8);
+                        break;
+                    }
+                }
+                if let Some(b) = matched {
+                    out.push(b);
+                    acc = 0;
+                    bits = 0;
+                }
+            }
+        }
+    }
+    if bits > 7 || (bits > 0 && acc != (1_u32 << bits) - 1) {
+        return None;
+    }
+    Some(out)
+}
+
+fn decode_hpack_int(slice: &[u8], pos: &mut usize, prefix_bits: u8) -> Option<usize> {
+    let first = *slice.get(*pos)?;
+    *pos += 1;
+    let mask = (1_u8 << prefix_bits) - 1;
+    let mut val = usize::from(first & mask);
+    if val < usize::from(mask) {
+        return Some(val);
+    }
+    let mut shift = 0_u32;
+    loop {
+        let b = *slice.get(*pos)?;
+        *pos += 1;
+        val = val.checked_add(usize::from(b & 0x7f).checked_shl(shift)?)?;
+        if (b & 0x80) == 0 {
+            return Some(val);
+        }
+        shift = shift.checked_add(7)?;
+        if shift > 28 {
+            return None;
+        }
+    }
+}
+
+fn decode_hpack_string(slice: &[u8], pos: &mut usize) -> Option<String> {
+    let first = *slice.get(*pos)?;
+    let huffman = (first & 0x80) != 0;
+    let len = decode_hpack_int(slice, pos, 7)?;
+    let end = pos.checked_add(len)?;
+    let raw = slice.get(*pos..end)?;
+    *pos = end;
+    let bytes = if huffman {
+        decode_hpack_huffman(raw)?
+    } else {
+        raw.to_vec()
+    };
+    String::from_utf8(bytes).ok()
+}
+
+fn lookup_hpack_index(dyn_table: &[(String, String)], idx: usize) -> Option<(&str, &str)> {
+    if idx == 0 {
+        return None;
+    }
+    if idx <= HPACK_STATIC_TABLE.len() {
+        return HPACK_STATIC_TABLE.get(idx - 1).copied();
+    }
+    let dyn_idx = idx - HPACK_STATIC_TABLE.len() - 1;
+    dyn_table
+        .get(dyn_idx)
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+}
+
+fn decode_hpack_block(
+    block: &[u8],
+    dyn_table: &mut Vec<(String, String)>,
+) -> Option<Vec<(String, String)>> {
+    let mut out = Vec::new();
+    let mut pos = 0_usize;
+    while pos < block.len() {
+        let b = *block.get(pos)?;
+        if (b & 0x80) != 0 {
+            let idx = decode_hpack_int(block, &mut pos, 7)?;
+            let (k, v) = lookup_hpack_index(dyn_table, idx)?;
+            out.push((k.to_owned(), v.to_owned()));
+        } else if (b & 0x40) != 0 {
+            let name_idx = decode_hpack_int(block, &mut pos, 6)?;
+            let name = if name_idx == 0 {
+                decode_hpack_string(block, &mut pos)?
+            } else {
+                lookup_hpack_index(dyn_table, name_idx)?.0.to_owned()
+            };
+            let value = decode_hpack_string(block, &mut pos)?;
+            if dyn_table.len() >= 128 {
+                dyn_table.pop();
+            }
+            dyn_table.insert(0, (name.clone(), value.clone()));
+            out.push((name, value));
+        } else if (b & 0x20) != 0 {
+            let _max_size = decode_hpack_int(block, &mut pos, 5)?;
+        } else {
+            let name_idx = decode_hpack_int(block, &mut pos, 4)?;
+            let name = if name_idx == 0 {
+                decode_hpack_string(block, &mut pos)?
+            } else {
+                lookup_hpack_index(dyn_table, name_idx)?.0.to_owned()
+            };
+            let value = decode_hpack_string(block, &mut pos)?;
+            out.push((name, value));
+        }
+    }
+    Some(out)
+}
+
+fn strip_h2_padding(payload: &[u8], flags: u8) -> Option<&[u8]> {
+    if (flags & 0x08) == 0 {
+        return Some(payload);
+    }
+    let (&pad_len, rest) = payload.split_first()?;
+    let data_len = rest.len().checked_sub(usize::from(pad_len))?;
+    rest.get(..data_len)
+}
+
+fn decode_protobuf_varint(slice: &[u8], pos: &mut usize) -> Option<u64> {
+    let mut val = 0_u64;
+    let mut shift = 0_u32;
+    for _ in 0..10 {
+        let b = *slice.get(*pos)?;
+        *pos += 1;
+        val |= u64::from(b & 0x7f).checked_shl(shift)?;
+        if (b & 0x80) == 0 {
+            return Some(val);
+        }
+        shift += 7;
+    }
+    None
+}
+
+fn verify_grpc_health_response_body(body: &[u8]) -> bool {
+    let Some(&compressed) = body.first() else {
+        return false;
+    };
+    if compressed != 0 {
+        return false;
+    }
+    let Some(len_bytes) = body.get(1..5) else {
+        return false;
+    };
+    let Ok(len_arr) = <[u8; 4]>::try_from(len_bytes) else {
+        return false;
+    };
+    let msg_len = u32::from_be_bytes(len_arr) as usize;
+    let Some(msg) = body.get(5..5_usize.saturating_add(msg_len)) else {
+        return false;
+    };
+
+    // Parse protobuf HealthCheckResponse { ServingStatus status = 1; } where SERVING == 1.
+    let mut pos = 0_usize;
+    while pos < msg.len() {
+        let Some(tag) = decode_protobuf_varint(msg, &mut pos) else {
+            return false;
+        };
+        let field_num = tag >> 3;
+        let wire_type = tag & 0x07;
+        match wire_type {
+            0 => {
+                let Some(v) = decode_protobuf_varint(msg, &mut pos) else {
+                    return false;
+                };
+                if field_num == 1 {
+                    return v == 1;
+                }
+            }
+            1 => {
+                pos = pos.saturating_add(8);
+            }
+            2 => {
+                let Some(len) = decode_protobuf_varint(msg, &mut pos) else {
+                    return false;
+                };
+                pos = pos.saturating_add(usize::try_from(len).unwrap_or(usize::MAX));
+            }
+            5 => {
+                pos = pos.saturating_add(4);
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
+async fn read_h2_frame(
+    stream: &mut tokio::net::TcpStream,
+    deadline: tokio::time::Instant,
+) -> Result<(u8, u8, u32, Vec<u8>), ProbeErrorKind> {
+    let mut hdr = [0_u8; 9];
+    match tokio::time::timeout_at(deadline, stream.read_exact(&mut hdr)).await {
+        Ok(Ok(_)) => {}
+        Ok(Err(_)) => return Err(ProbeErrorKind::GrpcNotServing),
+        Err(_) => return Err(ProbeErrorKind::Timeout),
+    }
+    let len = (usize::from(hdr.first().copied().unwrap_or(0)) << 16)
+        | (usize::from(hdr.get(1).copied().unwrap_or(0)) << 8)
+        | usize::from(hdr.get(2).copied().unwrap_or(0));
+    if len > 65_536 {
+        return Err(ProbeErrorKind::GrpcNotServing);
+    }
+    let frame_type = hdr.get(3).copied().unwrap_or(0);
+    let flags = hdr.get(4).copied().unwrap_or(0);
+    let stream_id = u32::from_be_bytes([
+        hdr.get(5).copied().unwrap_or(0) & 0x7f,
+        hdr.get(6).copied().unwrap_or(0),
+        hdr.get(7).copied().unwrap_or(0),
+        hdr.get(8).copied().unwrap_or(0),
+    ]);
+    let mut payload = vec![0_u8; len];
+    if len > 0 {
+        match tokio::time::timeout_at(deadline, stream.read_exact(&mut payload)).await {
+            Ok(Ok(_)) => {}
+            Ok(Err(_)) => return Err(ProbeErrorKind::GrpcNotServing),
+            Err(_) => return Err(ProbeErrorKind::Timeout),
+        }
+    }
+    Ok((frame_type, flags, stream_id, payload))
 }
 
 async fn probe_grpc_health(
     inet: InetSocketAddr,
     timeout: Duration,
-    http_client: &reqwest::Client,
     started: Instant,
 ) -> Result<Duration, ProbeErrorKind> {
-    // Standard gRPC length-prefixed empty HealthCheckRequest frame (0 compressed, 0 length).
-    let frame: [u8; 5] = [0, 0, 0, 0, 0];
-    let url = format!("http://{inet}/grpc.health.v1.Health/Check");
-    let req = http_client
-        .post(url)
-        .header("content-type", "application/grpc")
-        .header("te", "trailers")
-        .timeout(timeout)
-        .body(frame.to_vec());
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut stream =
+        match tokio::time::timeout_at(deadline, tokio::net::TcpStream::connect(inet)).await {
+            Ok(Ok(s)) => s,
+            Ok(Err(_)) => return Err(ProbeErrorKind::ConnectFailed),
+            Err(_) => return Err(ProbeErrorKind::Timeout),
+        };
 
-    let resp = match tokio::time::timeout(timeout, req.send()).await {
-        Ok(Ok(r)) => r,
-        Ok(Err(e)) if e.is_timeout() => return Err(ProbeErrorKind::Timeout),
-        Ok(Err(_)) => {
-            // Fallback raw TCP check if backend isn't speaking H2 prior-knowledge to reqwest default
-            return probe_raw_tcp_fallback(inet, timeout, started).await;
-        }
+    let req_bytes = build_grpc_health_request_bytes(&inet.to_string());
+    match tokio::time::timeout_at(deadline, stream.write_all(&req_bytes)).await {
+        Ok(Ok(())) => {}
+        Ok(Err(_)) => return Err(ProbeErrorKind::ConnectFailed),
         Err(_) => return Err(ProbeErrorKind::Timeout),
-    };
-    if resp.status().as_u16() != 200 {
-        return Err(ProbeErrorKind::GrpcNotServing);
     }
-    if let Some(gs) = resp.headers().get("grpc-status")
-        && gs.as_bytes() != b"0"
+
+    let mut dyn_table: Vec<(String, String)> = Vec::new();
+    let mut http_status: Option<String> = None;
+    let mut grpc_status: Option<String> = None;
+    let mut grpc_body: Vec<u8> = Vec::new();
+    let mut stream_ended = false;
+
+    for _ in 0..64 {
+        if stream_ended {
+            break;
+        }
+        let (frame_type, flags, stream_id, payload) = read_h2_frame(&mut stream, deadline).await?;
+        match frame_type {
+            // SETTINGS
+            0x04 => {
+                if (flags & 0x01) == 0 {
+                    let mut ack = Vec::with_capacity(9);
+                    push_h2_frame(&mut ack, 0x04, 0x01, 0, &[]);
+                    let _ = tokio::time::timeout_at(deadline, stream.write_all(&ack)).await;
+                }
+            }
+            // PING
+            0x06 => {
+                if (flags & 0x01) == 0 && payload.len() == 8 {
+                    let mut ack = Vec::with_capacity(17);
+                    push_h2_frame(&mut ack, 0x06, 0x01, 0, &payload);
+                    let _ = tokio::time::timeout_at(deadline, stream.write_all(&ack)).await;
+                }
+            }
+            // WINDOW_UPDATE
+            0x08 => {}
+            // RST_STREAM
+            0x03 if stream_id == 1 => return Err(ProbeErrorKind::GrpcNotServing),
+            // GOAWAY
+            0x07 => {
+                if !stream_ended {
+                    return Err(ProbeErrorKind::GrpcNotServing);
+                }
+            }
+            // HEADERS
+            0x01 if stream_id == 1 => {
+                let Some(unpadded) = strip_h2_padding(&payload, flags) else {
+                    return Err(ProbeErrorKind::GrpcNotServing);
+                };
+                let mut hdr_block = if (flags & 0x20) != 0 {
+                    unpadded.get(5..).unwrap_or(&[]).to_vec()
+                } else {
+                    unpadded.to_vec()
+                };
+                let end_stream = (flags & 0x01) != 0;
+                let mut end_headers = (flags & 0x04) != 0;
+                while !end_headers {
+                    let (cont_type, cont_flags, cont_sid, cont_payload) =
+                        read_h2_frame(&mut stream, deadline).await?;
+                    if cont_type != 0x09
+                        || cont_sid != 1
+                        || hdr_block.len() + cont_payload.len() > 65_536
+                    {
+                        return Err(ProbeErrorKind::GrpcNotServing);
+                    }
+                    hdr_block.extend_from_slice(&cont_payload);
+                    end_headers = (cont_flags & 0x04) != 0;
+                }
+                let Some(decoded) = decode_hpack_block(&hdr_block, &mut dyn_table) else {
+                    return Err(ProbeErrorKind::GrpcNotServing);
+                };
+                for (name, val) in decoded {
+                    if name == ":status" {
+                        http_status = Some(val);
+                    } else if name.eq_ignore_ascii_case("grpc-status") {
+                        grpc_status = Some(val);
+                    }
+                }
+                if end_stream {
+                    stream_ended = true;
+                }
+            }
+            // DATA
+            0x00 if stream_id == 1 => {
+                let Some(data) = strip_h2_padding(&payload, flags) else {
+                    return Err(ProbeErrorKind::GrpcNotServing);
+                };
+                if grpc_body.len().saturating_add(data.len()) <= 4096 {
+                    grpc_body.extend_from_slice(data);
+                }
+                if (flags & 0x01) != 0 {
+                    stream_ended = true;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if stream_ended
+        && http_status.as_deref() == Some("200")
+        && grpc_status.as_deref() == Some("0")
+        && verify_grpc_health_response_body(&grpc_body)
     {
-        return Err(ProbeErrorKind::GrpcNotServing);
-    }
-    let body = match tokio::time::timeout(timeout, resp.bytes()).await {
-        Ok(Ok(b)) => b,
-        _ => return Err(ProbeErrorKind::GrpcNotServing),
-    };
-    // Protobuf HealthCheckResponse { ServingStatus status = 1; } -> SERVING = 1 -> tag 0x08, val 0x01
-    if body.is_empty() || (body.len() >= 7 && body.get(5..7) == Some(&[0x08, 0x01])) {
         Ok(started.elapsed())
     } else {
         Err(ProbeErrorKind::GrpcNotServing)
-    }
-}
-
-async fn probe_raw_tcp_fallback(
-    inet: InetSocketAddr,
-    timeout: Duration,
-    started: Instant,
-) -> Result<Duration, ProbeErrorKind> {
-    let mut stream = match tokio::time::timeout(timeout, tokio::net::TcpStream::connect(inet)).await
-    {
-        Ok(Ok(s)) => s,
-        Ok(Err(_)) => return Err(ProbeErrorKind::ConnectFailed),
-        Err(_) => return Err(ProbeErrorKind::Timeout),
-    };
-    // Send HTTP/2 client connection preface and verify server responds with SETTINGS frame
-    if tokio::time::timeout(
-        timeout,
-        stream.write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"),
-    )
-    .await
-    .is_err()
-    {
-        return Err(ProbeErrorKind::ConnectFailed);
-    }
-    let mut hdr = [0_u8; 9];
-    match tokio::time::timeout(timeout, stream.read_exact(&mut hdr)).await {
-        Ok(Ok(_)) if hdr.get(3) == Some(&0x04) => Ok(started.elapsed()),
-        _ => Err(ProbeErrorKind::GrpcNotServing),
     }
 }
 
@@ -1385,6 +2022,7 @@ async fn probe_raw_tcp_fallback(
 pub struct ActiveHealthCheckService {
     registry: Arc<UpstreamRuntimeRegistry>,
     tick_interval: Duration,
+    next_due: std::sync::Mutex<BTreeMap<String, (Instant, Duration)>>,
 }
 
 impl ActiveHealthCheckService {
@@ -1393,14 +2031,50 @@ impl ActiveHealthCheckService {
     pub fn new(registry: Arc<UpstreamRuntimeRegistry>, tick_interval: Duration) -> Self {
         Self {
             registry,
-            tick_interval: tick_interval.max(Duration::from_millis(250)),
+            tick_interval: tick_interval.max(Duration::from_millis(50)),
+            next_due: std::sync::Mutex::new(BTreeMap::new()),
         }
     }
 
-    /// Runs a single sweep of active health checks across all pools with `health_check` enabled.
+    /// Runs a sweep of active health checks for pools whose per-upstream `health_check interval` is due.
     pub async fn run_sweep(&self, client: &reqwest::Client) {
         let pools = self.registry.list_pools();
-        for pool in pools {
+        let now = Instant::now();
+        let mut due_pools = Vec::new();
+
+        if let Ok(mut schedule) = self.next_due.lock() {
+            schedule.retain(|name, _| pools.iter().any(|p| p.name == *name));
+            for pool in pools {
+                let Some(ref hc) = pool.config.health_check else {
+                    schedule.remove(&pool.name);
+                    continue;
+                };
+                let interval = hc.interval.as_duration().max(Duration::from_millis(50));
+                let is_due = match schedule.get(&pool.name) {
+                    None => true,
+                    Some(&(due_at, prev_interval)) => {
+                        if prev_interval != interval {
+                            let last_run = due_at.checked_sub(prev_interval).unwrap_or(now);
+                            now >= last_run + interval
+                        } else {
+                            now >= due_at
+                        }
+                    }
+                };
+                if is_due {
+                    schedule.insert(pool.name.clone(), (now + interval, interval));
+                    due_pools.push(pool);
+                }
+            }
+        } else {
+            for pool in pools {
+                if pool.config.health_check.is_some() {
+                    due_pools.push(pool);
+                }
+            }
+        }
+
+        for pool in due_pools {
             if let Some(ref hc) = pool.config.health_check {
                 for peer in pool.all_peers() {
                     if peer.admin_state == ServerOverrideState::Down {
@@ -1424,7 +2098,8 @@ impl BackgroundService for ActiveHealthCheckService {
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
 
-        let mut ticker = tokio::time::interval(self.tick_interval);
+        let poll_step = self.tick_interval.min(Duration::from_millis(250));
+        let mut ticker = tokio::time::interval(poll_step);
         loop {
             tokio::select! {
                 _ = shutdown.changed() => {
@@ -1739,5 +2414,501 @@ impl BackgroundService for DnsDiscoveryService {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nginora_config::DurationSpec;
+    use tokio::net::TcpListener;
+
+    #[test]
+    fn dns_refresh_preserves_overlay_server_overrides_and_dynamic_servers() {
+        let mut cfg = UpstreamConfig {
+            name: "backend".to_owned(),
+            lb: LbAlgorithm::WeightedRoundRobin,
+            servers: vec![
+                UpstreamServerConfig {
+                    addr: "api.service.local:8080".to_owned(),
+                    weight: 1,
+                    resolve: true,
+                    ..UpstreamServerConfig::default()
+                },
+                UpstreamServerConfig {
+                    addr: "127.0.0.1:9001".to_owned(),
+                    weight: 2,
+                    ..UpstreamServerConfig::default()
+                },
+            ],
+            ..UpstreamConfig::default()
+        };
+
+        let mut overlay = RuntimeOverlay::default();
+        let mut up_ov = BTreeMap::new();
+        up_ov.insert(
+            "api.service.local:8080".to_owned(),
+            UpstreamServerOverride {
+                weight: Some(7),
+                state: ServerOverrideState::Drain,
+            },
+        );
+        up_ov.insert(
+            "10.2.0.5:8080".to_owned(),
+            UpstreamServerOverride {
+                weight: Some(9),
+                state: ServerOverrideState::Down,
+            },
+        );
+        overlay.server_overrides.insert("backend".to_owned(), up_ov);
+        overlay.dynamic_servers.insert(
+            "backend".to_owned(),
+            vec![DynamicUpstreamServer {
+                addr: "127.0.0.1:9002".to_owned(),
+                weight: 5,
+                backup: false,
+            }],
+        );
+
+        let registry = UpstreamRuntimeRegistry::new();
+        let (pools, _) = registry.reconcile(
+            &BTreeMap::from([("backend".to_owned(), cfg.clone())]),
+            None,
+            &overlay,
+            true,
+        );
+        let pool = pools.first().cloned();
+        assert!(pool.is_some());
+        if let Some(pool) = pool {
+            let mut resolved = BTreeMap::new();
+            resolved.insert(
+                ("api.service.local".to_owned(), 8080),
+                vec![
+                    InetSocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 2, 0, 4)), 8080),
+                    InetSocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 2, 0, 5)), 8080),
+                ],
+            );
+            pool.update_resolved_dns_peers(&resolved, 60);
+
+            let peers = pool.all_peers();
+            let p4 = peers.iter().find(|p| p.addr_str == "10.2.0.4:8080");
+            assert!(p4.is_some());
+            if let Some(p4) = p4 {
+                assert_eq!(p4.weight, 7);
+                assert_eq!(p4.admin_state, ServerOverrideState::Drain);
+            }
+            let p5 = peers.iter().find(|p| p.addr_str == "10.2.0.5:8080");
+            assert!(p5.is_some());
+            if let Some(p5) = p5 {
+                assert_eq!(p5.weight, 9);
+                assert_eq!(p5.admin_state, ServerOverrideState::Down);
+            }
+            assert!(
+                peers
+                    .iter()
+                    .any(|p| p.addr_str == "127.0.0.1:9002" && p.weight == 5)
+            );
+        }
+        cfg.name.clear();
+    }
+
+    #[test]
+    fn slow_start_passive_recovery_and_scaling_across_algorithms() {
+        let origin = Instant::now();
+        let srv_recover = UpstreamServerConfig {
+            addr: "127.0.0.1:8081".to_owned(),
+            weight: 10,
+            max_fails: 1,
+            fail_timeout: DurationSpec::from_millis(1000),
+            slow_start: Some(DurationSpec::from_millis(10_000)),
+            ..UpstreamServerConfig::default()
+        };
+        let srv_steady = UpstreamServerConfig {
+            addr: "127.0.0.1:8082".to_owned(),
+            weight: 10,
+            ..UpstreamServerConfig::default()
+        };
+
+        let peer_rec = PeerRuntime::from_config(&srv_recover, None, None, None, origin);
+        assert_eq!(peer_rec.effective_weight(), 10);
+        // Simulate passive circuit trip whose fail_timeout has already elapsed -> triggers slow_start!
+        peer_rec
+            .passive_unhealthy_until_ms
+            .store(1, Ordering::Release);
+        // Ensure monotonic_ms(origin) >= 1 so is_healthy() sees now >= 1
+        std::thread::sleep(Duration::from_millis(5));
+        assert!(peer_rec.is_healthy());
+        assert!(
+            peer_rec.effective_weight() < 10,
+            "recovering from passive fail_timeout must arm slow_start (got eff={})",
+            peer_rec.effective_weight()
+        );
+
+        // Verify WRR, IpHash, Hash, and single-Random all respect slow_start / weights
+        for lb in [
+            LbAlgorithm::WeightedRoundRobin,
+            LbAlgorithm::IpHash,
+            LbAlgorithm::Hash {
+                key: "$request_uri".to_owned(),
+                consistent: false,
+            },
+            LbAlgorithm::Random {
+                two: false,
+                least_conn: false,
+            },
+        ] {
+            let cfg = UpstreamConfig {
+                name: "test".to_owned(),
+                lb: lb.clone(),
+                servers: vec![srv_recover.clone(), srv_steady.clone()],
+                ..UpstreamConfig::default()
+            };
+            let pool = UpstreamPool::from_config(&cfg, &RuntimeOverlay::default(), false, origin);
+            let peers = pool.all_peers();
+            if let Some(p0) = peers.first() {
+                p0.recovered_at_ms
+                    .store(monotonic_ms(origin).max(1), Ordering::Release);
+                assert_eq!(p0.effective_weight(), 1);
+            }
+
+            let mut hits_recover = 0_usize;
+            let mut hits_steady = 0_usize;
+            for i in 0..110_u32 {
+                let ip = IpAddr::V4(Ipv4Addr::new(192, 0, (i / 250) as u8, (i % 250) as u8));
+                let key = format!("/item/{i}");
+                let sel = pool.select_peer(&PeerSelectInput {
+                    client_ip: Some(ip),
+                    hash_key: Some(key.as_bytes()),
+                    attempted_addrs: &[],
+                });
+                if let Some(guard) = sel {
+                    if guard.peer().addr_str == "127.0.0.1:8081" {
+                        hits_recover += 1;
+                    } else {
+                        hits_steady += 1;
+                    }
+                }
+            }
+            assert!(
+                hits_steady > hits_recover * 4,
+                "lb={lb:?}: expected steady (eff=10) to dominate recovering (eff=1), got steady={hits_steady} recover={hits_recover}"
+            );
+        }
+
+        // Single-random without slow_start must respect static server weights (9:1)
+        let rand_cfg = UpstreamConfig {
+            name: "rand".to_owned(),
+            lb: LbAlgorithm::Random {
+                two: false,
+                least_conn: false,
+            },
+            servers: vec![
+                UpstreamServerConfig {
+                    addr: "127.0.0.1:8091".to_owned(),
+                    weight: 9,
+                    ..UpstreamServerConfig::default()
+                },
+                UpstreamServerConfig {
+                    addr: "127.0.0.1:8092".to_owned(),
+                    weight: 1,
+                    ..UpstreamServerConfig::default()
+                },
+            ],
+            ..UpstreamConfig::default()
+        };
+        let rand_pool =
+            UpstreamPool::from_config(&rand_cfg, &RuntimeOverlay::default(), false, origin);
+        let mut heavy = 0_usize;
+        let mut light = 0_usize;
+        for _ in 0..500 {
+            if let Some(g) = rand_pool.select_peer(&PeerSelectInput {
+                client_ip: None,
+                hash_key: None,
+                attempted_addrs: &[],
+            }) {
+                if g.peer().addr_str == "127.0.0.1:8091" {
+                    heavy += 1;
+                } else {
+                    light += 1;
+                }
+            }
+        }
+        assert!(
+            heavy > light * 4,
+            "single random must respect weight 9:1 (got heavy={heavy}, light={light})"
+        );
+    }
+
+    fn encode_hpack_huffman_sample(bytes: &[u8]) -> Vec<u8> {
+        let mut bit_buf: u64 = 0;
+        let mut bit_count: u8 = 0;
+        let mut encoded = Vec::new();
+        for &b in bytes {
+            let code = u64::from(
+                HPACK_HUFFMAN_CODES
+                    .get(usize::from(b))
+                    .copied()
+                    .unwrap_or(0),
+            );
+            let len = HPACK_HUFFMAN_LENGTHS
+                .get(usize::from(b))
+                .copied()
+                .unwrap_or(8);
+            bit_buf = (bit_buf << len) | code;
+            bit_count += len;
+            while bit_count >= 8 {
+                bit_count -= 8;
+                encoded.push(((bit_buf >> bit_count) & 0xff) as u8);
+            }
+        }
+        if bit_count > 0 {
+            let pad = 8 - bit_count;
+            bit_buf = (bit_buf << pad) | ((1_u64 << pad) - 1);
+            encoded.push((bit_buf & 0xff) as u8);
+        }
+        let mut out = Vec::with_capacity(1 + encoded.len());
+        push_hpack_int(&mut out, 7, 0x80, encoded.len());
+        out.extend_from_slice(&encoded);
+        out
+    }
+
+    #[test]
+    fn decodes_hpack_huffman_strings() {
+        let mut block = Vec::new();
+        block.push(0x88); // :status: 200 (static 8)
+        block.push(0x00);
+        block.extend_from_slice(&encode_hpack_huffman_sample(b"grpc-status"));
+        block.extend_from_slice(&encode_hpack_huffman_sample(b"0"));
+
+        let mut dyn_tbl = Vec::new();
+        let decoded = decode_hpack_block(&block, &mut dyn_tbl);
+        assert_eq!(
+            decoded,
+            Some(vec![
+                (":status".to_owned(), "200".to_owned()),
+                ("grpc-status".to_owned(), "0".to_owned()),
+            ])
+        );
+    }
+
+    async fn spawn_mock_grpc_health_server(
+        serving_status: u8,
+        grpc_status: &'static str,
+    ) -> Result<InetSocketAddr, std::io::Error> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        tokio::spawn(async move {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            let mut preface = [0_u8; 24];
+            if stream.read_exact(&mut preface).await.is_err() {
+                return;
+            }
+            if preface.as_slice() != H2_PREFACE {
+                return;
+            }
+            // Send server SETTINGS
+            let mut srv_frames = Vec::new();
+            push_h2_frame(&mut srv_frames, 0x04, 0x00, 0, &[]);
+            let _ = stream.write_all(&srv_frames).await;
+
+            // Read client SETTINGS, HEADERS, DATA
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            let mut saw_headers = false;
+            let mut saw_end_stream = false;
+            for _ in 0..8 {
+                if saw_end_stream {
+                    break;
+                }
+                let Ok((ft, flags, sid, payload)) = read_h2_frame(&mut stream, deadline).await
+                else {
+                    return;
+                };
+                if ft == 0x01 && sid == 1 {
+                    let mut dt = Vec::new();
+                    if let Some(hdrs) = decode_hpack_block(&payload, &mut dt) {
+                        saw_headers = hdrs
+                            .iter()
+                            .any(|(k, v)| k == ":path" && v == "/grpc.health.v1.Health/Check")
+                            && hdrs
+                                .iter()
+                                .any(|(k, v)| k == "content-type" && v == "application/grpc");
+                    }
+                } else if ft == 0x00
+                    && sid == 1
+                    && (flags & 0x01) != 0
+                    && payload == [0, 0, 0, 0, 0]
+                {
+                    saw_end_stream = true;
+                }
+            }
+            if !saw_headers || !saw_end_stream {
+                return;
+            }
+
+            // Send response HEADERS (:status 200, content-type application/grpc), DATA, and trailing HEADERS (grpc-status)
+            let mut resp = Vec::new();
+            let mut hdr1 = vec![0x88]; // :status 200
+            push_hpack_int(&mut hdr1, 4, 0x00, 31); // content-type (static 31)
+            push_hpack_str(&mut hdr1, b"application/grpc");
+            push_h2_frame(&mut resp, 0x01, 0x04, 1, &hdr1);
+
+            let grpc_msg = [0_u8, 0, 0, 0, 2, 0x08, serving_status];
+            push_h2_frame(&mut resp, 0x00, 0x00, 1, &grpc_msg);
+
+            let mut trailers = vec![0x00];
+            trailers.extend_from_slice(&encode_hpack_huffman_sample(b"grpc-status"));
+            trailers.extend_from_slice(&encode_hpack_huffman_sample(grpc_status.as_bytes()));
+            push_h2_frame(&mut resp, 0x01, 0x05, 1, &trailers); // END_HEADERS | END_STREAM
+            let _ = stream.write_all(&resp).await;
+            let _ = stream.flush().await;
+            let _ = tokio::time::timeout(Duration::from_millis(50), async {
+                let mut drain = [0_u8; 64];
+                while let Ok(n) = stream.read(&mut drain).await {
+                    if n == 0 {
+                        break;
+                    }
+                }
+            })
+            .await;
+        });
+        Ok(addr)
+    }
+
+    #[tokio::test]
+    async fn grpc_health_probe_verifies_h2_rpc_and_serving_status() -> Result<(), std::io::Error> {
+        let ok_addr = spawn_mock_grpc_health_server(1, "0").await?;
+        let not_serving_addr = spawn_mock_grpc_health_server(2, "0").await?;
+        let bad_status_addr = spawn_mock_grpc_health_server(1, "14").await?;
+
+        let hc = HealthCheckConfig {
+            check_type: HealthCheckType::Grpc,
+            timeout: DurationSpec::from_secs(2),
+            ..HealthCheckConfig::default()
+        };
+        let client = reqwest::Client::new();
+        let origin = Instant::now();
+
+        let p_ok = PeerRuntime::from_config(
+            &UpstreamServerConfig {
+                addr: ok_addr.to_string(),
+                ..UpstreamServerConfig::default()
+            },
+            None,
+            None,
+            Some(ok_addr),
+            origin,
+        );
+        assert!(probe_peer_once(&p_ok, &hc, &client).await.is_ok());
+
+        let p_not_serving = PeerRuntime::from_config(
+            &UpstreamServerConfig {
+                addr: not_serving_addr.to_string(),
+                ..UpstreamServerConfig::default()
+            },
+            None,
+            None,
+            Some(not_serving_addr),
+            origin,
+        );
+        assert_eq!(
+            probe_peer_once(&p_not_serving, &hc, &client).await,
+            Err(ProbeErrorKind::GrpcNotServing)
+        );
+
+        let p_bad_status = PeerRuntime::from_config(
+            &UpstreamServerConfig {
+                addr: bad_status_addr.to_string(),
+                ..UpstreamServerConfig::default()
+            },
+            None,
+            None,
+            Some(bad_status_addr),
+            origin,
+        );
+        assert_eq!(
+            probe_peer_once(&p_bad_status, &hc, &client).await,
+            Err(ProbeErrorKind::GrpcNotServing)
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn active_health_check_service_honors_per_upstream_interval() -> Result<(), std::io::Error>
+    {
+        let l_fast = TcpListener::bind("127.0.0.1:0").await?;
+        let a_fast = l_fast.local_addr()?;
+        let l_slow = TcpListener::bind("127.0.0.1:0").await?;
+        let a_slow = l_slow.local_addr()?;
+
+        let fast_hits = Arc::new(AtomicU32::new(0));
+        let slow_hits = Arc::new(AtomicU32::new(0));
+        let fast_hits_srv = Arc::clone(&fast_hits);
+        let slow_hits_srv = Arc::clone(&slow_hits);
+
+        let h1 = tokio::spawn(async move {
+            while let Ok((_s, _)) = l_fast.accept().await {
+                fast_hits_srv.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+        let h2 = tokio::spawn(async move {
+            while let Ok((_s, _)) = l_slow.accept().await {
+                slow_hits_srv.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+
+        let registry = Arc::new(UpstreamRuntimeRegistry::new());
+        let mut map = BTreeMap::new();
+        map.insert(
+            "fast".to_owned(),
+            UpstreamConfig {
+                name: "fast".to_owned(),
+                servers: vec![UpstreamServerConfig {
+                    addr: a_fast.to_string(),
+                    ..UpstreamServerConfig::default()
+                }],
+                health_check: Some(HealthCheckConfig {
+                    interval: DurationSpec::from_millis(60),
+                    timeout: DurationSpec::from_millis(200),
+                    check_type: HealthCheckType::Tcp,
+                    ..HealthCheckConfig::default()
+                }),
+                ..UpstreamConfig::default()
+            },
+        );
+        map.insert(
+            "slow".to_owned(),
+            UpstreamConfig {
+                name: "slow".to_owned(),
+                servers: vec![UpstreamServerConfig {
+                    addr: a_slow.to_string(),
+                    ..UpstreamServerConfig::default()
+                }],
+                health_check: Some(HealthCheckConfig {
+                    interval: DurationSpec::from_secs(10),
+                    timeout: DurationSpec::from_millis(200),
+                    check_type: HealthCheckType::Tcp,
+                    ..HealthCheckConfig::default()
+                }),
+                ..UpstreamConfig::default()
+            },
+        );
+        registry.reconcile(&map, None, &RuntimeOverlay::default(), false);
+
+        let svc = ActiveHealthCheckService::new(Arc::clone(&registry), Duration::from_millis(50));
+        let client = reqwest::Client::new();
+        svc.run_sweep(&client).await;
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        svc.run_sweep(&client).await;
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        svc.run_sweep(&client).await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        assert_eq!(fast_hits.load(Ordering::Relaxed), 3);
+        assert_eq!(slow_hits.load(Ordering::Relaxed), 1);
+        h1.abort();
+        h2.abort();
+        Ok(())
     }
 }
