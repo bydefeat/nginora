@@ -1000,6 +1000,28 @@ async fn sec_005_055_ssrf_ipv4_mapped_ipv6_dynamic_uds_bounded_dns_and_mirror() 
         "IPv4-mapped IPv6 loopback MUST be blocked by 127.0.0.0/8"
     );
 
+    // Verify `default_upstream_deny_cidrs()` (`::ffff:0:0/96`) permits routable public IPv4
+    // (`93.184.216.34`) while blocking mapped `::ffff:93.184.216.34` AND specific mapped subnets (`> /96`)!
+    let default_denies = nginora_config::default_upstream_deny_cidrs();
+    assert!(
+        check_ssrf_cidrs("example.com", "93.184.216.34".parse()?, &default_denies).is_ok(),
+        "routable public IPv4 upstream MUST be allowed under default_upstream_deny_cidrs()"
+    );
+    assert!(
+        check_ssrf_cidrs(
+            "example.com",
+            "::ffff:93.184.216.34".parse()?,
+            &default_denies
+        )
+        .is_err(),
+        "literal ::ffff:* mapped IPv6 MUST remain blocked by ::ffff:0:0/96"
+    );
+    let mapped_subnet_104: Vec<IpNet> = vec!["::ffff:127.0.0.0/104".parse()?];
+    assert!(
+        check_ssrf_cidrs("loop4", "127.0.0.5".parse()?, &mapped_subnet_104).is_err(),
+        "::ffff:127.0.0.0/104 (> /96) MUST project to 127.0.0.0/8 and block 127.0.0.5"
+    );
+
     // 4b. Bounded `AsyncDnsResolver` cache (`<= MAX_DNS_CACHE_ENTRIES = 4_096`)
     let dns = AsyncDnsResolver::from_config(None);
     let sample_ip: IpAddr = "93.184.216.34".parse()?;

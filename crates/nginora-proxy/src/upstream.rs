@@ -1648,7 +1648,7 @@ fn canonicalize_ssrf_net(net: IpNet) -> IpNet {
     match net {
         IpNet::V4(_) => net.trunc(),
         IpNet::V6(v6net) => {
-            if v6net.prefix_len() >= 96
+            if v6net.prefix_len() > 96
                 && let Some(v4) = v6net.addr().to_ipv4_mapped()
                 && let Ok(v4net) = ipnet::Ipv4Net::new(v4, v6net.prefix_len().saturating_sub(96))
             {
