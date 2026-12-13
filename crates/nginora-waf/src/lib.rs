@@ -17,7 +17,10 @@ pub mod challenge;
 pub mod crs;
 pub mod engine;
 pub mod ip_acl;
+pub mod mime;
+pub mod mmdb;
 pub mod rate_limit;
+pub mod redis;
 pub mod tls_fingerprint;
 
 pub use nginora_config::{
@@ -33,16 +36,18 @@ pub use challenge::{
     parse_verify_form_body, solve_pow,
 };
 pub use crs::{
-    BodyGateDecision, CrsEvaluation, CrsRuleSet, CrsSeverity, CustomRuleSpec,
-    MAX_DECOMPRESSION_RATIO, MAX_INSPECT_BODY_LIMIT_BYTES, RequestInspectionInput, RuleCategory,
-    RuleMatch, RuleTargets, decode_json_escapes, decompress_bounded, decompress_bounded_stream,
+    BodyGateDecision, CrsEvaluation, CrsRuleSet, CrsSeverity, CustomRuleSpec, CustomRulesetFormat,
+    LoadedCustomRuleset, MAX_DECOMPRESSION_RATIO, MAX_INSPECT_BODY_LIMIT_BYTES,
+    RequestInspectionInput, ResponseInspectionInput, RuleCategory, RuleMatch, RuleTargets,
+    decode_json_escapes, decompress_bounded, decompress_bounded_stream, extract_regex_anchors,
     inspect_body_gate, inspect_body_gate_with_te, is_supported_content_encoding,
-    join_cookie_headers, normalize_payload, validate_decompressed_body,
+    join_cookie_headers, load_custom_ruleset_file, normalize_payload, parse_custom_ruleset,
+    parse_modsec_secrules, validate_decompressed_body,
 };
 pub use engine::{
-    CompiledLimitExcept, CompiledServerWaf, ScopedWafPolicy, Stage1Input, Stage1Outcome,
-    Stage1Reject, Stage2Input, Stage2Outcome, WafEngine, WafStatsCounters, WafStatusReport,
-    merge_inherited_waf_config,
+    CompiledLimitExcept, CompiledServerWaf, ResponseWafOutcome, ScopedWafPolicy, Stage1Input,
+    Stage1Outcome, Stage1Reject, Stage2Input, Stage2Outcome, WafEngine, WafStatsCounters,
+    WafStatusReport, merge_inherited_waf_config,
 };
 pub use ip_acl::{
     AccessControlList, AccessDecision, ActiveBanInfo, AsnAcl, AsnDecision, AsnGeoMetadata,
@@ -50,11 +55,22 @@ pub use ip_acl::{
     canonical_ip, canonical_net, canonical_rate_limit_ip_key, current_unix_secs,
     normalize_rate_limit_key, parse_ip_or_cidr,
 };
+pub use mime::{
+    BodyMimeKind, BodyToken, BodyTokenKind, MAX_EXTRACTED_TOKENS, MAX_JSON_RECURSION_DEPTH,
+    MAX_MULTIPART_PARTS, MAX_XML_RECURSION_DEPTH, ParsedBodyTokens, classify_body_mime,
+    extract_body_tokens, parse_form_urlencoded_tokens, parse_json_tokens, parse_multipart_tokens,
+    parse_xml_tokens,
+};
+pub use mmdb::{
+    MmdbLookupResult, MmdbMetadata, MmdbReader, SyntheticMmdbEntry, encode_synthetic_mmdb,
+};
 pub use rate_limit::{
     BoxRateLimitFuture, ConnGuard, ConnLimitZoneRegistry, ConnLimiter, DistributedRateLimitClient,
-    FloodDecision, FloodDetectorConfig, FloodGuard, GcraDecision, GcraTable, REDIS_GCRA_LUA_SCRIPT,
-    RateLimitZoneRegistry, VolumetricFloodDetector, format_distributed_rate_limit_key,
+    FloodDecision, FloodDetectorConfig, FloodGuard, GCRA_REDIS_LUA_SCRIPT, GcraDecision, GcraTable,
+    REDIS_GCRA_LUA_SCRIPT, RateLimitZoneRegistry, VolumetricFloodDetector,
+    format_distributed_rate_limit_key,
 };
+pub use redis::{RedisEndpoint, RedisRateLimitClient, RespValue, encode_resp_command, sha1_hex};
 pub use tls_fingerprint::{
     ClientHello, ClientHelloScan, ClientHelloScanRef, TlsFingerprint, parse_client_hello,
     scan_client_hello, scan_client_hello_cow,
