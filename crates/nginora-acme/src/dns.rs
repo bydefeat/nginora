@@ -6,7 +6,7 @@
 //! (`NGN-SEC-062`: strict RFC 1123 DNS labels, base64url TXT validation, `[A-Za-z0-9_-]+`
 //! provider IDs, and XML escaping).
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::future::Future;
 use std::net::IpAddr;
@@ -15,10 +15,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
+use hmac::{Hmac, Mac};
 use nginora_config::{SecretString, default_upstream_deny_cidrs};
 use serde::{Deserialize, Serialize};
+use sha2::Sha256;
+use time::{OffsetDateTime, UtcOffset};
 
 use crate::challenge::normalize_sni_domain;
+use crate::client::sha256_pure;
 use crate::error::AcmeError;
 
 /// Boxed `Send` future alias used by dyn-compatible async traits in `nginora-acme`.
@@ -353,11 +357,26 @@ pub struct DnsHttpRequest {
 
 impl fmt::Debug for DnsHttpRequest {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let redacted_headers: Vec<(&str, &str)> = self
+            .headers
+            .iter()
+            .map(|(k, v)| {
+                let lower = k.to_ascii_lowercase();
+                if lower == "authorization"
+                    || lower == "x-amz-security-token"
+                    || lower == "x-api-key"
+                {
+                    (k.as_str(), "[REDACTED]")
+                } else {
+                    (k.as_str(), v.as_str())
+                }
+            })
+            .collect();
         f.debug_struct("DnsHttpRequest")
             .field("method", &self.method)
             .field("url", &self.url)
             .field("bearer_token", &self.bearer_token)
-            .field("headers", &self.headers)
+            .field("headers", &redacted_headers)
             .field("has_body", &self.body.is_some())
             .field("follow_redirects", &self.follow_redirects)
             .finish()
@@ -450,6 +469,24 @@ impl fmt::Debug for WebhookDnsProvider {
 }
 
 impl WebhookDnsProvider {
+    /// Validated constructor resolving `webhook_url` from an explicit argument or the
+    /// `NGINORA_ACME_WEBHOOK_URL` environment variable, with optional `bearer_token`.
+    pub fn try_from_config(
+        webhook_url: Option<&str>,
+        bearer_token: Option<SecretString>,
+        propagation_wait: Duration,
+        transport: Arc<dyn DnsHttpTransport>,
+    ) -> Result<Self, AcmeError> {
+        let resolved_url = resolve_non_empty_param_or_env(
+            webhook_url,
+            "NGINORA_ACME_WEBHOOK_URL",
+            "webhook",
+            "webhook_url",
+        )?;
+        let normalized_token = bearer_token.filter(|tok| !tok.expose().trim().is_empty());
+        Self::try_new(resolved_url, normalized_token, propagation_wait, transport)
+    }
+
     /// Validated constructor enforcing `https://`, SSRF host policy, and redirect-disabled transport (`NGN-SEC-040`).
     pub fn try_new(
         endpoint_url: impl Into<String>,
@@ -593,6 +630,23 @@ struct CloudflareRecordResult {
 }
 
 impl CloudflareDnsProvider {
+    /// Validated constructor resolving `zone_id` from an explicit argument or the
+    /// `NGINORA_ACME_CLOUDFLARE_ZONE_ID` environment variable.
+    pub fn try_from_config(
+        zone_id: Option<&str>,
+        api_token: SecretString,
+        propagation_wait: Duration,
+        transport: Arc<dyn DnsHttpTransport>,
+    ) -> Result<Self, AcmeError> {
+        let resolved_zone = resolve_non_empty_param_or_env(
+            zone_id,
+            "NGINORA_ACME_CLOUDFLARE_ZONE_ID",
+            "cloudflare",
+            "zone_id",
+        )?;
+        Self::try_new(resolved_zone, api_token, propagation_wait, transport)
+    }
+
     /// Validated constructor checking `zone_id` (`[A-Za-z0-9_-]+`) and redirect-disabled HTTPS transport (`NGN-SEC-040`, `NGN-SEC-062`).
     pub fn try_new(
         zone_id: impl Into<String>,
@@ -755,13 +809,715 @@ impl Dns01Provider for CloudflareDnsProvider {
 }
 
 // ============================================================================
-// 3. AWS Route53 ChangeResourceRecordSets DNS-01 Provider
+// 3. AWS Route53 ChangeResourceRecordSets DNS-01 Provider (SigV4)
 // ============================================================================
 
-/// Built-in AWS Route53 DNS-01 provider (`route53`).
+/// Default AWS region for global Route53 API requests.
+const DEFAULT_ROUTE53_REGION: &str = "us-east-1";
+
+/// AWS SigV4 service name for Route53.
+const ROUTE53_SERVICE_NAME: &str = "route53";
+
+/// Parsed AWS SigV4 credentials (`ACCESS_KEY_ID:SECRET_ACCESS_KEY[:SESSION_TOKEN]`).
+#[derive(Clone, PartialEq, Eq)]
+pub struct AwsSigV4Credentials {
+    /// AWS Access Key ID (e.g. `AKIA...`).
+    pub access_key_id: String,
+    /// AWS Secret Access Key (redacted in `Debug` output).
+    pub secret_access_key: SecretString,
+    /// Optional STS temporary session token (`x-amz-security-token`, redacted).
+    pub session_token: Option<SecretString>,
+}
+
+impl fmt::Debug for AwsSigV4Credentials {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AwsSigV4Credentials")
+            .field("access_key_id", &self.access_key_id)
+            .field("secret_access_key", &self.secret_access_key)
+            .field("session_token", &self.session_token)
+            .finish()
+    }
+}
+
+impl AwsSigV4Credentials {
+    /// Parses `ACCESS_KEY_ID:SECRET_ACCESS_KEY[:SESSION_TOKEN]` from a `dns_token` secret.
+    ///
+    /// Returns `Ok(None)` when `token` is empty/whitespace or does not contain `:` (caller may
+    /// check environment variables or legacy token handling). Returns `Err` if `:` is present
+    /// with malformed/empty key components.
+    pub fn parse_from_token(token: &SecretString) -> Result<Option<Self>, AcmeError> {
+        let raw = token.expose().trim();
+        if raw.is_empty() || !raw.contains(':') {
+            return Ok(None);
+        }
+        let parts: Vec<&str> = raw.split(':').collect();
+        if parts.len() < 2 || parts.len() > 3 {
+            return Err(AcmeError::DnsProvider {
+                provider: "route53".to_owned(),
+                message: "invalid Route53 SigV4 credential format; expected `ACCESS_KEY_ID:SECRET_ACCESS_KEY[:SESSION_TOKEN]`".to_owned(),
+            });
+        }
+        let access_key_id = parts.first().copied().unwrap_or("").trim();
+        let secret_access_key = parts.get(1).copied().unwrap_or("").trim();
+        if access_key_id.is_empty() || secret_access_key.is_empty() {
+            return Err(AcmeError::DnsProvider {
+                provider: "route53".to_owned(),
+                message: "Route53 SigV4 `ACCESS_KEY_ID` and `SECRET_ACCESS_KEY` must not be empty"
+                    .to_owned(),
+            });
+        }
+        if access_key_id
+            .bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+        {
+            return Err(AcmeError::DnsProvider {
+                provider: "route53".to_owned(),
+                message:
+                    "Route53 SigV4 `ACCESS_KEY_ID` contains invalid whitespace or control bytes"
+                        .to_owned(),
+            });
+        }
+        let session_token = parts
+            .get(2)
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(SecretString::new);
+
+        Ok(Some(Self {
+            access_key_id: access_key_id.to_owned(),
+            secret_access_key: SecretString::new(secret_access_key),
+            session_token,
+        }))
+    }
+
+    /// Loads AWS credentials from `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, and optional
+    /// `AWS_SESSION_TOKEN` environment variables.
+    pub fn from_env() -> Result<Option<Self>, AcmeError> {
+        Self::from_env_with(|key| std::env::var(key).ok())
+    }
+
+    /// Loads AWS credentials using a custom environment-lookup function (for deterministic tests).
+    pub fn from_env_with<F>(mut get_env: F) -> Result<Option<Self>, AcmeError>
+    where
+        F: FnMut(&str) -> Option<String>,
+    {
+        let key_id = get_env("AWS_ACCESS_KEY_ID")
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty());
+        let secret = get_env("AWS_SECRET_ACCESS_KEY")
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty());
+        match (key_id, secret) {
+            (Some(ak), Some(sk)) => {
+                let session = get_env("AWS_SESSION_TOKEN")
+                    .map(|v| v.trim().to_owned())
+                    .filter(|v| !v.is_empty())
+                    .map(SecretString::new);
+                Ok(Some(Self {
+                    access_key_id: ak,
+                    secret_access_key: SecretString::new(sk),
+                    session_token: session,
+                }))
+            }
+            (None, None) => Ok(None),
+            _ => Err(AcmeError::DnsProvider {
+                provider: "route53".to_owned(),
+                message: "both `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` must be set"
+                    .to_owned(),
+            }),
+        }
+    }
+}
+
+/// Output of AWS Signature Version 4 (`AWS4-HMAC-SHA256`) request signing.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SignedSigV4Headers {
+    /// AWS SigV4 canonical request string.
+    pub canonical_request: String,
+    /// AWS SigV4 string-to-sign.
+    pub string_to_sign: String,
+    /// Lowercase hex SHA-256 digest of the request body.
+    pub payload_sha256_hex: String,
+    /// ISO 8601 basic UTC timestamp (`YYYYMMDDTHHMMSSZ`).
+    pub amz_date: String,
+    /// Semicolon-separated sorted lowercase signed header names.
+    pub signed_headers: String,
+    /// Hex-encoded 64-char HMAC-SHA256 signature.
+    pub signature: String,
+    /// Complete `Authorization` header value (`AWS4-HMAC-SHA256 ...`).
+    pub authorization: String,
+    /// Outbound HTTP headers (`x-amz-date`, `x-amz-content-sha256`, optional
+    /// `x-amz-security-token`, and `Authorization`).
+    pub headers: Vec<(String, String)>,
+}
+
+impl fmt::Debug for SignedSigV4Headers {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let safe_headers: Vec<(&str, &str)> = self
+            .headers
+            .iter()
+            .map(|(k, v)| {
+                if k.eq_ignore_ascii_case("x-amz-security-token")
+                    || k.eq_ignore_ascii_case("authorization")
+                {
+                    (k.as_str(), "[REDACTED]")
+                } else {
+                    (k.as_str(), v.as_str())
+                }
+            })
+            .collect();
+        f.debug_struct("SignedSigV4Headers")
+            .field("amz_date", &self.amz_date)
+            .field("signed_headers", &self.signed_headers)
+            .field("payload_sha256_hex", &self.payload_sha256_hex)
+            .field("headers", &safe_headers)
+            .finish()
+    }
+}
+
+/// Formats a UTC timestamp in AWS SigV4 `x-amz-date` basic ISO 8601 format (`YYYYMMDDTHHMMSSZ`).
+#[must_use]
+pub fn format_aws_amz_date(dt: OffsetDateTime) -> String {
+    let utc = dt.to_offset(UtcOffset::UTC);
+    format!(
+        "{:04}{:02}{:02}T{:02}{:02}{:02}Z",
+        utc.year(),
+        u8::from(utc.month()),
+        utc.day(),
+        utc.hour(),
+        utc.minute(),
+        utc.second()
+    )
+}
+
+/// AWS SigV4 scope and timestamp parameters for [`sign_aws_sigv4_request`].
+#[derive(Debug, Clone, Copy)]
+pub struct AwsSigV4SigningParams<'a> {
+    /// AWS region (`"us-east-1"` for global Route53).
+    pub region: &'a str,
+    /// AWS service name (`"route53"`).
+    pub service: &'a str,
+    /// UTC timestamp in basic ISO 8601 format (`YYYYMMDDTHHMMSSZ`).
+    pub amz_date: &'a str,
+    /// Whether to include and sign `x-amz-content-sha256` (`true` for Route53).
+    pub include_content_sha256: bool,
+}
+
+/// Signs an HTTP request using AWS Signature Version 4 (`AWS4-HMAC-SHA256`).
+///
+/// Includes `host`, `x-amz-date`, `x-amz-content-sha256` (when `params.include_content_sha256` is
+/// `true`), optional `x-amz-security-token`, and any `extra_headers` in the canonical request.
+pub fn sign_aws_sigv4_request(
+    method: &str,
+    url: &str,
+    extra_headers: &[(&str, &str)],
+    payload: &[u8],
+    creds: &AwsSigV4Credentials,
+    params: AwsSigV4SigningParams<'_>,
+) -> Result<SignedSigV4Headers, AcmeError> {
+    let AwsSigV4SigningParams {
+        region,
+        service,
+        amz_date,
+        include_content_sha256,
+    } = params;
+    if amz_date.len() != 16 || amz_date.as_bytes().get(8) != Some(&b'T') || !amz_date.ends_with('Z')
+    {
+        return Err(AcmeError::DnsProvider {
+            provider: "route53".to_owned(),
+            message: format!("invalid AWS `x-amz-date` timestamp `{amz_date}`"),
+        });
+    }
+    let date_stamp = amz_date.get(..8).ok_or_else(|| AcmeError::DnsProvider {
+        provider: "route53".to_owned(),
+        message: "truncated AWS `x-amz-date`".to_owned(),
+    })?;
+    if !date_stamp.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(AcmeError::DnsProvider {
+            provider: "route53".to_owned(),
+            message: format!("invalid date component in `x-amz-date`: `{amz_date}`"),
+        });
+    }
+
+    let (host, raw_path, raw_query) = parse_sigv4_url_parts(url)?;
+    let canonical_uri = canonicalize_sigv4_uri(raw_path);
+    let canonical_query = canonicalize_sigv4_query(raw_query)?;
+    let payload_sha256_hex = hex::encode(sha256_pure(payload));
+
+    let mut header_map: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    header_map
+        .entry("host".to_owned())
+        .or_default()
+        .push(host.to_ascii_lowercase());
+    header_map
+        .entry("x-amz-date".to_owned())
+        .or_default()
+        .push(amz_date.to_owned());
+    if include_content_sha256 {
+        header_map
+            .entry("x-amz-content-sha256".to_owned())
+            .or_default()
+            .push(payload_sha256_hex.clone());
+    }
+    if let Some(token) = &creds.session_token {
+        header_map
+            .entry("x-amz-security-token".to_owned())
+            .or_default()
+            .push(normalize_sigv4_header_value(token.expose()));
+    }
+    for &(raw_name, raw_val) in extra_headers {
+        let name = raw_name.trim().to_ascii_lowercase();
+        if name.is_empty()
+            || name == "authorization"
+            || name == "host"
+            || name == "x-amz-date"
+            || name == "x-amz-content-sha256"
+            || name == "x-amz-security-token"
+        {
+            continue;
+        }
+        header_map
+            .entry(name)
+            .or_default()
+            .push(normalize_sigv4_header_value(raw_val));
+    }
+
+    let mut canonical_headers = String::new();
+    let mut signed_header_names = Vec::with_capacity(header_map.len());
+    for (name, vals) in &header_map {
+        canonical_headers.push_str(name);
+        canonical_headers.push(':');
+        canonical_headers.push_str(&vals.join(","));
+        canonical_headers.push('\n');
+        signed_header_names.push(name.as_str());
+    }
+    let signed_headers = signed_header_names.join(";");
+
+    let method_upper = method.trim().to_ascii_uppercase();
+    let canonical_request = format!(
+        "{method_upper}\n{canonical_uri}\n{canonical_query}\n{canonical_headers}\n{signed_headers}\n{payload_sha256_hex}"
+    );
+    let hashed_canonical_request = hex::encode(sha256_pure(canonical_request.as_bytes()));
+    let credential_scope = format!("{date_stamp}/{region}/{service}/aws4_request");
+    let string_to_sign =
+        format!("AWS4-HMAC-SHA256\n{amz_date}\n{credential_scope}\n{hashed_canonical_request}");
+
+    let k_secret = format!("AWS4{}", creds.secret_access_key.expose());
+    let k_date = hmac_sha256_raw(k_secret.as_bytes(), date_stamp.as_bytes())?;
+    let k_region = hmac_sha256_raw(&k_date, region.as_bytes())?;
+    let k_service = hmac_sha256_raw(&k_region, service.as_bytes())?;
+    let k_signing = hmac_sha256_raw(&k_service, b"aws4_request")?;
+    let sig_bytes = hmac_sha256_raw(&k_signing, string_to_sign.as_bytes())?;
+    let signature = hex::encode(sig_bytes);
+
+    let authorization = format!(
+        "AWS4-HMAC-SHA256 Credential={}/{}, SignedHeaders={}, Signature={}",
+        creds.access_key_id, credential_scope, signed_headers, signature
+    );
+
+    let mut headers = Vec::with_capacity(4);
+    headers.push(("x-amz-date".to_owned(), amz_date.to_owned()));
+    if include_content_sha256 {
+        headers.push((
+            "x-amz-content-sha256".to_owned(),
+            payload_sha256_hex.clone(),
+        ));
+    }
+    if let Some(token) = &creds.session_token {
+        headers.push(("x-amz-security-token".to_owned(), token.expose().to_owned()));
+    }
+    headers.push(("Authorization".to_owned(), authorization.clone()));
+
+    Ok(SignedSigV4Headers {
+        canonical_request,
+        string_to_sign,
+        payload_sha256_hex,
+        amz_date: amz_date.to_owned(),
+        signed_headers,
+        signature,
+        authorization,
+        headers,
+    })
+}
+
+fn hmac_sha256_raw(key: &[u8], data: &[u8]) -> Result<[u8; 32], AcmeError> {
+    let mut mac = Hmac::<Sha256>::new_from_slice(key).map_err(|err| AcmeError::DnsProvider {
+        provider: "route53".to_owned(),
+        message: format!("HMAC-SHA256 key initialization failed: {err}"),
+    })?;
+    mac.update(data);
+    Ok(mac.finalize().into_bytes().into())
+}
+
+fn parse_sigv4_url_parts(url: &str) -> Result<(&str, &str, &str), AcmeError> {
+    let after_scheme = if let Some((_, rest)) = url.split_once("://") {
+        rest
+    } else {
+        return Err(AcmeError::DnsProvider {
+            provider: "route53".to_owned(),
+            message: "Route53 URL must include scheme (`https://`)".to_owned(),
+        });
+    };
+    let without_frag = after_scheme
+        .split_once('#')
+        .map_or(after_scheme, |(base, _)| base);
+    let (authority, path_and_query) = match without_frag.find(['/', '?']) {
+        Some(idx) => (
+            without_frag.get(..idx).unwrap_or(""),
+            without_frag.get(idx..).unwrap_or(""),
+        ),
+        None => (without_frag, ""),
+    };
+    if authority.is_empty() {
+        return Err(AcmeError::DnsProvider {
+            provider: "route53".to_owned(),
+            message: "Route53 URL is missing host authority".to_owned(),
+        });
+    }
+    let (raw_path, raw_query) = match path_and_query.split_once('?') {
+        Some((p, q)) => (p, q),
+        None => (path_and_query, ""),
+    };
+    Ok((authority, raw_path, raw_query))
+}
+
+fn canonicalize_sigv4_uri(raw_path: &str) -> String {
+    if raw_path.is_empty() || raw_path == "/" {
+        return "/".to_owned();
+    }
+    let has_trailing_slash = raw_path.ends_with('/');
+    let mut segments: Vec<&str> = Vec::new();
+    for seg in raw_path.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                let _ = segments.pop();
+            }
+            other => segments.push(other),
+        }
+    }
+    if segments.is_empty() {
+        return "/".to_owned();
+    }
+    let mut out = String::with_capacity(raw_path.len() + 8);
+    for seg in segments {
+        out.push('/');
+        // Decode existing %XX first if any so we don't double-encode valid unreserved characters.
+        let decoded = percent_decode_bytes(seg);
+        aws_uri_encode_bytes(&decoded, &mut out);
+    }
+    if has_trailing_slash {
+        out.push('/');
+    }
+    out
+}
+
+fn canonicalize_sigv4_query(raw_query: &str) -> Result<String, AcmeError> {
+    if raw_query.is_empty() {
+        return Ok(String::new());
+    }
+    let mut pairs: Vec<(String, String)> = Vec::new();
+    for part in raw_query.split('&') {
+        if part.is_empty() {
+            continue;
+        }
+        let (raw_k, raw_v) = match part.split_once('=') {
+            Some((k, v)) => (k, v),
+            None => (part, ""),
+        };
+        let mut enc_k = String::with_capacity(raw_k.len());
+        aws_uri_encode_bytes(&percent_decode_bytes(raw_k), &mut enc_k);
+        let mut enc_v = String::with_capacity(raw_v.len());
+        aws_uri_encode_bytes(&percent_decode_bytes(raw_v), &mut enc_v);
+        pairs.push((enc_k, enc_v));
+    }
+    pairs.sort();
+    let encoded: Vec<String> = pairs.into_iter().map(|(k, v)| format!("{k}={v}")).collect();
+    Ok(encoded.join("&"))
+}
+
+fn percent_decode_bytes(input: &str) -> Vec<u8> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let cur = bytes.get(i).copied().unwrap_or(0);
+        if cur == b'%'
+            && let (Some(&h1), Some(&h2)) = (bytes.get(i + 1), bytes.get(i + 2))
+            && let (Some(n1), Some(n2)) = (hex_nibble(h1), hex_nibble(h2))
+        {
+            out.push((n1 << 4) | n2);
+            i += 3;
+            continue;
+        }
+        out.push(cur);
+        i += 1;
+    }
+    out
+}
+
+const fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn aws_uri_encode_bytes(bytes: &[u8], out: &mut String) {
+    const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
+    for &b in bytes {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(char::from(b));
+        } else {
+            out.push('%');
+            let hi = usize::from(b >> 4);
+            let lo = usize::from(b & 0x0F);
+            out.push(char::from(HEX_UPPER.get(hi).copied().unwrap_or(b'0')));
+            out.push(char::from(HEX_UPPER.get(lo).copied().unwrap_or(b'0')));
+        }
+    }
+}
+
+fn normalize_sigv4_header_value(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let mut out = String::with_capacity(trimmed.len());
+    let mut in_quotes = false;
+    let mut pending_space = false;
+    let mut prev_escape = false;
+    for ch in trimmed.chars() {
+        if ch == '"' && !prev_escape {
+            if pending_space {
+                out.push(' ');
+                pending_space = false;
+            }
+            in_quotes = !in_quotes;
+            out.push(ch);
+            prev_escape = false;
+            continue;
+        }
+        prev_escape = in_quotes && ch == '\\' && !prev_escape;
+        if !in_quotes && ch.is_ascii_whitespace() {
+            pending_space = true;
+        } else {
+            if pending_space {
+                out.push(' ');
+                pending_space = false;
+            }
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn resolve_non_empty_param_or_env(
+    explicit: Option<&str>,
+    env_var: &str,
+    provider: &str,
+    field_name: &str,
+) -> Result<String, AcmeError> {
+    resolve_non_empty_param_or_env_with(explicit, env_var, provider, field_name, |k| {
+        std::env::var(k).ok()
+    })
+}
+
+fn resolve_non_empty_param_or_env_with<F>(
+    explicit: Option<&str>,
+    env_var: &str,
+    provider: &str,
+    field_name: &str,
+    mut get_env: F,
+) -> Result<String, AcmeError>
+where
+    F: FnMut(&str) -> Option<String>,
+{
+    if let Some(val) = explicit {
+        let trimmed = val.trim();
+        if !trimmed.is_empty() {
+            return Ok(trimmed.to_owned());
+        }
+    }
+    if let Some(env_val) = get_env(env_var) {
+        let trimmed = env_val.trim();
+        if !trimmed.is_empty() {
+            return Ok(trimmed.to_owned());
+        }
+    }
+    Err(AcmeError::Config(format!(
+        "DNS-01 provider `{provider}` requires `{field_name}` or `{env_var}` environment variable"
+    )))
+}
+
+/// Optional explicit configuration overrides for constructing built-in [`Dns01Provider`]s
+/// (`cloudflare`, `route53`, `webhook`) without relying solely on environment variables.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Dns01ProviderConfig {
+    /// Explicit DNS zone ID (`cloudflare` / `route53`); falls back to `AcmeConfig.dns_zone_id`,
+    /// then `NGINORA_ACME_CLOUDFLARE_ZONE_ID` or `NGINORA_ACME_ROUTE53_ZONE_ID`.
+    pub zone_id: Option<String>,
+    /// Explicit webhook endpoint URL (`webhook`); falls back to `AcmeConfig.dns_webhook_url`,
+    /// then `NGINORA_ACME_WEBHOOK_URL`.
+    pub webhook_url: Option<String>,
+    /// Propagation wait duration after presenting a TXT record (defaults to `5s`).
+    pub propagation_wait: Option<Duration>,
+}
+
+impl Dns01ProviderConfig {
+    /// Extracts `dns_zone_id` and `dns_webhook_url` from an [`nginora_config::AcmeConfig`].
+    #[must_use]
+    pub fn from_acme_config(config: &nginora_config::AcmeConfig) -> Self {
+        Self {
+            zone_id: config.dns_zone_id.clone(),
+            webhook_url: config.dns_webhook_url.clone(),
+            propagation_wait: None,
+        }
+    }
+
+    /// Returns a merged [`Dns01ProviderConfig`] preferring non-empty overrides in `self` and
+    /// falling back to `config.dns_zone_id` / `config.dns_webhook_url`.
+    #[must_use]
+    pub fn with_acme_config_fallback(&self, config: &nginora_config::AcmeConfig) -> Self {
+        let zone_id = self
+            .zone_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .or_else(|| config.dns_zone_id.clone());
+        let webhook_url = self
+            .webhook_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .or_else(|| config.dns_webhook_url.clone());
+        Self {
+            zone_id,
+            webhook_url,
+            propagation_wait: self.propagation_wait,
+        }
+    }
+}
+
+/// Builds a built-in [`Dns01Provider`] (`cloudflare`, `route53`, or `webhook`) from explicit
+/// configuration and `dns_token`, falling back to environment variables where omitted.
+pub fn build_dns01_provider(
+    provider_name: &str,
+    dns_token: Option<&SecretString>,
+    provider_config: &Dns01ProviderConfig,
+    transport: Arc<dyn DnsHttpTransport>,
+) -> Result<Arc<dyn Dns01Provider>, AcmeError> {
+    build_dns01_provider_with_env(
+        provider_name,
+        dns_token,
+        provider_config,
+        transport,
+        |key| std::env::var(key).ok(),
+    )
+}
+
+/// Builds a built-in [`Dns01Provider`] using a custom environment-lookup function (useful for
+/// deterministic unit tests without mutating process-wide environment variables).
+pub fn build_dns01_provider_with_env<F>(
+    provider_name: &str,
+    dns_token: Option<&SecretString>,
+    provider_config: &Dns01ProviderConfig,
+    transport: Arc<dyn DnsHttpTransport>,
+    mut get_env: F,
+) -> Result<Arc<dyn Dns01Provider>, AcmeError>
+where
+    F: FnMut(&str) -> Option<String>,
+{
+    let wait = provider_config
+        .propagation_wait
+        .unwrap_or_else(|| Duration::from_secs(5));
+    match provider_name.trim().to_ascii_lowercase().as_str() {
+        "cloudflare" => {
+            let token = dns_token
+                .filter(|t| !t.expose().trim().is_empty())
+                .cloned()
+                .ok_or_else(|| {
+                    AcmeError::Config(
+                        "DNS-01 provider `cloudflare` requires `dns_token`".to_owned(),
+                    )
+                })?;
+            let zone_id = resolve_non_empty_param_or_env_with(
+                provider_config.zone_id.as_deref(),
+                "NGINORA_ACME_CLOUDFLARE_ZONE_ID",
+                "cloudflare",
+                "zone_id",
+                get_env,
+            )?;
+            let provider = CloudflareDnsProvider::try_new(zone_id, token, wait, transport)?;
+            Ok(Arc::new(provider))
+        }
+        "route53" => {
+            let zone_id = resolve_non_empty_param_or_env_with(
+                provider_config.zone_id.as_deref(),
+                "NGINORA_ACME_ROUTE53_ZONE_ID",
+                "route53",
+                "zone_id",
+                &mut get_env,
+            )?;
+            let resolved_token = match dns_token.filter(|t| !t.expose().trim().is_empty()) {
+                Some(tok) => tok.clone(),
+                None => {
+                    let creds = AwsSigV4Credentials::from_env_with(&mut get_env)?
+                        .ok_or_else(|| {
+                            AcmeError::DnsProvider {
+                                provider: "route53".to_owned(),
+                                message: "missing Route53 credentials (`ACCESS_KEY_ID:SECRET_ACCESS_KEY[:SESSION_TOKEN]` or `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY`)".to_owned(),
+                            }
+                        })?;
+                    let formatted = match &creds.session_token {
+                        Some(st) => format!(
+                            "{}:{}:{}",
+                            creds.access_key_id,
+                            creds.secret_access_key.expose(),
+                            st.expose()
+                        ),
+                        None => format!(
+                            "{}:{}",
+                            creds.access_key_id,
+                            creds.secret_access_key.expose()
+                        ),
+                    };
+                    SecretString::new(formatted)
+                }
+            };
+            let provider = Route53DnsProvider::try_new(zone_id, resolved_token, wait, transport)?;
+            Ok(Arc::new(provider))
+        }
+        "webhook" => {
+            let webhook_url = resolve_non_empty_param_or_env_with(
+                provider_config.webhook_url.as_deref(),
+                "NGINORA_ACME_WEBHOOK_URL",
+                "webhook",
+                "webhook_url",
+                get_env,
+            )?;
+            let normalized_token = dns_token.filter(|t| !t.expose().trim().is_empty()).cloned();
+            let provider =
+                WebhookDnsProvider::try_new(webhook_url, normalized_token, wait, transport)?;
+            Ok(Arc::new(provider))
+        }
+        other => Err(AcmeError::Config(format!(
+            "unsupported DNS-01 provider `{other}`"
+        ))),
+    }
+}
+
+enum Route53AuthMode {
+    SigV4(AwsSigV4Credentials),
+    LegacyBearer(SecretString),
+}
+
+/// Built-in AWS Route53 DNS-01 provider (`route53`) supporting AWS SigV4 (`AWS4-HMAC-SHA256`).
 pub struct Route53DnsProvider {
     endpoint_base_url: String,
     hosted_zone_id: String,
+    region: String,
     auth_token: SecretString,
     propagation_wait: Duration,
     transport: Arc<dyn DnsHttpTransport>,
@@ -772,6 +1528,7 @@ impl fmt::Debug for Route53DnsProvider {
         f.debug_struct("Route53DnsProvider")
             .field("endpoint_base_url", &self.endpoint_base_url)
             .field("hosted_zone_id", &self.hosted_zone_id)
+            .field("region", &self.region)
             .field("auth_token", &self.auth_token)
             .field("propagation_wait", &self.propagation_wait)
             .finish()
@@ -779,6 +1536,26 @@ impl fmt::Debug for Route53DnsProvider {
 }
 
 impl Route53DnsProvider {
+    /// Validated constructor resolving `zone_id` from an explicit argument or the
+    /// `NGINORA_ACME_ROUTE53_ZONE_ID` environment variable, and `dns_token`
+    /// (`ACCESS_KEY_ID:SECRET_ACCESS_KEY[:SESSION_TOKEN]`) or `AWS_ACCESS_KEY_ID` /
+    /// `AWS_SECRET_ACCESS_KEY` / `AWS_SESSION_TOKEN` env vars.
+    pub fn try_from_config(
+        zone_id: Option<&str>,
+        dns_token: Option<SecretString>,
+        propagation_wait: Duration,
+        transport: Arc<dyn DnsHttpTransport>,
+    ) -> Result<Self, AcmeError> {
+        let resolved_zone = resolve_non_empty_param_or_env(
+            zone_id,
+            "NGINORA_ACME_ROUTE53_ZONE_ID",
+            "route53",
+            "zone_id",
+        )?;
+        let token = dns_token.unwrap_or_else(|| SecretString::new(""));
+        Self::try_new(resolved_zone, token, propagation_wait, transport)
+    }
+
     /// Validated constructor checking `hosted_zone_id` (`[A-Za-z0-9_-]+`) and redirect-disabled HTTPS transport (`NGN-SEC-040`, `NGN-SEC-062`).
     pub fn try_new(
         hosted_zone_id: impl Into<String>,
@@ -793,6 +1570,7 @@ impl Route53DnsProvider {
         Ok(Self {
             endpoint_base_url,
             hosted_zone_id: hz,
+            region: DEFAULT_ROUTE53_REGION.to_owned(),
             auth_token,
             propagation_wait,
             transport,
@@ -810,10 +1588,18 @@ impl Route53DnsProvider {
         Self {
             endpoint_base_url: "https://route53.amazonaws.com/2013-04-01".to_owned(),
             hosted_zone_id: hosted_zone_id.into(),
+            region: DEFAULT_ROUTE53_REGION.to_owned(),
             auth_token,
             propagation_wait,
             transport,
         }
+    }
+
+    /// Overrides the AWS SigV4 signing region (defaults to `"us-east-1"`).
+    #[must_use]
+    pub fn with_region(mut self, region: impl Into<String>) -> Self {
+        self.region = region.into();
+        self
     }
 
     /// Validated override for the Route53 API endpoint URL (`https://` + SSRF check, `NGN-SEC-040`).
@@ -829,6 +1615,96 @@ impl Route53DnsProvider {
     pub fn with_endpoint_base_url(mut self, url: impl Into<String>) -> Self {
         self.endpoint_base_url = url.into().trim_end_matches('/').to_owned();
         self
+    }
+
+    fn resolve_auth_mode(&self) -> Result<Route53AuthMode, AcmeError> {
+        if let Some(creds) = AwsSigV4Credentials::parse_from_token(&self.auth_token)? {
+            return Ok(Route53AuthMode::SigV4(creds));
+        }
+        if let Some(env_creds) = AwsSigV4Credentials::from_env()? {
+            return Ok(Route53AuthMode::SigV4(env_creds));
+        }
+        if !self.auth_token.expose().trim().is_empty() {
+            return Ok(Route53AuthMode::LegacyBearer(self.auth_token.clone()));
+        }
+        Err(AcmeError::DnsProvider {
+            provider: "route53".to_owned(),
+            message: "missing Route53 credentials (`ACCESS_KEY_ID:SECRET_ACCESS_KEY[:SESSION_TOKEN]` or `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY`)".to_owned(),
+        })
+    }
+
+    /// Builds a signed (or legacy-authenticated) Route53 [`DnsHttpRequest`] using `amz_date`.
+    pub fn build_signed_request(
+        &self,
+        method: &str,
+        url: String,
+        extra_headers: &[(&str, &str)],
+        body: Option<String>,
+        amz_date: &str,
+    ) -> Result<DnsHttpRequest, AcmeError> {
+        let payload_bytes = body.as_deref().unwrap_or("").as_bytes();
+        match self.resolve_auth_mode()? {
+            Route53AuthMode::SigV4(creds) => {
+                let signed = sign_aws_sigv4_request(
+                    method,
+                    &url,
+                    extra_headers,
+                    payload_bytes,
+                    &creds,
+                    AwsSigV4SigningParams {
+                        region: &self.region,
+                        service: ROUTE53_SERVICE_NAME,
+                        amz_date,
+                        include_content_sha256: true,
+                    },
+                )?;
+                let mut headers: Vec<(String, String)> = extra_headers
+                    .iter()
+                    .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                    .collect();
+                headers.extend(signed.headers);
+                Ok(DnsHttpRequest {
+                    method: method.to_owned(),
+                    url,
+                    bearer_token: None,
+                    headers,
+                    body,
+                    follow_redirects: false,
+                })
+            }
+            Route53AuthMode::LegacyBearer(tok) => Ok(DnsHttpRequest {
+                method: method.to_owned(),
+                url,
+                bearer_token: Some(tok),
+                headers: extra_headers
+                    .iter()
+                    .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                    .collect(),
+                body,
+                follow_redirects: false,
+            }),
+        }
+    }
+
+    /// Lists TXT resource record sets for `record_fqdn` via signed `GET /2013-04-01/hostedzone/{zone_id}/rrset`.
+    pub async fn list_txt_records(&self, record_fqdn: &str) -> Result<DnsHttpResponse, AcmeError> {
+        verify_transport_policy("route53", self.transport.as_ref(), &self.endpoint_base_url)?;
+        validate_dns_provider_id("route53", "hosted_zone_id", &self.hosted_zone_id)?;
+        let clean_fqdn = validate_acme_record_fqdn(record_fqdn)?;
+        let url = format!(
+            "{}/hostedzone/{}/rrset?name={clean_fqdn}.&type=TXT",
+            self.endpoint_base_url, self.hosted_zone_id
+        );
+        let amz_date = format_aws_amz_date(OffsetDateTime::now_utc());
+        let req = self.build_signed_request("GET", url, &[], None, &amz_date)?;
+        let rsp = self.transport.execute(req).await?;
+        if !rsp.is_success() {
+            return Err(AcmeError::DnsProvider {
+                provider: "route53".to_owned(),
+                message: format!("Route53 `GET rrset` failed with HTTP {}", rsp.status),
+            });
+        }
+        Ok(rsp)
     }
 
     async fn change_batch(
@@ -854,17 +1730,18 @@ impl Route53DnsProvider {
              <ResourceRecords><ResourceRecord><Value>\"{safe_txt}\"</Value></ResourceRecord></ResourceRecords>\
              </ResourceRecordSet></Change></Changes></ChangeBatch></ChangeResourceRecordSetsRequest>"
         );
-        let req = DnsHttpRequest {
-            method: "POST".to_owned(),
-            url: format!(
-                "{}/hostedzone/{}/rrset/",
-                self.endpoint_base_url, self.hosted_zone_id
-            ),
-            bearer_token: Some(self.auth_token.clone()),
-            headers: vec![("Content-Type".to_owned(), "application/xml".to_owned())],
-            body: Some(xml_body),
-            follow_redirects: false,
-        };
+        let url = format!(
+            "{}/hostedzone/{}/rrset/",
+            self.endpoint_base_url, self.hosted_zone_id
+        );
+        let amz_date = format_aws_amz_date(OffsetDateTime::now_utc());
+        let req = self.build_signed_request(
+            "POST",
+            url,
+            &[("Content-Type", "application/xml")],
+            Some(xml_body),
+            &amz_date,
+        )?;
         let rsp = self.transport.execute(req).await?;
         if !rsp.is_success() {
             return Err(AcmeError::DnsProvider {
