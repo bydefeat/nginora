@@ -44,6 +44,10 @@ pub const DEFAULT_OTLP_FLUSH_INTERVAL: Duration = Duration::from_secs(2);
 /// Default strict per-batch HTTP export timeout for the OTLP/HTTP exporter (`NGN-SEC-061`).
 pub const DEFAULT_OTLP_EXPORT_TIMEOUT: Duration = Duration::from_secs(3);
 
+/// Canonical OTLP/gRPC `TraceService/Export` HTTP/2 path (`:4317`).
+pub const OTLP_GRPC_EXPORT_PATH: &str =
+    "/opentelemetry.proto.collector.trace.v1.TraceService/Export";
+
 const LOWER_HEX: [u8; 16] = *b"0123456789abcdef";
 
 #[inline]
@@ -1562,10 +1566,10 @@ impl OtelTracer {
         if !self.is_enabled() {
             return None;
         }
-        let Some(endpoint_url) = normalize_otlp_traces_url(self.otlp_endpoint()) else {
+        let Some(resolved) = resolve_otlp_endpoint(self.otlp_endpoint()) else {
             tracing::warn!(
                 endpoint = %self.otlp_endpoint(),
-                "invalid OTLP/HTTP endpoint URL (must begin with http:// or https://)"
+                "invalid OTLP endpoint URL (expected http://, https://, grpc://, or otlp_grpc)"
             );
             return None;
         };
@@ -1602,7 +1606,7 @@ impl OtelTracer {
                                     flush_otlp_batch(
                                         &tracer,
                                         transport.as_ref(),
-                                        &endpoint_url,
+                                        &resolved,
                                         &mut batch,
                                         export_timeout,
                                     )
@@ -1617,7 +1621,7 @@ impl OtelTracer {
                             flush_otlp_batch(
                                 &tracer,
                                 transport.as_ref(),
-                                &endpoint_url,
+                                &resolved,
                                 &mut batch,
                                 export_timeout,
                             )
@@ -1636,7 +1640,7 @@ impl OtelTracer {
                 flush_otlp_batch(
                     &tracer,
                     transport.as_ref(),
-                    &endpoint_url,
+                    &resolved,
                     &mut batch,
                     export_timeout,
                 )
@@ -1716,6 +1720,170 @@ impl OtelTracer {
 
         Ok(serde_json::to_string(&payload)?)
     }
+
+    /// Encodes a slice of [`FinishedSpan`]s into a compact pure-Rust Protobuf wire payload
+    /// matching `opentelemetry.proto.collector.trace.v1.ExportTraceServiceRequest`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TelemetryError::ProtobufEncode`] only on internal buffer limits.
+    pub fn encode_otlp_protobuf_batch(
+        &self,
+        spans: &[FinishedSpan],
+    ) -> Result<Vec<u8>, TelemetryError> {
+        let mut resource_buf = Vec::with_capacity(128);
+        encode_pb_key_value_str("service.name", self.service_name(), &mut resource_buf);
+        encode_pb_key_value_str("telemetry.sdk.name", "nginora-telemetry", &mut resource_buf);
+
+        let mut scope_buf = Vec::with_capacity(64);
+        encode_pb_string_field(1, "nginora", &mut scope_buf);
+        encode_pb_string_field(2, env!("CARGO_PKG_VERSION"), &mut scope_buf);
+
+        let mut scope_spans_buf = Vec::with_capacity(256usize.saturating_mul(spans.len().max(1)));
+        encode_pb_bytes_field(1, &scope_buf, &mut scope_spans_buf);
+
+        let mut span_buf = Vec::with_capacity(256);
+        let mut kv_buf = Vec::with_capacity(64);
+        let mut val_buf = Vec::with_capacity(64);
+        let mut status_buf = Vec::with_capacity(32);
+
+        for span in spans {
+            span_buf.clear();
+            encode_pb_bytes_field(1, span.trace_id.as_bytes(), &mut span_buf);
+            encode_pb_bytes_field(2, span.span_id.as_bytes(), &mut span_buf);
+            if let Some(parent_id) = span.parent_span_id {
+                encode_pb_bytes_field(4, parent_id.as_bytes(), &mut span_buf);
+            }
+            encode_pb_string_field(5, span.name.as_ref(), &mut span_buf);
+            encode_pb_varint_field(6, u64::from(span.kind.otlp_code()), &mut span_buf);
+            encode_pb_fixed64_field(7, span.start_unix_nano, &mut span_buf);
+            encode_pb_fixed64_field(8, span.end_unix_nano, &mut span_buf);
+
+            for attr in &span.attributes {
+                kv_buf.clear();
+                val_buf.clear();
+                match &attr.value {
+                    SpanAttributeValue::String(s) => encode_pb_string_field(1, s, &mut val_buf),
+                    SpanAttributeValue::Bool(b) => {
+                        encode_pb_varint_field(2, u64::from(*b), &mut val_buf);
+                    }
+                    SpanAttributeValue::Int(i) => {
+                        encode_pb_varint_field(3, *i as u64, &mut val_buf);
+                    }
+                    SpanAttributeValue::Float(d) => {
+                        encode_pb_fixed64_field(4, d.to_bits(), &mut val_buf);
+                    }
+                }
+                encode_pb_string_field(1, attr.key.as_ref(), &mut kv_buf);
+                encode_pb_bytes_field(2, &val_buf, &mut kv_buf);
+                encode_pb_bytes_field(9, &kv_buf, &mut span_buf);
+            }
+
+            status_buf.clear();
+            if let SpanStatus::Error { ref message } = span.status
+                && !message.is_empty()
+            {
+                encode_pb_string_field(2, message, &mut status_buf);
+            }
+            encode_pb_varint_field(3, u64::from(span.status.otlp_code()), &mut status_buf);
+            encode_pb_bytes_field(15, &status_buf, &mut span_buf);
+
+            encode_pb_bytes_field(2, &span_buf, &mut scope_spans_buf);
+        }
+
+        let mut resource_spans_buf =
+            Vec::with_capacity(resource_buf.len().saturating_add(scope_spans_buf.len()) + 16);
+        encode_pb_bytes_field(1, &resource_buf, &mut resource_spans_buf);
+        encode_pb_bytes_field(2, &scope_spans_buf, &mut resource_spans_buf);
+
+        let mut request_buf = Vec::with_capacity(resource_spans_buf.len().saturating_add(16));
+        encode_pb_bytes_field(1, &resource_spans_buf, &mut request_buf);
+        Ok(request_buf)
+    }
+
+    /// Encodes a slice of [`FinishedSpan`]s into a 5-byte gRPC length-prefixed Protobuf frame
+    /// (`[0x00, len_be_u32, protobuf_bytes...]`) ready for `Content-Type: application/grpc` POST.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TelemetryError::ProtobufEncode`] if the payload exceeds `u32::MAX` bytes.
+    pub fn encode_otlp_grpc_frame(
+        &self,
+        spans: &[FinishedSpan],
+    ) -> Result<Vec<u8>, TelemetryError> {
+        let pb = self.encode_otlp_protobuf_batch(spans)?;
+        wrap_grpc_frame(&pb)
+    }
+}
+
+/// Encodes an unsigned 64-bit integer as a standard Protobuf base-128 varint.
+#[inline]
+pub fn encode_protobuf_varint(mut value: u64, out: &mut Vec<u8>) {
+    loop {
+        let low = (value & 0x7F) as u8;
+        value >>= 7;
+        if value == 0 {
+            out.push(low);
+            break;
+        }
+        out.push(low | 0x80);
+    }
+}
+
+/// Wraps a serialized Protobuf message in an uncompressed 5-byte gRPC length-prefixed frame
+/// (`[0, len_be_u32, protobuf_bytes...]`).
+///
+/// # Errors
+///
+/// Returns [`TelemetryError::ProtobufEncode`] if `payload.len()` exceeds `u32::MAX`.
+pub fn wrap_grpc_frame(payload: &[u8]) -> Result<Vec<u8>, TelemetryError> {
+    let len = u32::try_from(payload.len()).map_err(|_| {
+        TelemetryError::ProtobufEncode("OTLP/gRPC payload exceeds u32::MAX frame limit".to_owned())
+    })?;
+    let mut framed = Vec::with_capacity(5usize.saturating_add(payload.len()));
+    framed.push(0x00);
+    framed.extend_from_slice(&len.to_be_bytes());
+    framed.extend_from_slice(payload);
+    Ok(framed)
+}
+
+#[inline]
+fn encode_pb_tag(field_number: u32, wire_type: u8, out: &mut Vec<u8>) {
+    let tag = (u64::from(field_number) << 3) | u64::from(wire_type & 0x07);
+    encode_protobuf_varint(tag, out);
+}
+
+#[inline]
+fn encode_pb_bytes_field(field_number: u32, bytes: &[u8], out: &mut Vec<u8>) {
+    encode_pb_tag(field_number, 2, out);
+    encode_protobuf_varint(bytes.len() as u64, out);
+    out.extend_from_slice(bytes);
+}
+
+#[inline]
+fn encode_pb_string_field(field_number: u32, s: &str, out: &mut Vec<u8>) {
+    encode_pb_bytes_field(field_number, s.as_bytes(), out);
+}
+
+#[inline]
+fn encode_pb_varint_field(field_number: u32, val: u64, out: &mut Vec<u8>) {
+    encode_pb_tag(field_number, 0, out);
+    encode_protobuf_varint(val, out);
+}
+
+#[inline]
+fn encode_pb_fixed64_field(field_number: u32, val: u64, out: &mut Vec<u8>) {
+    encode_pb_tag(field_number, 1, out);
+    out.extend_from_slice(&val.to_le_bytes());
+}
+
+fn encode_pb_key_value_str(key: &str, value: &str, resource_buf: &mut Vec<u8>) {
+    let mut any_val = Vec::with_capacity(value.len() + 4);
+    encode_pb_string_field(1, value, &mut any_val);
+    let mut kv = Vec::with_capacity(key.len() + any_val.len() + 8);
+    encode_pb_string_field(1, key, &mut kv);
+    encode_pb_bytes_field(2, &any_val, &mut kv);
+    encode_pb_bytes_field(1, &kv, resource_buf);
 }
 
 #[derive(Serialize)]
@@ -1823,13 +1991,45 @@ struct OtlpJsonStatus<'a> {
 /// Boxed future returned by [`OtlpTransport::export_json`].
 pub type BoxExportFuture<'a> = Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>>;
 
-/// Pluggable async OTLP/HTTP JSON transport (`NGN-SEC-061`).
+/// Pluggable async OTLP transport supporting OTLP/HTTP JSON (`:4318`) and OTLP/gRPC Protobuf
+/// over HTTP/2 (`:4317`) (`NGN-SEC-061`).
 pub trait OtlpTransport: Send + Sync {
     /// Ships a serialized OTLP/HTTP `v1/traces` JSON batch to `endpoint_url`.
     fn export_json<'a>(&'a self, endpoint_url: &'a str, json_body: String) -> BoxExportFuture<'a>;
+
+    /// Ships a 5-byte gRPC length-prefixed `ExportTraceServiceRequest` Protobuf frame to
+    /// `endpoint_url` with `Content-Type: application/grpc` over HTTP/2.
+    fn export_grpc<'a>(
+        &'a self,
+        _endpoint_url: &'a str,
+        _grpc_frame: Vec<u8>,
+    ) -> BoxExportFuture<'a> {
+        Box::pin(async {
+            Err("OTLP/gRPC transport is not implemented by custom OtlpTransport".to_owned())
+        })
+    }
 }
 
-/// Configuration knobs for the background OTLP/HTTP span batch exporter (`NGN-SEC-061`).
+/// OTLP wire protocol selected for a configured `otlp_endpoint`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OtlpProtocol {
+    /// OTLP/HTTP JSON (`POST .../v1/traces`, `Content-Type: application/json`).
+    HttpJson,
+    /// OTLP/gRPC Protobuf (`POST .../opentelemetry.proto.collector.trace.v1.TraceService/Export`,
+    /// `Content-Type: application/grpc`, HTTP/2).
+    GrpcProtobuf,
+}
+
+/// Normalized OTLP target URL paired with its selected [`OtlpProtocol`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedOtlpEndpoint {
+    /// Selected wire protocol (`HttpJson` for `:4318` / `/v1/traces`, `GrpcProtobuf` for `:4317` / `grpc://` / `otlp_grpc`).
+    pub protocol: OtlpProtocol,
+    /// Normalized HTTP/HTTPS URL used for the `POST` request.
+    pub url: String,
+}
+
+/// Configuration knobs for the background OTLP span batch exporter (`NGN-SEC-061`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OtlpExporterOptions {
     /// Maximum spans bundled into a single HTTP POST batch (default `512`).
@@ -1850,10 +2050,12 @@ impl Default for OtlpExporterOptions {
     }
 }
 
-/// Production `reqwest`-backed OTLP/HTTP JSON exporter transport with redirects disabled,
-/// ambient proxy environment variables ignored, and strict connect/request timeouts.
+/// Production `reqwest`-backed OTLP/HTTP JSON (`:4318`) and OTLP/gRPC HTTP/2 (`:4317`) exporter
+/// transport with redirects disabled, ambient proxy environment variables ignored, and strict
+/// connect/request timeouts.
 pub struct ReqwestOtlpTransport {
     client: reqwest::Client,
+    h2c_client: reqwest::Client,
 }
 
 impl ReqwestOtlpTransport {
@@ -1873,7 +2075,16 @@ impl ReqwestOtlpTransport {
             .pool_idle_timeout(Duration::from_secs(30))
             .build()
             .map_err(|e| e.to_string())?;
-        Ok(Self { client })
+        let h2c_client = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .http2_prior_knowledge()
+            .connect_timeout(connect_timeout)
+            .timeout(timeout)
+            .pool_idle_timeout(Duration::from_secs(30))
+            .build()
+            .map_err(|e| e.to_string())?;
+        Ok(Self { client, h2c_client })
     }
 }
 
@@ -1893,6 +2104,52 @@ impl OtlpTransport for ReqwestOtlpTransport {
             } else {
                 Err(format!("OTLP collector returned HTTP {}", resp.status()))
             }
+        })
+    }
+
+    fn export_grpc<'a>(
+        &'a self,
+        endpoint_url: &'a str,
+        grpc_frame: Vec<u8>,
+    ) -> BoxExportFuture<'a> {
+        Box::pin(async move {
+            let client = if endpoint_url.starts_with("http://") {
+                &self.h2c_client
+            } else {
+                &self.client
+            };
+            let resp = client
+                .post(endpoint_url)
+                .header(reqwest::header::CONTENT_TYPE, "application/grpc")
+                .header(reqwest::header::TE, "trailers")
+                .body(grpc_frame)
+                .send()
+                .await
+                .map_err(|e| e.to_string())?;
+
+            let status = resp.status();
+            let grpc_status = resp
+                .headers()
+                .get("grpc-status")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned);
+            let grpc_message = resp
+                .headers()
+                .get("grpc-message")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned);
+            let _ = resp.bytes().await;
+
+            if !status.is_success() {
+                return Err(format!("OTLP/gRPC collector returned HTTP {status}"));
+            }
+            if let Some(code) = grpc_status
+                && code != "0"
+            {
+                let msg = grpc_message.unwrap_or_default();
+                return Err(format!("OTLP/gRPC returned grpc-status {code}: {msg}"));
+            }
+            Ok(())
         })
     }
 }
@@ -1927,10 +2184,117 @@ pub fn normalize_otlp_traces_url(raw_endpoint: &str) -> Option<String> {
     }
 }
 
+fn authority_port(authority: &str) -> Option<u16> {
+    if let Some((_, after_bracket)) = authority.rsplit_once(']') {
+        after_bracket
+            .strip_prefix(':')
+            .and_then(|p| p.parse::<u16>().ok())
+    } else if !authority.contains('[')
+        && let Some((_, port_str)) = authority.rsplit_once(':')
+    {
+        port_str.parse::<u16>().ok()
+    } else {
+        None
+    }
+}
+
+/// Resolves an `otlp_endpoint` string into its wire [`OtlpProtocol`] and normalized URL.
+///
+/// - Selects [`OtlpProtocol::GrpcProtobuf`] (`POST /opentelemetry.proto.collector.trace.v1.TraceService/Export`)
+///   when the endpoint uses port `:4317`, `grpc://`, `grpcs://`, `otlp_grpc://`, or `otlp_grpc:`.
+/// - Keeps [`OtlpProtocol::HttpJson`] (`POST .../v1/traces`) for `:4318`, explicit `/v1/traces`, and
+///   general `http://` / `https://` OTLP/HTTP endpoints.
+#[must_use]
+pub fn resolve_otlp_endpoint(raw_endpoint: &str) -> Option<ResolvedOtlpEndpoint> {
+    let trimmed = raw_endpoint.trim();
+    if trimmed.is_empty() || trimmed.bytes().any(|b| b <= 0x20 || b > 0x7E) {
+        return None;
+    }
+
+    let (forced_grpc, http_like): (bool, String) =
+        if let Some(rest) = trimmed.strip_prefix("otlp_grpc://") {
+            if rest.is_empty() || rest.starts_with('/') {
+                return None;
+            }
+            (true, format!("http://{rest}"))
+        } else if let Some(rest) = trimmed.strip_prefix("otlp_grpc:") {
+            if rest.is_empty() || rest.starts_with('/') {
+                return None;
+            }
+            let normalized = if rest.starts_with("http://") || rest.starts_with("https://") {
+                rest.to_owned()
+            } else {
+                format!("http://{rest}")
+            };
+            (true, normalized)
+        } else if let Some(rest) = trimmed.strip_prefix("grpc://") {
+            if rest.is_empty() || rest.starts_with('/') {
+                return None;
+            }
+            (true, format!("http://{rest}"))
+        } else if let Some(rest) = trimmed.strip_prefix("grpcs://") {
+            if rest.is_empty() || rest.starts_with('/') {
+                return None;
+            }
+            (true, format!("https://{rest}"))
+        } else if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+            (false, trimmed.to_owned())
+        } else {
+            return None;
+        };
+
+    let (scheme, after_scheme) = if let Some(rest) = http_like.strip_prefix("http://") {
+        ("http://", rest)
+    } else {
+        ("https://", http_like.strip_prefix("https://")?)
+    };
+
+    if after_scheme.is_empty() || after_scheme.starts_with('/') {
+        return None;
+    }
+
+    let (authority, path_part) = match after_scheme.split_once('/') {
+        Some((auth, path)) => (auth, Some(path)),
+        None => (after_scheme, None),
+    };
+    if authority.is_empty() {
+        return None;
+    }
+
+    let has_explicit_http_json_path =
+        path_part.is_some_and(|p| p == "v1/traces" || p.ends_with("/v1/traces"));
+    let is_grpc = forced_grpc
+        || (!has_explicit_http_json_path
+            && (authority_port(authority) == Some(4317)
+                || path_part.is_some_and(|p| p.contains("TraceService/Export"))));
+
+    if is_grpc {
+        let effective_authority = if authority_port(authority).is_some() {
+            authority.to_owned()
+        } else {
+            format!("{authority}:4317")
+        };
+        let url = match path_part {
+            Some(p) if !p.is_empty() => format!("{scheme}{effective_authority}/{p}"),
+            _ => format!("{scheme}{effective_authority}{OTLP_GRPC_EXPORT_PATH}"),
+        };
+        Some(ResolvedOtlpEndpoint {
+            protocol: OtlpProtocol::GrpcProtobuf,
+            url,
+        })
+    } else {
+        let url = normalize_otlp_traces_url(&http_like)?;
+        Some(ResolvedOtlpEndpoint {
+            protocol: OtlpProtocol::HttpJson,
+            url,
+        })
+    }
+}
+
 async fn flush_otlp_batch(
     tracer: &OtelTracer,
     transport: &dyn OtlpTransport,
-    endpoint_url: &str,
+    endpoint: &ResolvedOtlpEndpoint,
     batch: &mut Vec<FinishedSpan>,
     export_timeout: Duration,
 ) {
@@ -1938,35 +2302,53 @@ async fn flush_otlp_batch(
         return;
     }
     let count = batch.len();
-    let encoded = match tracer.encode_otlp_json_batch(batch) {
-        Ok(json) => json,
-        Err(err) => {
+    let export_fut = match endpoint.protocol {
+        OtlpProtocol::HttpJson => {
+            let encoded = match tracer.encode_otlp_json_batch(batch) {
+                Ok(json) => json,
+                Err(err) => {
+                    batch.clear();
+                    tracer.record_export_error();
+                    tracing::warn!(error = %err, "failed to serialize OTLP JSON span batch");
+                    return;
+                }
+            };
             batch.clear();
-            tracer.record_export_error();
-            tracing::warn!(error = %err, "failed to serialize OTLP JSON span batch");
-            return;
+            transport.export_json(&endpoint.url, encoded)
+        }
+        OtlpProtocol::GrpcProtobuf => {
+            let frame = match tracer.encode_otlp_grpc_frame(batch) {
+                Ok(bytes) => bytes,
+                Err(err) => {
+                    batch.clear();
+                    tracer.record_export_error();
+                    tracing::warn!(error = %err, "failed to serialize OTLP/gRPC protobuf span batch");
+                    return;
+                }
+            };
+            batch.clear();
+            transport.export_grpc(&endpoint.url, frame)
         }
     };
-    batch.clear();
 
-    match tokio::time::timeout(export_timeout, transport.export_json(endpoint_url, encoded)).await {
+    match tokio::time::timeout(export_timeout, export_fut).await {
         Ok(Ok(())) => {
             tracer.record_export_success(count);
         }
         Ok(Err(err)) => {
             tracer.record_export_error();
             tracing::debug!(
-                endpoint = %endpoint_url,
+                endpoint = %endpoint.url,
                 error = %err,
-                "OTLP/HTTP trace batch export failed (degrading gracefully)"
+                "OTLP trace batch export failed (degrading gracefully)"
             );
         }
         Err(_) => {
             tracer.record_export_error();
             tracing::debug!(
-                endpoint = %endpoint_url,
+                endpoint = %endpoint.url,
                 timeout_ms = export_timeout.as_millis(),
-                "OTLP/HTTP trace batch export timed out (degrading gracefully)"
+                "OTLP trace batch export timed out (degrading gracefully)"
             );
         }
     }
