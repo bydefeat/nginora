@@ -474,14 +474,20 @@ async fn signal_watch_handles_sighup_sigusr1_rollback_and_sigquit_graceful() -> 
 
     // 1. Send SIGHUP -> Tier-1 ArcSwap soft reload (advances Epoch 1 -> Epoch 2 without exiting!)
     sig_tx.send(SignalEvent::Hangup).await?;
-    tokio::time::sleep(Duration::from_millis(60)).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while orchestrator.active_snapshot().epoch < 2 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     assert_eq!(orchestrator.active_snapshot().epoch, 2);
     assert!(!watch_task.is_finished());
 
     // 2. Write malformed syntax to disk and send SIGHUP -> reload must fail and preserve Epoch 2!
     fs::write(&conf_path, "http { unclosed_block ")?;
     sig_tx.send(SignalEvent::Hangup).await?;
-    tokio::time::sleep(Duration::from_millis(60)).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while orchestrator.reload_counters().1 < 1 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     assert_eq!(
         orchestrator.active_snapshot().epoch,
         2,
@@ -497,7 +503,10 @@ async fn signal_watch_handles_sighup_sigusr1_rollback_and_sigquit_graceful() -> 
 
     // 4. Send SIGUSR1 -> log reopen executes in-place without terminating Pingora loop
     sig_tx.send(SignalEvent::User1ReopenLogs).await?;
-    tokio::time::sleep(Duration::from_millis(40)).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while orchestrator.reopen_count() < 1 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     assert_eq!(reopen_counter.load(Ordering::Acquire), 1);
     assert_eq!(orchestrator.reopen_count(), 1);
     assert!(!watch_task.is_finished());

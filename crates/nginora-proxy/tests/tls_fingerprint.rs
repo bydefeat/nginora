@@ -250,10 +250,15 @@ async fn concurrent_connections_are_fingerprinted_independently() -> TestResult 
         Ok::<_, BoxError>(out)
     });
 
+    // Bound concurrent TCP SYN bursts below macOS `somaxconn` (128) while still exercising
+    // 256 independent interleaved connections across 4 worker threads.
+    let sem = Arc::new(tokio::sync::Semaphore::new(64));
     let mut clients = Vec::with_capacity(N);
     for i in 0..N {
         let hello = Arc::clone(&hello);
+        let sem = Arc::clone(&sem);
         clients.push(tokio::spawn(async move {
+            let _permit = sem.acquire_owned().await.map_err(std::io::Error::other)?;
             let mut c = TcpStream::connect(addr).await?;
             // Odd clients split the hello mid-record to interleave partial reads.
             let split = if i % 2 == 1 { 7 + i % 300 } else { hello.len() };
