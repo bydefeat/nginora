@@ -2,21 +2,24 @@
 //! Nginora subcommands (`fmt`, `lint`, `audit`, `diff`, `dump`, `reload`, `upgrade`, `acme`,
 //! `explain-route`, `api`).
 
+use std::fmt::Write as _;
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, IsTerminal, Write};
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use nginora_ast::FileId;
 use nginora_config::{ConfigDiff, Diagnostic, DiagnosticCode, NginoraConfig, ReloadTier};
 use nginora_router::HttpRouter;
 use serde::Serialize;
+use serde_json::Value;
 use thiserror::Error;
 
 use crate::admin_client::{AdminClient, AdminClientError, AdminEndpoint};
 use crate::args::{
     AcmeAction, AcmeArgs, ApiAction, ApiArgs, AuditArgs, Cli, DEFAULT_PID_PATH, DiffArgs, DumpArgs,
-    DumpFormat, ExplainRouteArgs, FmtArgs, OutputFormat, ReloadArgs, SignalAction, UpgradeArgs,
-    format_version_short, format_version_verbose,
+    DumpFormat, ExplainRouteArgs, FmtArgs, OutputFormat, ReloadArgs, SignalAction, TopArgs,
+    UpgradeArgs, active_tls_backend, format_version_short, format_version_verbose,
 };
 use crate::diagnostics::{
     apply_strict_mode, collect_audit_diagnostics, has_fatal_diagnostics,
@@ -864,6 +867,10 @@ pub fn dispatch_cli(cli: Cli) -> Result<(), CliError> {
                 let rt = build_cli_control_runtime()?;
                 rt.block_on(execute_api(&cli, args, &mut stdout))
             }
+            crate::args::Command::Top(args) => {
+                let rt = build_cli_control_runtime()?;
+                rt.block_on(execute_top(&cli, args, &mut stdout))
+            }
         };
     }
 
@@ -876,4 +883,1207 @@ fn build_cli_control_runtime() -> Result<tokio::runtime::Runtime, CliError> {
         .enable_all()
         .build()
         .map_err(|e| CliError::Io(format!("failed to initialize CLI Tokio runtime: {e}")))
+}
+
+// ============================================================================
+// Live Terminal Dashboard (`nginora top`)
+// ============================================================================
+
+/// Normalized telemetry snapshot rendered by [`render_top_frame`] (`GET /v1/stats` with
+/// graceful fallback to `GET /v1/status`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct TopStatsSnapshot {
+    /// True when populated from legacy `v0.1.x` `/v1/status` fallback instead of `/v1/stats`.
+    pub is_legacy_status: bool,
+    /// Running Nginora version string.
+    pub version: String,
+    /// Running Pingora version string.
+    pub pingora_version: String,
+    /// OS process ID if reported.
+    pub pid: Option<u32>,
+    /// Active monotonic configuration snapshot epoch.
+    pub epoch: u64,
+    /// Process uptime in seconds, if reported.
+    pub uptime_secs: Option<u64>,
+    /// Active TLS backend label.
+    pub tls_backend: String,
+    /// Configured listener bind addresses.
+    pub listeners: Vec<String>,
+    /// Currently active downstream connections.
+    pub active_connections: u64,
+    /// Total accepted connections if reported.
+    pub accepted_connections: Option<u64>,
+    /// Cumulative HTTP requests served if reported.
+    pub total_requests: Option<u64>,
+    /// Instantaneous or rolling requests per second if reported/derived.
+    pub rps: Option<f64>,
+    /// HTTP 2xx response count.
+    pub status_2xx: u64,
+    /// HTTP 3xx response count.
+    pub status_3xx: u64,
+    /// HTTP 4xx response count.
+    pub status_4xx: u64,
+    /// HTTP 5xx response count.
+    pub status_5xx: u64,
+    /// Whether status bucket breakdown data was present.
+    pub has_status_breakdown: bool,
+    /// Upstream clusters and per-peer health/latency rows.
+    pub upstreams: Vec<TopUpstreamGroup>,
+    /// WAF and rate-limit summary counters.
+    pub waf: TopWafStats,
+    /// Cache zone hit-rate rows.
+    pub cache_zones: Vec<TopCacheZone>,
+    /// Loaded TLS certificates with expiration countdowns.
+    pub certs: Vec<TopCertSummary>,
+    /// Reported count of loaded certificates (may exceed `certs.len()` on bare `/v1/status`).
+    pub loaded_certs_count: usize,
+}
+
+/// Upstream cluster summary displayed in `nginora top`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TopUpstreamGroup {
+    /// Upstream cluster name.
+    pub name: String,
+    /// Load-balancing algorithm name.
+    pub algorithm: String,
+    /// Peer endpoints within this upstream cluster.
+    pub peers: Vec<TopUpstreamPeer>,
+}
+
+/// Individual upstream peer row displayed in `nginora top`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TopUpstreamPeer {
+    /// Peer endpoint (`ip:port` or `unix:/path`).
+    pub addr: String,
+    /// Effective load-balancing weight.
+    pub weight: u32,
+    /// Operational state (`active`, `drain`, `down`).
+    pub state: String,
+    /// Health check status (`healthy`, `unhealthy`, `unknown`).
+    pub health: String,
+    /// Current active connections to this peer.
+    pub active_connections: u64,
+    /// Whether this peer is configured as a backup.
+    pub backup: bool,
+    /// Last active health probe latency in milliseconds.
+    pub latency_ms: Option<f64>,
+    /// Last active/passive health error if any.
+    pub last_error: Option<String>,
+}
+
+/// WAF and rate-limiter counters displayed in `nginora top`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TopWafStats {
+    /// Default HTTP-level WAF mode (`off`, `detect_only`, `block`, `challenge`).
+    pub default_mode: Option<String>,
+    /// Active WAF ruleset identifier.
+    pub ruleset: Option<String>,
+    /// Active dynamic IP/CIDR bans count.
+    pub active_bans: usize,
+    /// Cumulative WAF blocked requests.
+    pub blocked_total: u64,
+    /// Cumulative WAF challenged requests.
+    pub challenged_total: u64,
+    /// Cumulative rate-limited (`429`) requests.
+    pub rate_limited_total: u64,
+}
+
+/// Cache zone hit-rate metrics displayed in `nginora top`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TopCacheZone {
+    /// Cache zone name.
+    pub name: String,
+    /// Cache hit count.
+    pub hits: u64,
+    /// Cache miss count.
+    pub misses: u64,
+    /// Cache hit ratio percentage (`0.0..=100.0`).
+    pub hit_rate_pct: Option<f64>,
+}
+
+/// TLS certificate metadata used for expiry warning rendering in `nginora top`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TopCertSummary {
+    /// Covered DNS SANs / CNs.
+    pub domains: Vec<String>,
+    /// Issuing CA label.
+    pub issuer: String,
+    /// Expiration timestamp (RFC 3339).
+    pub not_after: String,
+    /// Origin (`file`, `acme`, `api`).
+    pub source: String,
+    /// Whole days remaining until expiration (negative if expired).
+    pub days_remaining: i64,
+}
+
+impl TopStatsSnapshot {
+    /// Parses a JSON payload returned by `GET /v1/stats` or legacy `GET /v1/status`.
+    pub fn from_json_str(raw: &str, is_legacy_status: bool) -> Result<Self, CliError> {
+        let root: Value = serde_json::from_str(raw)
+            .map_err(|err| CliError::AdminApi(format!("invalid JSON from Admin API: {err}")))?;
+
+        let version =
+            json_str(&root, &["version"]).unwrap_or_else(|| crate::NGINORA_VERSION.to_owned());
+        let pingora_version =
+            json_str(&root, &["pingora_version"]).unwrap_or_else(|| "0.9.1".to_owned());
+        let pid = json_u64(&root, &["pid"]).and_then(|p| u32::try_from(p).ok());
+        let epoch = json_u64(&root, &["epoch"]).unwrap_or(0);
+        let uptime_secs = json_u64(&root, &["uptime_secs", "uptime_seconds", "uptime"]);
+        let tls_backend =
+            json_str(&root, &["tls_backend"]).unwrap_or_else(|| active_tls_backend().to_owned());
+
+        let listeners = root
+            .get("listeners")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let conns_obj = root.get("connections");
+        let reqs_obj = root.get("requests");
+
+        let active_connections = json_u64(&root, &["active_connections"])
+            .or_else(|| conns_obj.and_then(|c| json_u64(c, &["active", "active_connections"])))
+            .unwrap_or(0);
+        let accepted_connections = json_u64(
+            &root,
+            &[
+                "accepted_connections",
+                "connections_accepted",
+                "total_connections",
+            ],
+        )
+        .or_else(|| {
+            conns_obj.and_then(|c| json_u64(c, &["accepted", "accepted_connections", "total"]))
+        });
+
+        let total_requests = json_u64(&root, &["total_requests", "requests_total"]).or_else(|| {
+            reqs_obj.and_then(|r| json_u64(r, &["total", "total_requests", "requests_total"]))
+        });
+        let rps = json_f64(
+            &root,
+            &[
+                "rps",
+                "requests_per_sec",
+                "requests_per_second",
+                "current_rps",
+            ],
+        )
+        .or_else(|| {
+            reqs_obj.and_then(|r| {
+                json_f64(
+                    r,
+                    &["rps", "per_sec", "requests_per_sec", "requests_per_second"],
+                )
+            })
+        });
+
+        let status_obj = root
+            .get("status_codes")
+            .or_else(|| root.get("status_buckets"))
+            .or_else(|| root.get("status_summary"))
+            .or_else(|| {
+                reqs_obj.and_then(|r| {
+                    r.get("status_codes")
+                        .or_else(|| r.get("status_buckets"))
+                        .or_else(|| r.get("status_summary"))
+                })
+            });
+
+        let s2 = status_obj
+            .and_then(|s| json_u64(s, &["2xx", "s2xx", "status_2xx"]))
+            .or_else(|| json_u64(&root, &["status_2xx"]));
+        let s3 = status_obj
+            .and_then(|s| json_u64(s, &["3xx", "s3xx", "status_3xx"]))
+            .or_else(|| json_u64(&root, &["status_3xx"]));
+        let s4 = status_obj
+            .and_then(|s| json_u64(s, &["4xx", "s4xx", "status_4xx"]))
+            .or_else(|| json_u64(&root, &["status_4xx"]));
+        let s5 = status_obj
+            .and_then(|s| json_u64(s, &["5xx", "s5xx", "status_5xx"]))
+            .or_else(|| json_u64(&root, &["status_5xx"]));
+        let has_status_breakdown = s2.is_some() || s3.is_some() || s4.is_some() || s5.is_some();
+
+        let upstreams = parse_upstream_groups(
+            root.get("upstreams")
+                .or_else(|| root.get("upstream_clusters")),
+        );
+
+        let waf_obj = root.get("waf");
+        let waf = TopWafStats {
+            default_mode: waf_obj
+                .and_then(|w| json_str(w, &["default_mode", "mode"]))
+                .or_else(|| json_str(&root, &["waf_mode"])),
+            ruleset: waf_obj.and_then(|w| json_str(w, &["ruleset"])),
+            active_bans: waf_obj
+                .and_then(|w| json_u64(w, &["active_bans", "bans"]))
+                .or_else(|| json_u64(&root, &["overlay_bans", "active_bans"]))
+                .and_then(|n| usize::try_from(n).ok())
+                .unwrap_or(0),
+            blocked_total: waf_obj
+                .and_then(|w| json_u64(w, &["blocked_total", "blocked"]))
+                .or_else(|| json_u64(&root, &["waf_blocked_total", "blocked_total"]))
+                .unwrap_or(0),
+            challenged_total: waf_obj
+                .and_then(|w| json_u64(w, &["challenged_total", "challenged"]))
+                .or_else(|| json_u64(&root, &["waf_challenged_total", "challenged_total"]))
+                .unwrap_or(0),
+            rate_limited_total: waf_obj
+                .and_then(|w| {
+                    json_u64(
+                        w,
+                        &["rate_limited_total", "rate_limited", "ratelimited_total"],
+                    )
+                })
+                .or_else(|| json_u64(&root, &["rate_limited_total", "ratelimited_total"]))
+                .unwrap_or(0),
+        };
+
+        let cache_zones = parse_cache_zones(root.get("cache_zones").or_else(|| root.get("caches")));
+        let certs = parse_cert_summaries(
+            root.get("certs")
+                .or_else(|| root.get("certificates"))
+                .or_else(|| root.get("tls_certs")),
+        );
+        let loaded_certs_count = json_u64(&root, &["loaded_certs", "loaded_certs_count"])
+            .and_then(|n| usize::try_from(n).ok())
+            .unwrap_or(certs.len())
+            .max(certs.len());
+
+        Ok(Self {
+            is_legacy_status,
+            version,
+            pingora_version,
+            pid,
+            epoch,
+            uptime_secs,
+            tls_backend,
+            listeners,
+            active_connections,
+            accepted_connections,
+            total_requests,
+            rps,
+            status_2xx: s2.unwrap_or(0),
+            status_3xx: s3.unwrap_or(0),
+            status_4xx: s4.unwrap_or(0),
+            status_5xx: s5.unwrap_or(0),
+            has_status_breakdown,
+            upstreams,
+            waf,
+            cache_zones,
+            certs,
+            loaded_certs_count,
+        })
+    }
+}
+
+fn u64_to_f64(n: u64) -> f64 {
+    let hi = u32::try_from(n >> 32).unwrap_or(0);
+    let lo = u32::try_from(n & 0xFFFF_FFFF).unwrap_or(0);
+    f64::from(hi) * 4_294_967_296.0 + f64::from(lo)
+}
+
+fn json_u64(obj: &Value, keys: &[&str]) -> Option<u64> {
+    for &key in keys {
+        if let Some(val) = obj.get(key)
+            && let Some(n) = val.as_u64()
+        {
+            return Some(n);
+        }
+    }
+    None
+}
+
+fn json_i64(obj: &Value, keys: &[&str]) -> Option<i64> {
+    for &key in keys {
+        if let Some(val) = obj.get(key)
+            && let Some(n) = val.as_i64()
+        {
+            return Some(n);
+        }
+    }
+    None
+}
+
+fn json_f64(obj: &Value, keys: &[&str]) -> Option<f64> {
+    for &key in keys {
+        if let Some(val) = obj.get(key)
+            && let Some(n) = val.as_f64()
+            && n.is_finite()
+        {
+            return Some(n);
+        }
+    }
+    None
+}
+
+fn json_str(obj: &Value, keys: &[&str]) -> Option<String> {
+    for &key in keys {
+        if let Some(val) = obj.get(key)
+            && let Some(s) = val.as_str()
+        {
+            return Some(s.to_owned());
+        }
+    }
+    None
+}
+
+fn json_bool(obj: &Value, keys: &[&str]) -> Option<bool> {
+    for &key in keys {
+        if let Some(val) = obj.get(key)
+            && let Some(b) = val.as_bool()
+        {
+            return Some(b);
+        }
+    }
+    None
+}
+
+fn parse_upstream_groups(val: Option<&Value>) -> Vec<TopUpstreamGroup> {
+    let Some(arr) = val.and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let name = json_str(item, &["name"]).unwrap_or_else(|| "<unnamed>".to_owned());
+        let algorithm = json_str(item, &["algorithm"]).unwrap_or_else(|| "round_robin".to_owned());
+        let peers_arr = item
+            .get("servers")
+            .or_else(|| item.get("peers"))
+            .and_then(Value::as_array);
+        let mut peers = Vec::new();
+        if let Some(list) = peers_arr {
+            for peer in list {
+                let addr = json_str(peer, &["addr", "address"]).unwrap_or_default();
+                let weight = json_u64(peer, &["weight"])
+                    .and_then(|w| u32::try_from(w).ok())
+                    .unwrap_or(1);
+                let state = json_str(peer, &["state"]).unwrap_or_else(|| "active".to_owned());
+                let health = json_str(peer, &["health"]).unwrap_or_else(|| "unknown".to_owned());
+                let active_connections = json_u64(peer, &["active_connections"]).unwrap_or(0);
+                let backup = json_bool(peer, &["backup"]).unwrap_or(false);
+                let latency_ms =
+                    json_f64(peer, &["last_check_latency_ms", "latency_ms", "ewma_ms"]);
+                let last_error = json_str(peer, &["last_error"]);
+                peers.push(TopUpstreamPeer {
+                    addr,
+                    weight,
+                    state,
+                    health,
+                    active_connections,
+                    backup,
+                    latency_ms,
+                    last_error,
+                });
+            }
+        }
+        out.push(TopUpstreamGroup {
+            name,
+            algorithm,
+            peers,
+        });
+    }
+    out
+}
+
+fn parse_cache_zones(val: Option<&Value>) -> Vec<TopCacheZone> {
+    let Some(arr) = val.and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let name = json_str(item, &["name"]).unwrap_or_else(|| "default".to_owned());
+        let hits = json_u64(item, &["hits", "hit_count"]).unwrap_or(0);
+        let misses = json_u64(item, &["misses", "miss_count"]).unwrap_or(0);
+        let hit_rate_pct = json_f64(item, &["hit_rate_pct"])
+            .or_else(|| json_f64(item, &["hit_rate"]).map(|r| r * 100.0))
+            .or_else(|| {
+                let total = hits.saturating_add(misses);
+                if total > 0 {
+                    Some((u64_to_f64(hits) / u64_to_f64(total)) * 100.0)
+                } else {
+                    None
+                }
+            });
+        out.push(TopCacheZone {
+            name,
+            hits,
+            misses,
+            hit_rate_pct,
+        });
+    }
+    out
+}
+
+fn parse_cert_summaries(val: Option<&Value>) -> Vec<TopCertSummary> {
+    let Some(arr) = val.and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let domains = item
+            .get("domains")
+            .and_then(Value::as_array)
+            .map(|list| {
+                list.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let issuer = json_str(item, &["issuer"]).unwrap_or_else(|| "unknown".to_owned());
+        let not_after = json_str(item, &["not_after"]).unwrap_or_else(|| "unknown".to_owned());
+        let source = json_str(item, &["source"]).unwrap_or_else(|| "file".to_owned());
+        let days_remaining = json_i64(item, &["days_remaining"]).unwrap_or(0);
+        out.push(TopCertSummary {
+            domains,
+            issuer,
+            not_after,
+            source,
+            days_remaining,
+        });
+    }
+    out
+}
+
+fn resolve_top_endpoint(
+    cli: &Cli,
+    args: &TopArgs,
+    cfg: Option<&NginoraConfig>,
+) -> Result<AdminEndpoint, CliError> {
+    if let Some(sock) = &args.admin_sock {
+        return Ok(AdminEndpoint::Unix(resolve_prefix_path(
+            &cli.prefix,
+            &sock.to_string_lossy(),
+        )));
+    }
+    if let Some(url) = &args.admin_url {
+        return Ok(AdminEndpoint::parse(url, &cli.prefix));
+    }
+    require_admin_endpoint(cli, cfg)
+}
+
+fn format_endpoint_label(endpoint: &AdminEndpoint) -> String {
+    match endpoint {
+        AdminEndpoint::Unix(path) => format!("unix:{}", path.display()),
+        AdminEndpoint::Tcp(addr) => format!("http://{addr}"),
+        AdminEndpoint::Https(url) => url.clone(),
+    }
+}
+
+fn format_uptime(uptime_secs: Option<u64>) -> String {
+    let Some(total) = uptime_secs else {
+        return "n/a".to_owned();
+    };
+    let days = total / 86_400;
+    let hours = (total % 86_400) / 3_600;
+    let mins = (total % 3_600) / 60;
+    let secs = total % 60;
+    if days > 0 {
+        format!("{days}d {hours:02}h {mins:02}m {secs:02}s")
+    } else if hours > 0 {
+        format!("{hours:02}h {mins:02}m {secs:02}s")
+    } else {
+        format!("{mins:02}m {secs:02}s")
+    }
+}
+
+fn format_count(n: u64) -> String {
+    let raw = n.to_string();
+    let mut out = String::with_capacity(raw.len() + raw.len() / 3);
+    let len = raw.len();
+    for (idx, ch) in raw.chars().enumerate() {
+        if idx > 0 && (len.saturating_sub(idx)) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn truncate_cell(s: &str, max_len: usize) -> String {
+    if s.chars().count() <= max_len {
+        return s.to_owned();
+    }
+    if max_len <= 3 {
+        return s.chars().take(max_len).collect();
+    }
+    let mut out: String = s.chars().take(max_len.saturating_sub(3)).collect();
+    out.push_str("...");
+    out
+}
+
+/// Renders a single pure-Rust ANSI/text terminal dashboard frame for `nginora top`.
+#[must_use]
+pub fn render_top_frame(
+    snapshot: &TopStatsSnapshot,
+    endpoint_label: &str,
+    interval_ms: u64,
+    ansi_color: bool,
+) -> String {
+    let (bold, dim, cyan, green, yellow, red, reset) = if ansi_color {
+        (
+            "\x1b[1m",
+            "\x1b[2m",
+            "\x1b[1;36m",
+            "\x1b[32m",
+            "\x1b[33m",
+            "\x1b[1;31m",
+            "\x1b[0m",
+        )
+    } else {
+        ("", "", "", "", "", "", "")
+    };
+
+    let mut out = String::with_capacity(2048);
+    let pid_str = snapshot
+        .pid
+        .map_or_else(|| "n/a".to_owned(), |p| p.to_string());
+    let uptime_str = format_uptime(snapshot.uptime_secs);
+    let legacy_tag = if snapshot.is_legacy_status {
+        "  [legacy /v1/status]"
+    } else {
+        ""
+    };
+
+    let _ = writeln!(
+        out,
+        "{cyan}NGINORA TOP{reset}  {bold}v{}{reset} {dim}(pingora/{}){reset}  |  Epoch: {bold}{}{reset}  |  PID: {pid_str}  |  Uptime: {bold}{uptime_str}{reset}{yellow}{legacy_tag}{reset}",
+        snapshot.version, snapshot.pingora_version, snapshot.epoch
+    );
+    let _ = writeln!(
+        out,
+        "{dim}Endpoint: {endpoint_label}  |  TLS: {}  |  Interval: {interval_ms}ms  |  Ctrl+C to exit{reset}",
+        snapshot.tls_backend
+    );
+    if !snapshot.listeners.is_empty() {
+        let _ = writeln!(
+            out,
+            "{dim}Listeners: {}{reset}",
+            snapshot.listeners.join(", ")
+        );
+    }
+
+    // Traffic & Connections
+    let _ = writeln!(out, "\n{bold}[ TRAFFIC & CONNECTIONS ]{reset}");
+    let accepted_str = snapshot
+        .accepted_connections
+        .map_or_else(|| "n/a".to_owned(), format_count);
+    let reqs_str = snapshot
+        .total_requests
+        .map_or_else(|| "n/a".to_owned(), format_count);
+    let rps_str = snapshot
+        .rps
+        .map_or_else(|| "n/a".to_owned(), |r| format!("{r:.1}/s"));
+    let _ = writeln!(
+        out,
+        "  Active Conns: {bold}{:<10}{reset} Accepted: {:<12} Total Reqs: {:<12} RPS: {bold}{rps_str}{reset}",
+        format_count(snapshot.active_connections),
+        accepted_str,
+        reqs_str
+    );
+    if snapshot.has_status_breakdown {
+        let _ = writeln!(
+            out,
+            "  Status Codes: {green}2xx={}{reset}  3xx={}  {yellow}4xx={}{reset}  {red}5xx={}{reset}",
+            format_count(snapshot.status_2xx),
+            format_count(snapshot.status_3xx),
+            format_count(snapshot.status_4xx),
+            format_count(snapshot.status_5xx),
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "  {dim}Status Codes: unavailable (endpoint did not report status buckets){reset}"
+        );
+    }
+
+    // Upstream Peers
+    let _ = writeln!(out, "\n{bold}[ UPSTREAM PEERS ]{reset}");
+    let total_peers: usize = snapshot.upstreams.iter().map(|u| u.peers.len()).sum();
+    if total_peers == 0 {
+        let _ = writeln!(out, "  {dim}(no upstream peers configured){reset}");
+    } else {
+        let _ = writeln!(
+            out,
+            "  {dim}{:<16} {:<22} {:<8} {:<10} {:>7} {:>9} {:<6}{reset}",
+            "CLUSTER", "PEER", "STATE", "HEALTH", "CONNS", "LATENCY", "BACKUP"
+        );
+        for group in &snapshot.upstreams {
+            for peer in &group.peers {
+                let health_color = match peer.health.as_str() {
+                    "healthy" => green,
+                    "unhealthy" => red,
+                    _ => yellow,
+                };
+                let state_color = match peer.state.as_str() {
+                    "active" => green,
+                    "drain" => yellow,
+                    "down" => red,
+                    _ => "",
+                };
+                let lat = peer
+                    .latency_ms
+                    .map_or_else(|| "-".to_owned(), |ms| format!("{ms:.1}ms"));
+                let backup = if peer.backup { "yes" } else { "no" };
+                let _ = writeln!(
+                    out,
+                    "  {:<16} {:<22} {state_color}{:<8}{reset} {health_color}{:<10}{reset} {:>7} {:>9} {:<6}",
+                    truncate_cell(&group.name, 16),
+                    truncate_cell(&peer.addr, 22),
+                    truncate_cell(&peer.state, 8),
+                    truncate_cell(&peer.health, 10),
+                    format_count(peer.active_connections),
+                    lat,
+                    backup
+                );
+            }
+        }
+    }
+
+    // WAF & Rate Limits
+    let _ = writeln!(out, "\n{bold}[ WAF & RATE LIMITS ]{reset}");
+    let mode_label = snapshot.waf.default_mode.as_deref().unwrap_or("unknown");
+    let ruleset_label = snapshot.waf.ruleset.as_deref().unwrap_or("default");
+    let _ = writeln!(
+        out,
+        "  Mode: {bold}{mode_label}{reset}  |  Ruleset: {ruleset_label}  |  Active Bans: {}  |  Blocked: {red}{}{reset}  |  Challenged: {yellow}{}{reset}  |  Rate-Limited: {yellow}{}{reset}",
+        snapshot.waf.active_bans,
+        format_count(snapshot.waf.blocked_total),
+        format_count(snapshot.waf.challenged_total),
+        format_count(snapshot.waf.rate_limited_total),
+    );
+
+    // Optional Cache Zones
+    if !snapshot.cache_zones.is_empty() {
+        let _ = writeln!(out, "\n{bold}[ CACHE ZONES ]{reset}");
+        for zone in &snapshot.cache_zones {
+            let ratio = zone
+                .hit_rate_pct
+                .map_or_else(|| "n/a".to_owned(), |pct| format!("{pct:.1}%"));
+            let _ = writeln!(
+                out,
+                "  {:<18} hits={}  misses={}  hit_rate={ratio}",
+                truncate_cell(&zone.name, 18),
+                format_count(zone.hits),
+                format_count(zone.misses),
+            );
+        }
+    }
+
+    // TLS Certificates & Expiry Warnings
+    let _ = writeln!(out, "\n{bold}[ TLS CERTIFICATES & EXPIRY ]{reset}");
+    let expiring: Vec<&TopCertSummary> = snapshot
+        .certs
+        .iter()
+        .filter(|c| c.days_remaining <= 30)
+        .collect();
+    if snapshot.loaded_certs_count == 0 && snapshot.certs.is_empty() {
+        let _ = writeln!(out, "  {dim}(no TLS certificates loaded){reset}");
+    } else if expiring.is_empty() {
+        let _ = writeln!(
+            out,
+            "  Loaded: {}  |  {green}All certificates healthy (>30 days remaining){reset}",
+            snapshot.loaded_certs_count
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "  Loaded: {}  |  {yellow}Warnings: {} certificate(s) expiring within 30 days{reset}",
+            snapshot.loaded_certs_count,
+            expiring.len()
+        );
+        for cert in expiring {
+            let (sev_color, sev_label) = if cert.days_remaining < 0 {
+                (red, "EXPIRED")
+            } else if cert.days_remaining <= 14 {
+                (red, "CRITICAL")
+            } else {
+                (yellow, "WARN")
+            };
+            let domain_label = if cert.domains.is_empty() {
+                "<unnamed>".to_owned()
+            } else {
+                cert.domains.join(",")
+            };
+            let _ = writeln!(
+                out,
+                "  {sev_color}{:<9}{reset} {:<26} {} days left  (expires {}, {})",
+                sev_label,
+                truncate_cell(&domain_label, 26),
+                cert.days_remaining,
+                cert.not_after,
+                cert.source
+            );
+        }
+    }
+
+    out
+}
+
+async fn enrich_legacy_snapshot(snapshot: &mut TopStatsSnapshot, client: &AdminClient) {
+    if snapshot.uptime_secs.is_none()
+        && let Ok(resp) = client.get("/v1/health").await
+        && resp.is_success()
+        && let Ok(val) = serde_json::from_str::<Value>(&resp.body)
+    {
+        snapshot.uptime_secs = json_u64(&val, &["uptime_secs", "uptime_seconds", "uptime"]);
+    }
+
+    if snapshot.upstreams.is_empty()
+        && let Ok(resp) = client.get("/v1/upstreams").await
+        && resp.is_success()
+        && let Ok(val) = serde_json::from_str::<Value>(&resp.body)
+    {
+        snapshot.upstreams = parse_upstream_groups(val.get("upstreams"));
+    }
+
+    if snapshot.waf.default_mode.is_none()
+        && let Ok(resp) = client.get("/v1/waf/status").await
+        && resp.is_success()
+        && let Ok(val) = serde_json::from_str::<Value>(&resp.body)
+    {
+        snapshot.waf.default_mode = json_str(&val, &["default_mode", "mode"]);
+        snapshot.waf.ruleset = json_str(&val, &["ruleset"]);
+        if let Some(bans) = json_u64(&val, &["active_bans"]).and_then(|n| usize::try_from(n).ok()) {
+            snapshot.waf.active_bans = bans;
+        }
+        snapshot.waf.blocked_total = json_u64(&val, &["blocked_total"]).unwrap_or(0);
+        snapshot.waf.challenged_total = json_u64(&val, &["challenged_total"]).unwrap_or(0);
+    }
+
+    if snapshot.certs.is_empty()
+        && let Ok(resp) = client.get("/v1/certs").await
+        && resp.is_success()
+        && let Ok(val) = serde_json::from_str::<Value>(&resp.body)
+    {
+        snapshot.certs = parse_cert_summaries(val.get("certs"));
+        snapshot.loaded_certs_count = snapshot.loaded_certs_count.max(snapshot.certs.len());
+    }
+}
+
+async fn fetch_top_snapshot(
+    client: &AdminClient,
+    prev_sample: Option<(u64, Instant)>,
+) -> Result<(TopStatsSnapshot, String, Option<(u64, Instant)>), CliError> {
+    let (resp, is_legacy) = client.get_stats_with_fallback().await?;
+    if !resp.is_success() {
+        return Err(CliError::AdminApi(format!(
+            "Admin API returned HTTP {}: {}",
+            resp.status,
+            resp.body.trim()
+        )));
+    }
+    let mut snapshot = TopStatsSnapshot::from_json_str(&resp.body, is_legacy)?;
+    if is_legacy {
+        enrich_legacy_snapshot(&mut snapshot, client).await;
+    }
+
+    let now = Instant::now();
+    let next_sample = snapshot.total_requests.map(|reqs| (reqs, now));
+    if snapshot.rps.is_none()
+        && let (Some(curr_reqs), Some((prev_reqs, prev_ts))) =
+            (snapshot.total_requests, prev_sample)
+    {
+        let elapsed = now.saturating_duration_since(prev_ts).as_secs_f64();
+        if elapsed > 0.05 {
+            let delta = curr_reqs.saturating_sub(prev_reqs);
+            let computed_rps = u64_to_f64(delta) / elapsed;
+            snapshot.rps = Some(computed_rps);
+        }
+    }
+
+    Ok((snapshot, resp.body, next_sample))
+}
+
+/// Executes `nginora top [--admin-sock <path>] [--admin-url <url>] [--token <bearer>] [--interval <ms>] [--once] [--json]`.
+pub async fn execute_top<W: Write>(
+    cli: &Cli,
+    args: &TopArgs,
+    stdout: &mut W,
+) -> Result<(), CliError> {
+    let use_color = io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none();
+    execute_top_with_color(cli, args, stdout, use_color).await
+}
+
+/// Executes `nginora top` with explicit ANSI color enablement (`use_color`).
+pub async fn execute_top_with_color<W: Write>(
+    cli: &Cli,
+    args: &TopArgs,
+    stdout: &mut W,
+    use_color: bool,
+) -> Result<(), CliError> {
+    let conf_path = cli.resolved_config_path();
+    let cfg_opt = load_and_validate_blocking(
+        &conf_path,
+        &cli.prefix,
+        cli.global_directives.as_deref(),
+        false,
+    )
+    .ok()
+    .map(|o| o.config);
+
+    let endpoint = resolve_top_endpoint(cli, args, cfg_opt.as_ref())?;
+    let endpoint_label = format_endpoint_label(&endpoint);
+    let mut client = AdminClient::new(endpoint);
+    if let Some(tok) = &args.token {
+        client = client.with_bearer_token(Some(tok.clone()));
+    }
+
+    if args.json {
+        let (resp, _is_legacy) = client.get_stats_with_fallback().await?;
+        if !resp.is_success() {
+            return Err(CliError::AdminApi(format!(
+                "Admin API returned HTTP {}: {}",
+                resp.status,
+                resp.body.trim()
+            )));
+        }
+        writeln!(stdout, "{}", resp.body.trim()).map_err(|e| CliError::Io(e.to_string()))?;
+        stdout.flush().map_err(|e| CliError::Io(e.to_string()))?;
+        return Ok(());
+    }
+
+    let interval_ms = args.interval_ms.max(100);
+
+    if args.once {
+        let (snapshot, _raw, _next) = fetch_top_snapshot(&client, None).await?;
+        let frame = render_top_frame(&snapshot, &endpoint_label, interval_ms, use_color);
+        write!(stdout, "{frame}").map_err(|e| CliError::Io(e.to_string()))?;
+        stdout.flush().map_err(|e| CliError::Io(e.to_string()))?;
+        return Ok(());
+    }
+
+    let interval = Duration::from_millis(interval_ms);
+    let mut prev_sample: Option<(u64, Instant)> = None;
+    if use_color {
+        let _ = write!(stdout, "\x1b[?25l");
+    }
+
+    let loop_res: Result<(), CliError> = loop {
+        match fetch_top_snapshot(&client, prev_sample).await {
+            Ok((snapshot, _raw, next_sample)) => {
+                prev_sample = next_sample;
+                let frame = render_top_frame(&snapshot, &endpoint_label, interval_ms, use_color);
+                if use_color && let Err(err) = write!(stdout, "\x1b[2J\x1b[H") {
+                    break Err(CliError::Io(err.to_string()));
+                }
+                if let Err(err) = write!(stdout, "{frame}") {
+                    break Err(CliError::Io(err.to_string()));
+                }
+                if let Err(err) = stdout.flush() {
+                    break Err(CliError::Io(err.to_string()));
+                }
+            }
+            Err(err) => break Err(err),
+        }
+
+        tokio::select! {
+            ctrl_c = tokio::signal::ctrl_c() => {
+                let _ = ctrl_c;
+                break Ok(());
+            }
+            () = tokio::time::sleep(interval) => {}
+        }
+    };
+
+    if use_color {
+        let _ = writeln!(stdout, "\x1b[?25h");
+        let _ = stdout.flush();
+    }
+
+    loop_res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, UnixListener};
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    #[test]
+    fn render_top_frame_displays_all_sections_and_tls_expiry_warnings() -> TestResult {
+        let stats_json = r#"{
+            "version": "0.2.0",
+            "pingora_version": "0.9.1",
+            "pid": 12345,
+            "epoch": 7,
+            "uptime_secs": 93784,
+            "tls_backend": "openssl",
+            "listeners": ["0.0.0.0:443"],
+            "active_connections": 42,
+            "accepted_connections": 12840,
+            "total_requests": 184920,
+            "rps": 312.5,
+            "status_codes": {"2xx": 180100, "3xx": 1200, "4xx": 3500, "5xx": 120},
+            "upstreams": [
+                {
+                    "name": "api_backend",
+                    "algorithm": "ewma",
+                    "servers": [
+                        {
+                            "addr": "10.0.1.10:8080",
+                            "weight": 2,
+                            "state": "active",
+                            "health": "healthy",
+                            "active_connections": 18,
+                            "backup": false,
+                            "last_check_latency_ms": 4.2
+                        },
+                        {
+                            "addr": "10.0.1.11:8080",
+                            "weight": 1,
+                            "state": "drain",
+                            "health": "unhealthy",
+                            "active_connections": 2,
+                            "backup": true,
+                            "last_check_latency_ms": 25.0
+                        }
+                    ]
+                }
+            ],
+            "waf": {
+                "default_mode": "block",
+                "ruleset": "owasp-crs",
+                "active_bans": 3,
+                "blocked_total": 19,
+                "challenged_total": 4,
+                "rate_limited_total": 27
+            },
+            "cache_zones": [
+                {"name": "edge_cache", "hits": 900, "misses": 100}
+            ],
+            "certs": [
+                {
+                    "domains": ["api.example.com"],
+                    "issuer": "Let's Encrypt",
+                    "not_after": "2026-12-21T00:00:00Z",
+                    "source": "acme",
+                    "days_remaining": 7
+                },
+                {
+                    "domains": ["old.example.com"],
+                    "issuer": "Self",
+                    "not_after": "2026-12-01T00:00:00Z",
+                    "source": "file",
+                    "days_remaining": -2
+                }
+            ]
+        }"#;
+
+        let snap = TopStatsSnapshot::from_json_str(stats_json, false)?;
+        let plain = render_top_frame(&snap, "unix:/run/nginora/admin.sock", 1000, false);
+
+        assert!(plain.contains("NGINORA TOP  v0.2.0 (pingora/0.9.1)"));
+        assert!(plain.contains("Epoch: 7"));
+        assert!(plain.contains("PID: 12345"));
+        assert!(plain.contains("Uptime: 1d 02h 03m 04s"));
+        assert!(plain.contains("Active Conns: 42"));
+        assert!(plain.contains("Accepted: 12,840"));
+        assert!(plain.contains("Total Reqs: 184,920"));
+        assert!(plain.contains("RPS: 312.5/s"));
+        assert!(plain.contains("2xx=180,100"));
+        assert!(plain.contains("5xx=120"));
+        assert!(plain.contains("api_backend"));
+        assert!(plain.contains("10.0.1.10:8080"));
+        assert!(plain.contains("healthy"));
+        assert!(plain.contains("4.2ms"));
+        assert!(plain.contains("10.0.1.11:8080"));
+        assert!(plain.contains("drain"));
+        assert!(plain.contains("Mode: block"));
+        assert!(plain.contains("Active Bans: 3"));
+        assert!(plain.contains("Blocked: 19"));
+        assert!(plain.contains("Rate-Limited: 27"));
+        assert!(plain.contains("edge_cache"));
+        assert!(plain.contains("hit_rate=90.0%"));
+        assert!(plain.contains("CRITICAL  api.example.com"));
+        assert!(plain.contains("EXPIRED   old.example.com"));
+
+        let colored = render_top_frame(&snap, "unix:/run/nginora/admin.sock", 1000, true);
+        assert!(colored.contains("\x1b[1;36mNGINORA TOP\x1b[0m"));
+        assert!(colored.contains("\x1b[1;31mEXPIRED"));
+
+        // Also verify nested `nginora-admin` StatsResponse schema (`connections`, `requests.status_buckets`, `hit_rate: 0.85`)
+        let nested_stats_json = r#"{
+            "uptime_secs": 3600,
+            "epoch": 11,
+            "tls_backend": "rustls",
+            "connections": {"active": 15, "accepted": 900},
+            "requests": {
+                "total": 4200,
+                "rps": 75.0,
+                "status_buckets": {"status_2xx": 4000, "status_3xx": 50, "status_4xx": 140, "status_5xx": 10, "other": 0}
+            },
+            "upstreams": [],
+            "waf": {"mode": "detect_only", "ruleset": "owasp-crs", "active_bans": 0, "blocked_total": 3, "challenged_total": 1, "rate_limited_total": 8},
+            "cache_zones": [{"name": "assets", "hits": 85, "misses": 15, "hit_rate": 0.85}],
+            "certs": []
+        }"#;
+        let nested_snap = TopStatsSnapshot::from_json_str(nested_stats_json, false)?;
+        let nested_frame = render_top_frame(&nested_snap, "http://127.0.0.1:9090", 1000, false);
+        assert!(nested_frame.contains("Epoch: 11"));
+        assert!(nested_frame.contains("Active Conns: 15"));
+        assert!(nested_frame.contains("Accepted: 900"));
+        assert!(nested_frame.contains("Total Reqs: 4,200"));
+        assert!(nested_frame.contains("RPS: 75.0/s"));
+        assert!(nested_frame.contains("2xx=4,000"));
+        assert!(nested_frame.contains("5xx=10"));
+        assert!(nested_frame.contains("Mode: detect_only"));
+        assert!(nested_frame.contains("hit_rate=85.0%"));
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn execute_top_once_and_json_over_mock_uds_with_status_fallback() -> TestResult {
+        let dir = tempfile::Builder::new()
+            .prefix("ngn-top-")
+            .tempdir_in("/tmp")?;
+        let sock_path = dir.path().join("admin.sock");
+        let conf_path = dir.path().join("nginora.conf");
+        fs::write(&conf_path, "")?;
+
+        let stats_payload = r#"{"version":"0.1.1","pingora_version":"0.9.1","pid":777,"epoch":3,"uptime_secs":120,"tls_backend":"openssl","active_connections":9,"accepted_connections":55,"total_requests":400,"rps":12.3,"status_codes":{"2xx":390,"3xx":2,"4xx":7,"5xx":1},"upstreams":[],"waf":{"default_mode":"block","ruleset":"owasp-crs","active_bans":1,"blocked_total":2,"challenged_total":0,"rate_limited_total":5},"certs":[]}"#;
+        let legacy_status_payload = r#"{"pid":888,"version":"0.1.0","pingora_version":"0.9.1","tls_backend":"openssl","epoch":2,"active_connections":4,"listeners":["0.0.0.0:80"],"loaded_certs":1,"overlay_bans":2,"overlay_upstream_overrides":0}"#;
+
+        match UnixListener::bind(&sock_path) {
+            Ok(listener) => {
+                let server = tokio::spawn(async move {
+                    // Request 1: --json hits /v1/stats (200)
+                    // Request 2: --once hits /v1/stats (404) -> falls back to /v1/status (200)
+                    //            plus optional enrichment calls (/v1/health, /v1/upstreams, /v1/waf/status, /v1/certs)
+                    for step in 0..6 {
+                        let Ok((mut stream, _)) = listener.accept().await else {
+                            break;
+                        };
+                        let mut buf = [0_u8; 2048];
+                        let n = stream.read(&mut buf).await.unwrap_or(0);
+                        let req = String::from_utf8_lossy(buf.get(..n).unwrap_or(&[]));
+                        let (status, reason, body) = if step == 0 && req.contains("GET /v1/stats ")
+                        {
+                            (200, "OK", stats_payload)
+                        } else if req.contains("GET /v1/stats ") {
+                            (404, "Not Found", "{\"error\":\"not found\"}")
+                        } else if req.contains("GET /v1/status ") {
+                            (200, "OK", legacy_status_payload)
+                        } else {
+                            (404, "Not Found", "{}")
+                        };
+                        let wire = format!(
+                            "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = stream.write_all(wire.as_bytes()).await;
+                        let _ = stream.shutdown().await;
+                    }
+                });
+
+                let cli = Cli::try_parse_iter(["nginora", "-c", &conf_path.to_string_lossy()])?;
+
+                // 1. `--json` against `/v1/stats`
+                let mut json_out = Vec::new();
+                match execute_top(
+                    &cli,
+                    &TopArgs {
+                        admin_sock: Some(sock_path.clone()),
+                        admin_url: None,
+                        token: Some("top-secret-tok".to_owned()),
+                        interval_ms: 500,
+                        once: false,
+                        json: true,
+                    },
+                    &mut json_out,
+                )
+                .await
+                {
+                    Ok(()) => {}
+                    Err(CliError::AdminApi(ref msg)) if msg.contains("Operation not permitted") => {
+                        server.abort();
+                        return Ok(());
+                    }
+                    Err(err) => {
+                        server.abort();
+                        return Err(err.into());
+                    }
+                }
+                let json_str = String::from_utf8(json_out)?;
+                assert_eq!(json_str.trim(), stats_payload);
+
+                // 2. `--once` falling back from `/v1/stats` (404) to `/v1/status` (200)
+                let mut once_out = Vec::new();
+                execute_top_with_color(
+                    &cli,
+                    &TopArgs {
+                        admin_sock: Some(sock_path),
+                        admin_url: None,
+                        token: None,
+                        interval_ms: 500,
+                        once: true,
+                        json: false,
+                    },
+                    &mut once_out,
+                    false,
+                )
+                .await?;
+                let rendered = String::from_utf8(once_out)?;
+                assert!(rendered.contains("NGINORA TOP  v0.1.0"));
+                assert!(rendered.contains("Epoch: 2"));
+                assert!(rendered.contains("PID: 888"));
+                assert!(rendered.contains("[legacy /v1/status]"));
+                assert!(rendered.contains("Active Conns: 4"));
+                assert!(rendered.contains("Active Bans: 2"));
+
+                server.await?;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+                // Fallback to loopback TCP in restricted AF_UNIX sandboxes
+                let listener = match TcpListener::bind("127.0.0.1:0").await {
+                    Ok(l) => l,
+                    Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => return Ok(()),
+                    Err(e) => return Err(e.into()),
+                };
+                let addr = listener.local_addr()?.to_string();
+                let server = tokio::spawn(async move {
+                    if let Ok((mut stream, _)) = listener.accept().await {
+                        let mut buf = [0_u8; 1024];
+                        let _ = stream.read(&mut buf).await;
+                        let wire = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{stats_payload}",
+                            stats_payload.len()
+                        );
+                        let _ = stream.write_all(wire.as_bytes()).await;
+                        let _ = stream.shutdown().await;
+                    }
+                });
+                let cli = Cli::try_parse_iter(["nginora", "-c", &conf_path.to_string_lossy()])?;
+                let mut out = Vec::new();
+                execute_top_with_color(
+                    &cli,
+                    &TopArgs {
+                        admin_sock: None,
+                        admin_url: Some(format!("http://{addr}")),
+                        token: None,
+                        interval_ms: 1000,
+                        once: true,
+                        json: false,
+                    },
+                    &mut out,
+                    false,
+                )
+                .await?;
+                let rendered = String::from_utf8(out)?;
+                assert!(rendered.contains("NGINORA TOP  v0.1.1"));
+                server.await?;
+            }
+            Err(err) => return Err(err.into()),
+        }
+
+        Ok(())
+    }
 }

@@ -182,6 +182,8 @@ pub enum Command {
     ExplainRoute(ExplainRouteArgs),
     /// Communicate ergonomically with the local Control Plane Admin API socket.
     Api(ApiArgs),
+    /// Display a live terminal dashboard of proxy, upstream, WAF, and TLS metrics.
+    Top(TopArgs),
 }
 
 /// Arguments for `nginora fmt`.
@@ -346,6 +348,34 @@ pub enum ApiAction {
     Metrics,
 }
 
+/// Arguments for `nginora top`.
+#[derive(Debug, Clone, Args)]
+pub struct TopArgs {
+    /// Path to the Admin API Unix Domain Socket (overrides config/default).
+    #[arg(long = "admin-sock", value_name = "PATH", conflicts_with = "admin_url")]
+    pub admin_sock: Option<PathBuf>,
+
+    /// Admin API URL or TCP endpoint (e.g. `http://127.0.0.1:9090` or `https://127.0.0.1:9443`).
+    #[arg(long = "admin-url", value_name = "URL")]
+    pub admin_url: Option<String>,
+
+    /// Bearer token for authenticating against the Admin API (overrides `NGINORA_ADMIN_TOKEN`).
+    #[arg(long = "token", value_name = "BEARER")]
+    pub token: Option<String>,
+
+    /// Refresh interval in milliseconds (default: `1000`, minimum: `100`).
+    #[arg(long = "interval", value_name = "MS", default_value_t = 1000)]
+    pub interval_ms: u64,
+
+    /// Render a single dashboard frame and exit `0`.
+    #[arg(long = "once")]
+    pub once: bool,
+
+    /// Output the raw JSON telemetry snapshot and exit `0`.
+    #[arg(long = "json")]
+    pub json: bool,
+}
+
 impl Cli {
     /// Parses CLI arguments from an arbitrary iterator (used by tests and `main`).
     pub fn try_parse_iter<I, T>(iter: I) -> Result<Self, clap::Error>
@@ -447,4 +477,88 @@ pub fn format_version_verbose() -> String {
         upgrade = DEFAULT_UPGRADE_SOCK,
         admin = DEFAULT_ADMIN_SOCK,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    #[test]
+    fn parses_top_subcommand_defaults_and_flags() -> TestResult {
+        let default_top = Cli::try_parse_iter(["nginora", "top"])?;
+        match default_top.command {
+            Some(Command::Top(args)) => {
+                assert!(args.admin_sock.is_none());
+                assert!(args.admin_url.is_none());
+                assert!(args.token.is_none());
+                assert_eq!(args.interval_ms, 1000);
+                assert!(!args.once);
+                assert!(!args.json);
+            }
+            other => return Err(format!("unexpected command: {other:?}").into()),
+        }
+
+        let sock_top = Cli::try_parse_iter([
+            "nginora",
+            "top",
+            "--admin-sock",
+            "/run/nginora/custom.sock",
+            "--token",
+            "secret-bearer",
+            "--interval",
+            "250",
+            "--once",
+            "--json",
+        ])?;
+        match sock_top.command {
+            Some(Command::Top(args)) => {
+                assert_eq!(
+                    args.admin_sock.as_deref(),
+                    Some(Path::new("/run/nginora/custom.sock"))
+                );
+                assert!(args.admin_url.is_none());
+                assert_eq!(args.token.as_deref(), Some("secret-bearer"));
+                assert_eq!(args.interval_ms, 250);
+                assert!(args.once);
+                assert!(args.json);
+            }
+            other => return Err(format!("unexpected command: {other:?}").into()),
+        }
+
+        let url_top = Cli::try_parse_iter([
+            "nginora",
+            "top",
+            "--admin-url",
+            "https://127.0.0.1:9443",
+            "--interval",
+            "500",
+        ])?;
+        match url_top.command {
+            Some(Command::Top(args)) => {
+                assert!(args.admin_sock.is_none());
+                assert_eq!(args.admin_url.as_deref(), Some("https://127.0.0.1:9443"));
+                assert_eq!(args.interval_ms, 500);
+                assert!(!args.once);
+                assert!(!args.json);
+            }
+            other => return Err(format!("unexpected command: {other:?}").into()),
+        }
+
+        assert!(
+            Cli::try_parse_iter([
+                "nginora",
+                "top",
+                "--admin-sock",
+                "/tmp/a.sock",
+                "--admin-url",
+                "http://127.0.0.1:9090",
+            ])
+            .is_err(),
+            "--admin-sock and --admin-url must conflict"
+        );
+
+        Ok(())
+    }
 }
