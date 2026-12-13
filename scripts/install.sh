@@ -4,12 +4,13 @@ set -eu
 # Nginora universal Linux installer & zero-downtime upgrader
 # Usage:
 #   curl -fsSL https://nginora.com/install.sh | sudo sh
-#   curl -fsSL https://nginora.com/install.sh | sudo sh -s -- --version v0.1.0
+#   curl -fsSL https://nginora.com/install.sh | sudo sh -s -- --version v0.2.0
 #   curl -fsSL https://nginora.com/install.sh | sh -s -- --no-systemd
 
 NGINORA_BASE_URL="${NGINORA_BASE_URL:-}"
 NGINORA_GITHUB_REPO="${NGINORA_GITHUB_REPO:-dev2k6/nginora}"
 NGINORA_VERSION="${NGINORA_VERSION:-}"
+NGINORA_ARCH="${NGINORA_ARCH:-}"
 NGINORA_METHOD="${NGINORA_METHOD:-auto}"
 NGINORA_BIN_DIR="${NGINORA_BIN_DIR:-}"
 NO_SYSTEMD=0
@@ -48,7 +49,8 @@ Usage:
   curl -fsSL https://nginora.com/install.sh | sudo sh -s -- [OPTIONS]
 
 Options:
-  --version <tag>       Pin release version (e.g. v0.1.0); defaults to latest
+  --version <tag>       Pin release version (e.g. v0.2.0); defaults to latest
+  --arch <arch>         Override architecture: amd64 | x86_64 | arm64 | aarch64
   --method <mode>       auto | deb | rpm | tar (default: auto)
   --base-url <url>      Override release mirror base URL
   --bin-dir <dir>       Target bin dir for --no-systemd / non-root installs
@@ -71,6 +73,15 @@ parse_args() {
                 ;;
             --version=*)
                 NGINORA_VERSION="${1#--version=}"
+                shift
+                ;;
+            --arch)
+                [ $# -ge 2 ] || die "--arch requires an argument"
+                NGINORA_ARCH="$2"
+                shift 2
+                ;;
+            --arch=*)
+                NGINORA_ARCH="${1#--arch=}"
                 shift
                 ;;
             --method)
@@ -161,7 +172,7 @@ fetch_text() {
 }
 
 detect_arch() {
-    raw_arch="$(uname -m)"
+    raw_arch="${NGINORA_ARCH:-$(uname -m)}"
     case "$raw_arch" in
         x86_64|amd64)
             ARCH="x86_64"
@@ -174,7 +185,7 @@ detect_arch() {
             RPM_ARCH="aarch64"
             ;;
         *)
-            die "Unsupported CPU architecture: $raw_arch (supported: x86_64, aarch64)"
+            die "Unsupported CPU architecture: $raw_arch (supported: x86_64/amd64, aarch64/arm64)"
             ;;
     esac
 }
@@ -244,7 +255,7 @@ resolve_version() {
         esac
     fi
 
-    die "Failed to resolve latest release from https://github.com/${NGINORA_GITHUB_REPO}/releases (verify the repo is public and has a published release, or pass --version v0.1.0)"
+    die "Failed to resolve latest release from https://github.com/${NGINORA_GITHUB_REPO}/releases (verify the repo is public and has a published release, or pass --version v0.2.0)"
 }
 
 sha256_file() {
@@ -267,7 +278,7 @@ verify_checksum_and_sig() {
     log "Verifying SHA-256 checksum for ${artifact_name}..."
     fetch_to_file "${base_url}/SHA256SUMS" "$sums_file" || die "Failed to download ${base_url}/SHA256SUMS"
 
-    expected_hash="$(awk -v name="$artifact_name" '$2 == name || $2 == ("*" name) { print $1; exit }' "$sums_file")"
+    expected_hash="$(awk -v name="$artifact_name" '$2 == name || $2 == ("*" name) || $2 == ("./" name) { print $1; exit }' "$sums_file")"
     [ -n "$expected_hash" ] || die "SHA256SUMS does not contain an entry for ${artifact_name}"
 
     actual_hash="$(sha256_file "$artifact_file")"
@@ -537,7 +548,7 @@ main() {
     resolve_version
 
     TMP_DIR="$(mktemp -d 2>/dev/null || mktemp -d -t nginora-install)"
-    log "Installing Nginora ${NGINORA_VERSION} (${ARCH}, ${LIBC})..."
+    log "Installing Nginora ${NGINORA_VERSION} (${ARCH}/${DEB_ARCH}, ${LIBC})..."
 
     method="$NGINORA_METHOD"
     if [ "$method" = "auto" ]; then
