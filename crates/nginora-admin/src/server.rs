@@ -32,6 +32,7 @@ use tracing::{error, info, warn};
 use zeroize::Zeroizing;
 
 use crate::auth::{AuthConfig, ClientCertIdentity, ConnectionPeer, UnixPeerCredInfo};
+use crate::cluster::ClusterSyncClient;
 use crate::coordinator::ControlPlaneCoordinator;
 use crate::error::AdminError;
 use crate::routes::build_router;
@@ -474,8 +475,21 @@ pub fn spawn_isolated_admin_runtime_with_upgrade(
                     let server = AdminServer::new(Arc::clone(&coordinator));
                     match server.spawn_from_config().await {
                         Ok(handle) => {
+                            let cluster_handle = coordinator
+                                .current_snapshot()
+                                .config
+                                .cluster
+                                .as_ref()
+                                .filter(|c| !c.nodes.is_empty() && c.secret.is_some())
+                                .map(|_| {
+                                    ClusterSyncClient::new(Arc::clone(&coordinator))
+                                        .spawn(shutdown_rx.clone())
+                                });
                             let _ = shutdown_rx.changed().await;
                             handle.shutdown();
+                            if let Some(ch) = cluster_handle {
+                                let _ = ch.await;
+                            }
                             break;
                         }
                         Err(err)

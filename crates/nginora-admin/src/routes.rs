@@ -4,11 +4,13 @@
 //! and browser CSRF / cross-origin defenses (`NGN-SEC-038`, `NGN-SEC-039`).
 
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::body::Bytes;
-use axum::extract::{DefaultBodyLimit, Extension, Path, Query, Request, State};
+use axum::extract::{DefaultBodyLimit, Extension, OriginalUri, Path, Query, Request, State};
 use axum::http::header::{
-    AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, ETAG, HOST, ORIGIN, X_CONTENT_TYPE_OPTIONS,
+    AUTHORIZATION, CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, ETAG, HOST, ORIGIN,
+    REFERRER_POLICY, X_CONTENT_TYPE_OPTIONS, X_FRAME_OPTIONS,
 };
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
@@ -18,14 +20,19 @@ use axum::{Json, Router};
 use tokio::sync::Semaphore;
 
 use crate::auth::{ActorIdentity, ConnectionPeer, Role, parse_if_match_epoch};
+use crate::cluster::{
+    CLUSTER_REPLAY_WINDOW_SECS, CLUSTER_SIGNATURE_HEADER, CLUSTER_TIMESTAMP_HEADER,
+    verify_cluster_signature,
+};
 use crate::coordinator::ControlPlaneCoordinator;
+use crate::dashboard::{DASHBOARD_APP_JS, DASHBOARD_HTML};
 use crate::error::AdminError;
 use crate::models::{
     AddUpstreamServerRequest, AuditListResponse, AuditQuery, CachePurgeRequest, CertListResponse,
-    CertUploadRequest, CidrQuery, CreateWafBanRequest, GetConfigQuery, HealthResponse,
-    OverlayResponse, PatchUpstreamServerRequest, PatchWafModeRequest, ReloadConfigQuery,
-    RollbackRequest, RouteExplainRequest, ServerAddrQuery, UpstreamListResponse,
-    WafBansListResponse,
+    CertUploadRequest, CidrQuery, ClusterStateResponse, ClusterSyncRequest, ClusterSyncResponse,
+    CreateWafBanRequest, GetConfigQuery, HealthResponse, OverlayResponse,
+    PatchUpstreamServerRequest, PatchWafModeRequest, ReloadConfigQuery, RollbackRequest,
+    RouteExplainRequest, ServerAddrQuery, StatsResponse, UpstreamListResponse, WafBansListResponse,
 };
 use crate::render::render_config_as_conf;
 
@@ -52,10 +59,12 @@ pub fn build_router(coordinator: Arc<ControlPlaneCoordinator>) -> Router {
     };
 
     let control_routes = Router::new()
-        // System (3 OpenAPI endpoints)
+        // System (3 OpenAPI endpoints + telemetry stats + cluster state)
         .route("/v1/health", get(get_health))
         .route("/v1/status", get(get_status))
+        .route("/v1/stats", get(get_stats))
         .route("/v1/metrics", get(get_metrics))
+        .route("/v1/cluster/state", get(get_cluster_state))
         // Config read + rollback
         .route("/v1/config", get(get_config))
         .route("/v1/config/rollback", post(rollback_config))
@@ -103,11 +112,18 @@ pub fn build_router(coordinator: Arc<ControlPlaneCoordinator>) -> Router {
         .route("/v1/config/diff", post(diff_config))
         .route("/v1/config/reload", post(reload_config))
         .route("/v1/certs/upload", post(upload_cert))
+        .route("/v1/cluster/sync", post(post_cluster_sync))
         .layer(DefaultBodyLimit::max(CONFIG_CERT_BODY_LIMIT));
 
     let v1 = control_routes.merge(large_payload_routes).with_state(state);
 
+    let dashboard_routes = Router::new()
+        .route("/dashboard", get(get_dashboard_html))
+        .route("/dashboard/", get(get_dashboard_html))
+        .route("/dashboard/app.js", get(get_dashboard_js));
+
     Router::new()
+        .merge(dashboard_routes)
         .merge(v1.clone())
         .nest("/api", v1)
         .layer(middleware::from_fn_with_state(
@@ -156,8 +172,15 @@ fn check_csrf_and_host_policy(
         ));
     }
 
-    // 2. Reject browser `Origin` headers (Admin API is a non-CORS CLI/machine Control Plane).
-    if headers.contains_key(ORIGIN) {
+    // 2. Reject cross-origin browser `Origin` headers (Admin API is a non-CORS Control Plane;
+    //    permit strictly same-origin requests originating from the embedded `/dashboard` UI).
+    if let Some(raw_origin) = headers.get(ORIGIN).and_then(|v| v.to_str().ok())
+        && !is_same_origin_request(
+            raw_origin,
+            headers.get(HOST).and_then(|v| v.to_str().ok()),
+            coord.admin_config().ssl,
+        )
+    {
         return Err(AdminError::forbidden(
             "NGN-E0403",
             "browser Origin header rejected by Admin API CSRF protection",
@@ -238,6 +261,25 @@ fn check_csrf_and_host_policy(
     }
 
     Ok(())
+}
+
+fn is_same_origin_request(raw_origin: &str, host_header: Option<&str>, ssl: bool) -> bool {
+    let Some(host) = host_header.map(str::trim).filter(|h| !h.is_empty()) else {
+        return false;
+    };
+    let expected_scheme = if ssl { "https://" } else { "http://" };
+    let Some(authority) = raw_origin.trim().strip_prefix(expected_scheme) else {
+        return false;
+    };
+    if authority.is_empty()
+        || authority.contains('/')
+        || authority.contains('?')
+        || authority.contains('#')
+        || authority.contains('@')
+    {
+        return false;
+    }
+    authority.eq_ignore_ascii_case(host)
 }
 
 fn is_loopback_admin_listen(listen: &str) -> bool {
@@ -335,6 +377,20 @@ async fn get_status(
         Role::Viewer,
     )?;
     Ok(Json(state.coord.status().await))
+}
+
+async fn get_stats(
+    State(state): State<RouterState>,
+    peer: Option<Extension<ConnectionPeer>>,
+    headers: HeaderMap,
+) -> Result<Json<StatsResponse>, AdminError> {
+    let _actor = auth_check(
+        &state.coord,
+        peer.as_ref().map(|e| &e.0),
+        &headers,
+        Role::Viewer,
+    )?;
+    Ok(Json(state.coord.stats().await))
 }
 
 async fn get_metrics(
@@ -947,4 +1003,119 @@ async fn get_audit(
         verification,
         entries,
     }))
+}
+
+// ============================================================================
+// Embedded Dashboard Handlers
+// ============================================================================
+
+async fn get_dashboard_html() -> Response {
+    (
+        StatusCode::OK,
+        [
+            (
+                CONTENT_TYPE,
+                HeaderValue::from_static("text/html; charset=utf-8"),
+            ),
+            (
+                CONTENT_SECURITY_POLICY,
+                HeaderValue::from_static(
+                    "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; form-action 'none'; base-uri 'none'; frame-ancestors 'none'",
+                ),
+            ),
+            (X_FRAME_OPTIONS, HeaderValue::from_static("DENY")),
+            (REFERRER_POLICY, HeaderValue::from_static("no-referrer")),
+        ],
+        DASHBOARD_HTML,
+    )
+        .into_response()
+}
+
+async fn get_dashboard_js() -> Response {
+    (
+        StatusCode::OK,
+        [
+            (
+                CONTENT_TYPE,
+                HeaderValue::from_static("application/javascript; charset=utf-8"),
+            ),
+            (
+                CONTENT_SECURITY_POLICY,
+                HeaderValue::from_static(
+                    "default-src 'none'; script-src 'self'; base-uri 'none'; frame-ancestors 'none'",
+                ),
+            ),
+            (X_FRAME_OPTIONS, HeaderValue::from_static("DENY")),
+            (REFERRER_POLICY, HeaderValue::from_static("no-referrer")),
+        ],
+        DASHBOARD_APP_JS,
+    )
+        .into_response()
+}
+
+// ============================================================================
+// Multi-Node Cluster State Synchronization Handlers
+// ============================================================================
+
+async fn post_cluster_sync(
+    State(state): State<RouterState>,
+    OriginalUri(uri): OriginalUri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<ClusterSyncResponse>, AdminError> {
+    let snap = state.coord.current_snapshot();
+    let cluster_secret = snap.config.cluster.as_ref().and_then(|c| c.secret.as_ref());
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+
+    let _ts = verify_cluster_signature(
+        cluster_secret,
+        &headers,
+        "POST",
+        uri.path(),
+        &body,
+        now,
+        CLUSTER_REPLAY_WINDOW_SECS,
+    )?;
+
+    let payload: ClusterSyncRequest = serde_json::from_slice(&body)
+        .map_err(|err| AdminError::bad_request(format!("invalid cluster sync JSON body: {err}")))?;
+    let resp = state.coord.apply_cluster_sync(payload).await?;
+    Ok(Json(resp))
+}
+
+async fn get_cluster_state(
+    State(state): State<RouterState>,
+    OriginalUri(uri): OriginalUri,
+    peer: Option<Extension<ConnectionPeer>>,
+    headers: HeaderMap,
+) -> Result<Json<ClusterStateResponse>, AdminError> {
+    if headers.contains_key(CLUSTER_SIGNATURE_HEADER)
+        || headers.contains_key(CLUSTER_TIMESTAMP_HEADER)
+    {
+        let snap = state.coord.current_snapshot();
+        let cluster_secret = snap.config.cluster.as_ref().and_then(|c| c.secret.as_ref());
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let _ts = verify_cluster_signature(
+            cluster_secret,
+            &headers,
+            "GET",
+            uri.path(),
+            b"",
+            now,
+            CLUSTER_REPLAY_WINDOW_SECS,
+        )?;
+    } else {
+        let _actor = auth_check(
+            &state.coord,
+            peer.as_ref().map(|e| &e.0),
+            &headers,
+            Role::Viewer,
+        )?;
+    }
+
+    Ok(Json(state.coord.export_cluster_state().await))
 }

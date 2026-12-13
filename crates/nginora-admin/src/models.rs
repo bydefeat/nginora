@@ -1,5 +1,7 @@
 //! OpenAPI 3.1.0 request and response models for `/v1/*` (`docs/api/openapi-admin-v1.yaml`).
 
+use std::collections::BTreeMap;
+
 use nginora_config::{
     ConfigDiff, ReloadTier, RuntimeOverlay, SecretString, ServerOverrideState, WafMode,
 };
@@ -464,4 +466,283 @@ pub struct AuditListResponse {
     pub verification: AuditVerification,
     /// Recent tamper-evident audit log entries.
     pub entries: Vec<AuditEntry>,
+}
+
+// ============================================================================
+// Telemetry Snapshot (`GET /v1/stats`)
+// ============================================================================
+
+/// Downstream connection counters reported in [`StatsResponse`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConnectionStats {
+    /// Currently active downstream connections.
+    pub active: u64,
+    /// Cumulative accepted downstream connections since process start.
+    pub accepted: u64,
+}
+
+/// HTTP response status-class breakdown reported in [`RequestStats`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StatusBucketStats {
+    /// Count of `2xx` responses.
+    pub status_2xx: u64,
+    /// Count of `3xx` responses.
+    pub status_3xx: u64,
+    /// Count of `4xx` responses.
+    pub status_4xx: u64,
+    /// Count of `5xx` responses.
+    pub status_5xx: u64,
+    /// Count of `1xx` or other responses.
+    pub other: u64,
+}
+
+/// Aggregated HTTP request throughput and status breakdown reported in [`StatsResponse`].
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct RequestStats {
+    /// Total requests handled.
+    pub total: u64,
+    /// Estimated requests per second.
+    pub rps: f64,
+    /// Status code bucket breakdown.
+    pub status_buckets: StatusBucketStats,
+}
+
+/// Aggregated WAF and rate-limiting telemetry in [`StatsResponse`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WafStatsSummary {
+    /// Default HTTP-level WAF enforcement mode.
+    pub mode: WafMode,
+    /// Active WAF ruleset identifier.
+    pub ruleset: String,
+    /// Count of active unexpired dynamic IP/CIDR bans.
+    pub active_bans: usize,
+    /// Total Stage-2 inspected requests.
+    pub inspected_total: u64,
+    /// Total blocked requests (`403`).
+    pub blocked_total: u64,
+    /// Total JS/PoW challenges served (`503`).
+    pub challenged_total: u64,
+    /// Total requests rejected by rate limits (`429`/`503`).
+    pub rate_limited_total: u64,
+    /// Total requests rejected by connection limits (`503`).
+    pub conn_limited_total: u64,
+    /// Total detect-only rule matches.
+    pub detect_only_total: u64,
+    /// Configured `limit_req_zone` summaries.
+    pub rate_limit_zones: Vec<RateLimitZoneSummary>,
+}
+
+/// Per-cache-zone hit/miss statistics reported in [`StatsResponse`].
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct CacheZoneStats {
+    /// Cache zone name.
+    pub name: String,
+    /// Configured in-memory budget in bytes.
+    pub memory_bytes: u64,
+    /// Configured disk cache cap in bytes, if disk persistence is enabled.
+    pub max_disk_bytes: Option<u64>,
+    /// Cache hit count (`HIT` / `REVALIDATED`).
+    pub hits: u64,
+    /// Cache miss count (`MISS` / `EXPIRED`).
+    pub misses: u64,
+    /// Cache bypass/stale count (`BYPASS` / `STALE`).
+    pub bypasses: u64,
+    /// Total lookups in this zone.
+    pub total_requests: u64,
+    /// Hit ratio in `[0.0, 1.0]`.
+    pub hit_rate: f64,
+}
+
+/// TLS / ACME certificate expiration countdown entry in [`StatsResponse`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CertExpiryStats {
+    /// Covered DNS SANs / CNs.
+    pub domains: Vec<String>,
+    /// Issuing CA label.
+    pub issuer: String,
+    /// Expiration timestamp (RFC 3339).
+    pub not_after: String,
+    /// Origin (`"file"`, `"acme"`, or `"api"`).
+    pub source: String,
+    /// Whole days remaining until expiration (negative if expired).
+    pub days_remaining: i64,
+    /// Whole seconds remaining until expiration (negative if expired).
+    pub seconds_remaining: i64,
+    /// `true` if `seconds_remaining <= 0`.
+    pub expired: bool,
+}
+
+/// Multi-node cluster sync status summary in [`StatsResponse`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClusterStatsSummary {
+    /// `true` if `cluster {}` is configured with at least one peer URL.
+    pub configured: bool,
+    /// Total configured peer node URLs.
+    pub peer_count: usize,
+    /// Peers that succeeded in the most recent sync cycle.
+    pub healthy_peers: usize,
+    /// Unix timestamp (seconds) of the last completed cluster sync attempt.
+    pub last_sync_unix: Option<u64>,
+    /// Current local cluster overlay revision clock.
+    pub overlay_revision: u64,
+}
+
+/// Optional live Data Plane telemetry sample returned by `RuntimeHooks::stats_sample`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct RuntimeStatsSample {
+    /// Currently active downstream connections.
+    pub active_connections: u64,
+    /// Cumulative accepted downstream connections.
+    pub accepted_connections: u64,
+    /// Total handled HTTP requests (when provided explicitly).
+    pub total_requests: u64,
+    /// Optional instantaneous RPS override (computed automatically when `None`).
+    pub rps: Option<f64>,
+    /// `2xx` response count.
+    pub status_2xx: u64,
+    /// `3xx` response count.
+    pub status_3xx: u64,
+    /// `4xx` response count.
+    pub status_4xx: u64,
+    /// `5xx` response count.
+    pub status_5xx: u64,
+    /// `1xx`/other response count.
+    pub status_other: u64,
+    /// Optional WAF blocked override.
+    pub waf_blocked_total: Option<u64>,
+    /// Optional WAF challenged override.
+    pub waf_challenged_total: Option<u64>,
+    /// Optional WAF rate-limited override.
+    pub waf_rate_limited_total: Option<u64>,
+    /// Optional per-zone cache hit/miss stats.
+    pub cache_zones: Vec<CacheZoneStats>,
+}
+
+/// Structured telemetry snapshot response for `GET /v1/stats`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StatsResponse {
+    /// Process uptime in seconds.
+    pub uptime_secs: u64,
+    /// Active monotonic configuration snapshot epoch.
+    pub epoch: u64,
+    /// Active TLS backend (`"openssl"`, `"boringssl"`, `"rustls"`).
+    pub tls_backend: String,
+    /// Downstream connection gauges/counters.
+    pub connections: ConnectionStats,
+    /// Request throughput and status bucket breakdown.
+    pub requests: RequestStats,
+    /// Per-upstream cluster and peer health/latency/connection state.
+    pub upstreams: Vec<UpstreamSummary>,
+    /// Aggregated WAF and rate-limit counters.
+    pub waf: WafStatsSummary,
+    /// Cache zone hit rates and capacity budgets.
+    pub cache_zones: Vec<CacheZoneStats>,
+    /// TLS and ACME certificate expiry countdowns.
+    pub certs: Vec<CertExpiryStats>,
+    /// Multi-node cluster synchronization summary.
+    pub cluster: ClusterStatsSummary,
+}
+
+// ============================================================================
+// Multi-Node Cluster State Synchronization (`/v1/cluster/*`)
+// ============================================================================
+
+/// Replicated ACME HTTP-01 challenge token entry (`/.well-known/acme-challenge/<token>`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClusterAcmeHttp01Token {
+    /// RFC 8555 challenge token.
+    pub token: String,
+    /// Key authorization response payload.
+    pub key_authorization: String,
+    /// Optional expiration timestamp in Unix epoch seconds.
+    pub expires_at_unix: Option<u64>,
+}
+
+/// Signed peer state synchronization payload pushed via `POST /v1/cluster/sync`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClusterSyncRequest {
+    /// Logical identifier of the originating peer node.
+    pub node_id: String,
+    /// Sender wall-clock Unix timestamp (seconds).
+    pub sent_at_unix: u64,
+    /// Originating node's active configuration snapshot epoch.
+    pub snapshot_epoch: u64,
+    /// Monotonic overlay Lamport revision clock.
+    pub overlay_revision: u64,
+    /// Active runtime overlay (dynamic WAF IP bans, upstream overrides, WAF mode overrides).
+    pub overlay: RuntimeOverlay,
+    /// RFC 3339 creation timestamps keyed by canonical ban CIDR.
+    #[serde(default)]
+    pub ban_created_at: BTreeMap<String, String>,
+    /// Recent IP ban revocation tombstones (`cidr -> revoked_at_unix`) preventing stale resurrection.
+    #[serde(default)]
+    pub revoked_bans: BTreeMap<String, u64>,
+    /// Active ACME HTTP-01 challenge tokens to replicate across peers.
+    #[serde(default)]
+    pub acme_http01_tokens: Vec<ClusterAcmeHttp01Token>,
+}
+
+/// Response returned by `POST /v1/cluster/sync`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClusterSyncResponse {
+    /// `true` when the payload passed HMAC authentication and was merged.
+    pub accepted: bool,
+    /// `true` when the receiving node's `RuntimeOverlay` changed and triggered an atomic snapshot commit.
+    pub overlay_updated: bool,
+    /// Receiver's active snapshot epoch after merge.
+    pub epoch: u64,
+    /// Receiver's active overlay Lamport revision clock after merge.
+    pub overlay_revision: u64,
+    /// Count of active unexpired dynamic WAF bans on the receiver.
+    pub active_bans: usize,
+    /// Count of active ACME HTTP-01 challenge tokens on the receiver.
+    pub acme_tokens: usize,
+}
+
+/// Response returned by `GET /v1/cluster/state`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClusterStateResponse {
+    /// Local node identifier.
+    pub node_id: String,
+    /// Active configuration snapshot epoch.
+    pub snapshot_epoch: u64,
+    /// Active overlay Lamport revision clock.
+    pub overlay_revision: u64,
+    /// Active runtime overlay state.
+    pub overlay: RuntimeOverlay,
+    /// RFC 3339 creation timestamps keyed by canonical ban CIDR.
+    #[serde(default)]
+    pub ban_created_at: BTreeMap<String, String>,
+    /// Recent IP ban revocation tombstones (`cidr -> revoked_at_unix`).
+    #[serde(default)]
+    pub revoked_bans: BTreeMap<String, u64>,
+    /// Active replicated ACME HTTP-01 challenge tokens.
+    #[serde(default)]
+    pub acme_http01_tokens: Vec<ClusterAcmeHttp01Token>,
+}
+
+/// Per-peer outcome recorded by [`crate::ClusterSyncClient::sync_once`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClusterPeerSyncResult {
+    /// Target peer URL.
+    pub peer_url: String,
+    /// `true` when the peer acknowledged the sync with `2xx`.
+    pub ok: bool,
+    /// HTTP status code if a response was received.
+    pub status: Option<u16>,
+    /// Error summary if sync failed.
+    pub error: Option<String>,
+}
+
+/// Summary of one full [`crate::ClusterSyncClient::sync_once`] cycle across all peers.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClusterSyncSummary {
+    /// Total peers attempted.
+    pub attempted: usize,
+    /// Peers that accepted the sync.
+    pub succeeded: usize,
+    /// Peers that failed.
+    pub failed: usize,
+    /// Detailed per-peer results.
+    pub results: Vec<ClusterPeerSyncResult>,
 }

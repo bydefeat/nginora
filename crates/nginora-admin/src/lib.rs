@@ -18,7 +18,9 @@
 
 pub mod audit;
 pub mod auth;
+pub mod cluster;
 pub mod coordinator;
+pub mod dashboard;
 pub mod error;
 pub mod models;
 pub mod render;
@@ -31,19 +33,27 @@ pub use auth::{
     ActorIdentity, AuthConfig, BearerTokenSpec, ClientCertIdentity, ConnectionPeer, Role,
     UnixPeerCredInfo, parse_if_match_epoch,
 };
+pub use cluster::{
+    CLUSTER_REPLAY_WINDOW_SECS, CLUSTER_SIGNATURE_HEADER, CLUSTER_TIMESTAMP_HEADER,
+    ClusterSyncClient, compute_cluster_signature, hmac_sha256, verify_cluster_signature,
+};
 pub use coordinator::{
     ControlPlaneCoordinator, DefaultRuntimeHooks, PeerRuntimeInfo, RuntimeHooks, merge_overlay,
 };
+pub use dashboard::{DASHBOARD_APP_JS, DASHBOARD_HTML};
 pub use error::{AdminError, DiagnosticItem, ErrorBody, ErrorEnvelope};
 pub use models::{
     AcmeRenewResponse, AddUpstreamServerRequest, AuditListResponse, AuditQuery, CachePurgeRequest,
-    CachePurgeResponse, CertListResponse, CertSummary, CertUploadRequest, CidrQuery,
-    ConfigDiffResponse, CreateWafBanRequest, GetConfigQuery, HealthResponse, MutationAck,
-    OverlayResponse, PatchUpstreamServerRequest, PatchWafModeRequest, RateLimitZoneSummary,
-    ReloadConfigQuery, ReloadResponse, RollbackRequest, RouteExplainRequest, RouteExplainResponse,
-    ServerAddrQuery, StatusResponse, UpstreamDetail, UpstreamListResponse, UpstreamServerState,
+    CachePurgeResponse, CacheZoneStats, CertExpiryStats, CertListResponse, CertSummary,
+    CertUploadRequest, CidrQuery, ClusterAcmeHttp01Token, ClusterPeerSyncResult,
+    ClusterStateResponse, ClusterStatsSummary, ClusterSyncRequest, ClusterSyncResponse,
+    ClusterSyncSummary, ConfigDiffResponse, ConnectionStats, CreateWafBanRequest, GetConfigQuery,
+    HealthResponse, MutationAck, OverlayResponse, PatchUpstreamServerRequest, PatchWafModeRequest,
+    RateLimitZoneSummary, ReloadConfigQuery, ReloadResponse, RequestStats, RollbackRequest,
+    RouteExplainRequest, RouteExplainResponse, RuntimeStatsSample, ServerAddrQuery, StatsResponse,
+    StatusBucketStats, StatusResponse, UpstreamDetail, UpstreamListResponse, UpstreamServerState,
     UpstreamSummary, ValidationResponse, WafBanEntry, WafBansListResponse, WafRateLimitsResponse,
-    WafStatusResponse,
+    WafStatsSummary, WafStatusResponse,
 };
 pub use nginora_config::{AdminApiConfig, RuntimeOverlay};
 pub use nginora_proxy::RuntimeSnapshot;

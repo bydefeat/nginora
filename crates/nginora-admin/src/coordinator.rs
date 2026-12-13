@@ -13,6 +13,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use arc_swap::ArcSwap;
 use ipnet::IpNet;
+use nginora_acme::{Http01ChallengeMap, is_valid_acme_token};
 use nginora_config::{
     AdminApiConfig, CompileOptions, CompileOutput, ConfigDiff, DynamicUpstreamServer, IpBanEntry,
     LbAlgorithm, LocationModifier, NginoraConfig, ReloadTier, RuntimeOverlay, ServerOverrideState,
@@ -29,10 +30,13 @@ use crate::auth::{ActorIdentity, AuthConfig};
 use crate::error::{AdminError, DiagnosticItem};
 use crate::models::{
     AcmeRenewResponse, AddUpstreamServerRequest, CachePurgeRequest, CachePurgeResponse,
-    CertSummary, CertUploadRequest, ConfigDiffResponse, CreateWafBanRequest, MutationAck,
+    CacheZoneStats, CertExpiryStats, CertSummary, CertUploadRequest, ClusterAcmeHttp01Token,
+    ClusterStateResponse, ClusterStatsSummary, ClusterSyncRequest, ClusterSyncResponse,
+    ClusterSyncSummary, ConfigDiffResponse, ConnectionStats, CreateWafBanRequest, MutationAck,
     PatchUpstreamServerRequest, PatchWafModeRequest, RateLimitZoneSummary, ReloadResponse,
-    RouteExplainRequest, RouteExplainResponse, StatusResponse, UpstreamDetail, UpstreamServerState,
-    UpstreamSummary, ValidationResponse, WafBanEntry, WafRateLimitsResponse, WafStatusResponse,
+    RequestStats, RouteExplainRequest, RouteExplainResponse, RuntimeStatsSample, StatsResponse,
+    StatusBucketStats, StatusResponse, UpstreamDetail, UpstreamServerState, UpstreamSummary,
+    ValidationResponse, WafBanEntry, WafRateLimitsResponse, WafStatsSummary, WafStatusResponse,
 };
 
 /// Live per-peer health and connection telemetry supplied by `nginora-proxy`.
@@ -160,6 +164,18 @@ pub trait RuntimeHooks: Send + Sync + 'static {
         req: &RouteExplainRequest,
     ) -> RouteExplainResponse {
         default_explain_route(snapshot, req)
+    }
+
+    /// Returns structured Data Plane telemetry counters for `GET /v1/stats`.
+    ///
+    /// Default implementation delegates to [`RuntimeHooks::active_connections`] with zeroed
+    /// request/cache counters so standalone deployments and existing hook implementations remain
+    /// backwards-compatible.
+    fn stats_sample(&self, _snapshot: &RuntimeSnapshot) -> RuntimeStatsSample {
+        RuntimeStatsSample {
+            active_connections: self.active_connections(),
+            ..RuntimeStatsSample::default()
+        }
     }
 }
 
@@ -358,12 +374,45 @@ struct RollbackEntry {
     ban_created_at: BTreeMap<String, String>,
 }
 
+/// Retention window (`1 hour`) for revoked IP ban tombstones in cluster sync.
+const BAN_TOMBSTONE_TTL_SECS: u64 = 3600;
+
+/// Rolling rate tracker for computing instantaneous RPS on `/v1/stats` without Data Plane locks.
+#[derive(Debug)]
+struct StatsRateWindow {
+    last_sampled_at: Instant,
+    last_total_requests: u64,
+    last_rps: f64,
+    has_sampled: bool,
+}
+
+impl StatsRateWindow {
+    fn new(now: Instant) -> Self {
+        Self {
+            last_sampled_at: now,
+            last_total_requests: 0,
+            last_rps: 0.0,
+            has_sampled: false,
+        }
+    }
+}
+
+/// Latest cluster sync health observed by [`crate::ClusterSyncClient`].
+#[derive(Debug, Default)]
+struct ClusterSyncHealth {
+    last_sync_unix: Option<u64>,
+    healthy_peers: usize,
+}
+
 /// Mutable Control Plane state serialized exclusively through `mutation_queue`.
 #[derive(Debug)]
 struct ControlPlaneState {
     base_config: Arc<NginoraConfig>,
     overlay: RuntimeOverlay,
     ban_created_at: BTreeMap<String, String>,
+    revoked_bans: BTreeMap<String, u64>,
+    acme_tokens: BTreeMap<String, ClusterAcmeHttp01Token>,
+    overlay_revision: u64,
     rollback_history: VecDeque<RollbackEntry>,
     overlay_loaded_from_disk: bool,
 }
@@ -381,9 +430,12 @@ pub struct ControlPlaneCoordinator {
     auth: AuthConfig,
     audit: AuditLog,
     hooks: Arc<dyn RuntimeHooks>,
+    acme_http01: Http01ChallengeMap,
     started_at: Instant,
     config_path: Option<PathBuf>,
     mutation_queue: Arc<Mutex<ControlPlaneState>>,
+    stats_rate_window: Arc<std::sync::Mutex<StatsRateWindow>>,
+    cluster_health: Arc<std::sync::Mutex<ClusterSyncHealth>>,
 }
 
 impl ControlPlaneCoordinator {
@@ -452,9 +504,13 @@ impl ControlPlaneCoordinator {
             base_config: Arc::clone(&initial.config),
             overlay: initial_overlay,
             ban_created_at: BTreeMap::new(),
+            revoked_bans: BTreeMap::new(),
+            acme_tokens: BTreeMap::new(),
+            overlay_revision: 0,
             rollback_history: VecDeque::with_capacity(admin_config.rollback_history_size.max(1)),
             overlay_loaded_from_disk,
         };
+        let now = Instant::now();
 
         Self {
             snapshot,
@@ -462,10 +518,27 @@ impl ControlPlaneCoordinator {
             auth,
             audit,
             hooks,
-            started_at: Instant::now(),
+            acme_http01: Http01ChallengeMap::new(),
+            started_at: now,
             config_path,
             mutation_queue: Arc::new(Mutex::new(state)),
+            stats_rate_window: Arc::new(std::sync::Mutex::new(StatsRateWindow::new(now))),
+            cluster_health: Arc::new(std::sync::Mutex::new(ClusterSyncHealth::default())),
         }
+    }
+
+    /// Attaches a shared Data Plane [`Http01ChallengeMap`] so cluster sync replicates live ACME
+    /// HTTP-01 challenge tokens directly into Pingora's lock-free lookup table.
+    #[must_use]
+    pub fn with_acme_http01(mut self, acme_http01: Http01ChallengeMap) -> Self {
+        self.acme_http01 = acme_http01;
+        self
+    }
+
+    /// Returns a reference to the shared ACME HTTP-01 challenge map.
+    #[must_use]
+    pub const fn acme_http01(&self) -> &Http01ChallengeMap {
+        &self.acme_http01
     }
 
     /// Overrides the [`AuthConfig`] (e.g., to register role-scoped tokens or UDS UID mappings).
@@ -625,6 +698,487 @@ impl ControlPlaneCoordinator {
     pub fn metrics_text(&self) -> String {
         let snap = self.current_snapshot();
         self.hooks.metrics_text(&snap)
+    }
+
+    /// Builds the structured telemetry snapshot for `GET /v1/stats`.
+    pub async fn stats(&self) -> StatsResponse {
+        let now = now_unix_secs();
+        let now_i64 = i64::try_from(now).unwrap_or(i64::MAX);
+
+        let (active_bans, overlay_revision, upstreams) = {
+            let mut state = self.mutation_queue.lock().await;
+            self.ensure_overlay_loaded_locked(&mut state).await;
+            let snap = self.current_snapshot();
+            let active_bans = state
+                .overlay
+                .ip_bans
+                .values()
+                .filter(|b| !is_ban_expired(b, now))
+                .count();
+            let rev = state.overlay_revision;
+            let ups = collect_upstream_summaries(&snap, &state.overlay, self.hooks.as_ref());
+            (active_bans, rev, ups)
+        };
+
+        let snap = self.current_snapshot();
+        let sample = self.hooks.stats_sample(&snap);
+        let prom_text = self.hooks.metrics_text(&snap);
+        let prom = parse_prometheus_telemetry_fallback(&prom_text);
+
+        let active_conns = if sample.active_connections > 0 {
+            sample.active_connections
+        } else {
+            self.hooks
+                .active_connections()
+                .max(prom.connections_active_sum)
+        };
+
+        let status_2xx = sample.status_2xx.max(prom.status_2xx);
+        let status_3xx = sample.status_3xx.max(prom.status_3xx);
+        let status_4xx = sample.status_4xx.max(prom.status_4xx);
+        let status_5xx = sample.status_5xx.max(prom.status_5xx);
+        let status_other = sample.status_other.max(prom.status_other);
+        let bucket_sum = status_2xx
+            .saturating_add(status_3xx)
+            .saturating_add(status_4xx)
+            .saturating_add(status_5xx)
+            .saturating_add(status_other);
+        let total_requests = sample.total_requests.max(bucket_sum);
+
+        let accepted_connections = if sample.accepted_connections > 0 {
+            sample.accepted_connections
+        } else {
+            prom.connections_accepted.max(active_conns)
+        };
+
+        let uptime_secs = self.uptime_secs();
+        let rps = match sample.rps {
+            Some(r) => r,
+            None => self.compute_stats_rps(total_requests, uptime_secs),
+        };
+
+        let waf_report = snap.waf.status_report(now);
+        let (hook_blocked, hook_challenged) = self.hooks.waf_counters();
+        let (waf_mode, waf_ruleset) = match &snap.config.http.waf {
+            Some(waf) => (
+                waf.mode,
+                match &waf.ruleset {
+                    WafRuleset::CrsCore => "crs_core".to_owned(),
+                    WafRuleset::CrsStrict => "crs_strict".to_owned(),
+                    WafRuleset::Custom(s) => s.clone(),
+                },
+            ),
+            None => (WafMode::Off, "crs_core".to_owned()),
+        };
+
+        let rate_limit_zones = snap
+            .config
+            .http
+            .limit_req_zones
+            .values()
+            .map(|z| RateLimitZoneSummary {
+                name: z.name.clone(),
+                key: z.key.clone(),
+                memory_bytes: z.memory_size.as_u64(),
+                requests: z.rate.requests,
+                period_ms: z.rate.period.millis,
+            })
+            .collect();
+
+        let blocked_total = sample.waf_blocked_total.unwrap_or_else(|| {
+            hook_blocked
+                .max(waf_report.blocked_total)
+                .max(prom.waf_blocked)
+        });
+        let challenged_total = sample.waf_challenged_total.unwrap_or_else(|| {
+            hook_challenged
+                .max(waf_report.challenged_total)
+                .max(prom.waf_challenged)
+        });
+        let rate_limited_total = sample
+            .waf_rate_limited_total
+            .unwrap_or_else(|| waf_report.rate_limited_total.max(prom.ratelimit_rejections));
+
+        let cache_zones = if !sample.cache_zones.is_empty() {
+            sample.cache_zones
+        } else {
+            build_cache_zone_stats(&snap.config, &prom)
+        };
+
+        let certs = self
+            .hooks
+            .list_certs()
+            .into_iter()
+            .map(|c| {
+                let seconds_remaining =
+                    compute_cert_seconds_remaining(&c.not_after, c.days_remaining, now_i64);
+                CertExpiryStats {
+                    domains: c.domains,
+                    issuer: c.issuer,
+                    not_after: c.not_after,
+                    source: c.source,
+                    days_remaining: c.days_remaining,
+                    seconds_remaining,
+                    expired: seconds_remaining <= 0,
+                }
+            })
+            .collect();
+
+        let (cluster_configured, peer_count) = match &snap.config.cluster {
+            Some(c) if !c.nodes.is_empty() => (true, c.nodes.len()),
+            _ => (false, 0),
+        };
+        let (healthy_peers, last_sync_unix) = match self.cluster_health.lock() {
+            Ok(g) => (g.healthy_peers.min(peer_count), g.last_sync_unix),
+            Err(_) => (0, None),
+        };
+
+        StatsResponse {
+            uptime_secs,
+            epoch: snap.epoch,
+            tls_backend: self.hooks.tls_backend().to_owned(),
+            connections: ConnectionStats {
+                active: active_conns,
+                accepted: accepted_connections,
+            },
+            requests: RequestStats {
+                total: total_requests,
+                rps,
+                status_buckets: StatusBucketStats {
+                    status_2xx,
+                    status_3xx,
+                    status_4xx,
+                    status_5xx,
+                    other: status_other,
+                },
+            },
+            upstreams,
+            waf: WafStatsSummary {
+                mode: waf_mode,
+                ruleset: waf_ruleset,
+                active_bans,
+                inspected_total: waf_report.inspected_total,
+                blocked_total,
+                challenged_total,
+                rate_limited_total,
+                conn_limited_total: waf_report.conn_limited_total,
+                detect_only_total: waf_report.detect_only_total,
+                rate_limit_zones,
+            },
+            cache_zones,
+            certs,
+            cluster: ClusterStatsSummary {
+                configured: cluster_configured,
+                peer_count,
+                healthy_peers,
+                last_sync_unix,
+                overlay_revision,
+            },
+        }
+    }
+
+    fn compute_stats_rps(&self, total_requests: u64, uptime_secs: u64) -> f64 {
+        let now = Instant::now();
+        if let Ok(mut w) = self.stats_rate_window.lock() {
+            if !w.has_sampled {
+                w.has_sampled = true;
+                w.last_sampled_at = now;
+                w.last_total_requests = total_requests;
+                w.last_rps = (total_requests as f64) / (uptime_secs.max(1) as f64);
+                return w.last_rps;
+            }
+            let elapsed = now.duration_since(w.last_sampled_at).as_secs_f64();
+            if elapsed >= 0.05 {
+                let delta = total_requests.saturating_sub(w.last_total_requests);
+                let rps = (delta as f64) / elapsed;
+                w.last_sampled_at = now;
+                w.last_total_requests = total_requests;
+                w.last_rps = rps;
+                return rps;
+            }
+            return w.last_rps;
+        }
+        (total_requests as f64) / (uptime_secs.max(1) as f64)
+    }
+
+    /// Records the latest cluster peer sync outcome for `/v1/stats` observability.
+    pub fn record_cluster_sync_result(&self, summary: &ClusterSyncSummary) {
+        if let Ok(mut g) = self.cluster_health.lock() {
+            g.last_sync_unix = Some(now_unix_secs());
+            g.healthy_peers = summary.succeeded;
+        }
+    }
+
+    /// Registers an active ACME HTTP-01 `(token, key_authorization)` challenge in both the
+    /// local Data Plane [`Http01ChallengeMap`] and the cluster replication registry.
+    pub async fn register_acme_http01_token(
+        &self,
+        token: String,
+        key_authorization: String,
+        ttl_secs: Option<u64>,
+    ) -> Result<(), AdminError> {
+        if !is_valid_acme_token(&token) {
+            return Err(AdminError::validation(
+                "NGN-E0103",
+                format!("invalid ACME HTTP-01 token '{token}'"),
+                Vec::new(),
+            ));
+        }
+        if key_authorization.trim().is_empty() {
+            return Err(AdminError::validation(
+                "NGN-E0103",
+                "ACME HTTP-01 key_authorization must be non-empty",
+                Vec::new(),
+            ));
+        }
+        let now = now_unix_secs();
+        let expires_at_unix = ttl_secs.map(|t| now.saturating_add(t.max(1)));
+        self.acme_http01.insert(token.clone(), &key_authorization);
+        let mut state = self.mutation_queue.lock().await;
+        state.acme_tokens.insert(
+            token.clone(),
+            ClusterAcmeHttp01Token {
+                token,
+                key_authorization,
+                expires_at_unix,
+            },
+        );
+        Ok(())
+    }
+
+    /// Removes an ACME HTTP-01 challenge token from both the local map and replication state.
+    pub async fn remove_acme_http01_token(&self, token: &str) {
+        self.acme_http01.remove(token);
+        let mut state = self.mutation_queue.lock().await;
+        state.acme_tokens.remove(token);
+    }
+
+    /// Exports local cluster state for `GET /v1/cluster/state`.
+    pub async fn export_cluster_state(&self) -> ClusterStateResponse {
+        let mut state = self.mutation_queue.lock().await;
+        self.ensure_overlay_loaded_locked(&mut state).await;
+        let now = now_unix_secs();
+        prune_cluster_state_locked(&mut state, &self.acme_http01, now);
+        let snap = self.current_snapshot();
+        let acme_http01_tokens = collect_acme_tokens_locked(&state, &self.acme_http01);
+        ClusterStateResponse {
+            node_id: format!("node-{}", std::process::id()),
+            snapshot_epoch: snap.epoch,
+            overlay_revision: state.overlay_revision,
+            overlay: state.overlay.clone(),
+            ban_created_at: state.ban_created_at.clone(),
+            revoked_bans: state.revoked_bans.clone(),
+            acme_http01_tokens,
+        }
+    }
+
+    /// Builds a signed [`ClusterSyncRequest`] payload for pushing local state to peer nodes.
+    pub async fn build_cluster_sync_payload(&self, node_id: &str) -> ClusterSyncRequest {
+        let mut state = self.mutation_queue.lock().await;
+        self.ensure_overlay_loaded_locked(&mut state).await;
+        let now = now_unix_secs();
+        prune_cluster_state_locked(&mut state, &self.acme_http01, now);
+        let snap = self.current_snapshot();
+        let acme_http01_tokens = collect_acme_tokens_locked(&state, &self.acme_http01);
+        ClusterSyncRequest {
+            node_id: node_id.to_owned(),
+            sent_at_unix: now,
+            snapshot_epoch: snap.epoch,
+            overlay_revision: state.overlay_revision,
+            overlay: state.overlay.clone(),
+            ban_created_at: state.ban_created_at.clone(),
+            revoked_bans: state.revoked_bans.clone(),
+            acme_http01_tokens,
+        }
+    }
+
+    /// Merges incoming peer state from `POST /v1/cluster/sync` (or `pull_peer_state`).
+    ///
+    /// Replicates dynamic WAF IP bans (with expiry timestamps), runtime overlay overrides/epoch,
+    /// and ACME HTTP-01 challenge tokens while validating dynamic server targets against SSRF.
+    pub async fn apply_cluster_sync(
+        &self,
+        payload: ClusterSyncRequest,
+    ) -> Result<ClusterSyncResponse, AdminError> {
+        let mut state = self.mutation_queue.lock().await;
+        self.ensure_overlay_loaded_locked(&mut state).await;
+        let current = self.current_snapshot();
+        let prev_epoch = current.epoch;
+        let now = now_unix_secs();
+        prune_cluster_state_locked(&mut state, &self.acme_http01, now);
+
+        let mut new_overlay = state.overlay.clone();
+        let mut new_created = state.ban_created_at.clone();
+
+        for (cidr, revoked_at) in &payload.revoked_bans {
+            if now.saturating_sub(*revoked_at) <= BAN_TOMBSTONE_TTL_SECS {
+                let entry = state.revoked_bans.entry(cidr.clone()).or_insert(0);
+                *entry = (*entry).max(*revoked_at);
+            }
+        }
+
+        // Apply peer ban revocations when the peer carries a strictly newer revision and no longer lists the ban.
+        if payload.overlay_revision > state.overlay_revision {
+            for cidr in payload.revoked_bans.keys() {
+                if !payload.overlay.ip_bans.contains_key(cidr) {
+                    new_overlay.ip_bans.remove(cidr);
+                    new_created.remove(cidr);
+                }
+            }
+        }
+
+        // Merge active unexpired dynamic WAF IP bans (retaining longest TTL on conflict).
+        for (raw_cidr, incoming_ban) in &payload.overlay.ip_bans {
+            if is_ban_expired(incoming_ban, now) {
+                continue;
+            }
+            let canonical_net = incoming_ban.cidr.trunc();
+            let canonical_cidr = canonical_net.to_string();
+            if canonical_cidr != *raw_cidr {
+                continue;
+            }
+
+            let merged_ban = match new_overlay.ip_bans.get(&canonical_cidr) {
+                Some(existing) if !is_ban_expired(existing, now) => {
+                    merge_ip_ban_entries(existing, incoming_ban)
+                }
+                _ => IpBanEntry {
+                    cidr: canonical_net,
+                    expires_at_unix: incoming_ban.expires_at_unix,
+                    reason: incoming_ban.reason.clone(),
+                    created_by: incoming_ban.created_by.clone(),
+                },
+            };
+            new_overlay
+                .ip_bans
+                .insert(canonical_cidr.clone(), merged_ban);
+            let created_fallback = payload.ban_created_at.get(&canonical_cidr).cloned();
+            if let std::collections::btree_map::Entry::Vacant(slot) =
+                new_created.entry(canonical_cidr)
+            {
+                slot.insert(created_fallback.unwrap_or_else(now_rfc3339));
+            }
+        }
+
+        // Merge upstream overrides, validated dynamic servers, and WAF mode overrides.
+        if payload.overlay_revision > state.overlay_revision
+            || (state.overlay.server_overrides.is_empty()
+                && !payload.overlay.server_overrides.is_empty())
+        {
+            for (upstream, map) in &payload.overlay.server_overrides {
+                let target = new_overlay
+                    .server_overrides
+                    .entry(upstream.clone())
+                    .or_default();
+                for (addr, ov) in map {
+                    target.insert(addr.clone(), ov.clone());
+                }
+            }
+        }
+
+        if payload.overlay_revision > state.overlay_revision
+            || (state.overlay.dynamic_servers.is_empty()
+                && !payload.overlay.dynamic_servers.is_empty())
+        {
+            for (upstream, servers) in &payload.overlay.dynamic_servers {
+                if !state.base_config.http.upstreams.contains_key(upstream) {
+                    continue;
+                }
+                let list = new_overlay
+                    .dynamic_servers
+                    .entry(upstream.clone())
+                    .or_default();
+                for srv in servers {
+                    if srv.weight == 0
+                        || nginora_config::units::validate_upstream_peer_addr(&srv.addr).is_err()
+                        || validate_dynamic_upstream_target(
+                            &srv.addr,
+                            &self.admin_config,
+                            &state.base_config,
+                        )
+                        .is_err()
+                    {
+                        continue;
+                    }
+                    if !list.iter().any(|existing| existing.addr == srv.addr) {
+                        list.push(srv.clone());
+                    }
+                }
+            }
+        }
+
+        if payload.overlay_revision > state.overlay_revision
+            || (state.overlay.waf_mode_overrides.is_empty()
+                && !payload.overlay.waf_mode_overrides.is_empty())
+        {
+            for (scope, mode) in &payload.overlay.waf_mode_overrides {
+                new_overlay.waf_mode_overrides.insert(scope.clone(), *mode);
+            }
+        }
+
+        state.overlay_revision = state.overlay_revision.max(payload.overlay_revision);
+
+        let overlay_updated = new_overlay != state.overlay;
+        let final_epoch = if overlay_updated {
+            let base = Arc::clone(&state.base_config);
+            let next_epoch = self
+                .commit_locked(&mut state, &current, base, new_overlay, new_created)
+                .await?;
+            let actor = ActorIdentity {
+                transport: "cluster-hmac".to_owned(),
+                uid: None,
+                gid: None,
+                pid: None,
+                subject: Some(payload.node_id.clone()),
+                role: crate::auth::Role::Operator,
+            };
+            self.record_audit_best_effort(AuditRecordInput {
+                actor,
+                method: "SYNC".to_owned(),
+                path: "/v1/cluster/sync".to_owned(),
+                status: 200,
+                prev_epoch,
+                new_epoch: next_epoch,
+                summary: format!(
+                    "Merged cluster state from '{}' (rev={})",
+                    payload.node_id, state.overlay_revision
+                ),
+            })
+            .await;
+            next_epoch
+        } else {
+            prev_epoch
+        };
+
+        // Replicate valid unexpired ACME HTTP-01 challenge tokens into lock-free Http01ChallengeMap.
+        for tok in payload.acme_http01_tokens {
+            if tok.expires_at_unix.is_some_and(|exp| exp <= now) {
+                continue;
+            }
+            if !is_valid_acme_token(&tok.token) || tok.key_authorization.trim().is_empty() {
+                continue;
+            }
+            self.acme_http01
+                .insert(tok.token.clone(), &tok.key_authorization);
+            state.acme_tokens.insert(tok.token.clone(), tok);
+        }
+
+        let active_bans = state
+            .overlay
+            .ip_bans
+            .values()
+            .filter(|b| !is_ban_expired(b, now))
+            .count();
+        let acme_tokens = collect_acme_tokens_locked(&state, &self.acme_http01).len();
+
+        Ok(ClusterSyncResponse {
+            accepted: true,
+            overlay_updated,
+            epoch: final_epoch,
+            overlay_revision: state.overlay_revision,
+            active_bans,
+            acme_tokens,
+        })
     }
 
     /// Snapshots base config, active overlay, and effective config for `GET /v1/config`.
@@ -851,6 +1405,9 @@ impl ControlPlaneCoordinator {
         } else {
             state.ban_created_at.clone()
         };
+        if reset_overlay {
+            state.overlay_revision = state.overlay_revision.saturating_add(1);
+        }
 
         let new_epoch = self
             .commit_locked(
@@ -954,6 +1511,9 @@ impl ControlPlaneCoordinator {
         } else {
             state.ban_created_at.clone()
         };
+        if reset_overlay {
+            state.overlay_revision = state.overlay_revision.saturating_add(1);
+        }
 
         let new_epoch = self
             .commit_locked(
@@ -1293,6 +1853,7 @@ impl ControlPlaneCoordinator {
                 backup: req.backup,
             });
 
+        state.overlay_revision = state.overlay_revision.saturating_add(1);
         let base = Arc::clone(&state.base_config);
         let ban_created = state.ban_created_at.clone();
         let new_epoch = self
@@ -1418,6 +1979,7 @@ impl ControlPlaneCoordinator {
         let final_state = entry.state;
         let final_weight = entry.weight;
 
+        state.overlay_revision = state.overlay_revision.saturating_add(1);
         let base = Arc::clone(&state.base_config);
         let ban_created = state.ban_created_at.clone();
         let new_epoch = self
@@ -1520,6 +2082,7 @@ impl ControlPlaneCoordinator {
             overrides.remove(addr);
         }
 
+        state.overlay_revision = state.overlay_revision.saturating_add(1);
         let base = Arc::clone(&state.base_config);
         let ban_created = state.ban_created_at.clone();
         let new_epoch = self
@@ -1686,6 +2249,8 @@ impl ControlPlaneCoordinator {
         );
         let mut new_created = state.ban_created_at.clone();
         new_created.insert(canonical_cidr.clone(), now_rfc3339());
+        state.revoked_bans.remove(&canonical_cidr);
+        state.overlay_revision = state.overlay_revision.saturating_add(1);
 
         let base = Arc::clone(&state.base_config);
         let new_epoch = self
@@ -1769,6 +2334,9 @@ impl ControlPlaneCoordinator {
         let mut new_created = state.ban_created_at.clone();
         new_created.remove(&canonical_cidr);
         new_created.remove(cidr_raw);
+        let now = now_unix_secs();
+        state.revoked_bans.insert(canonical_cidr.clone(), now);
+        state.overlay_revision = state.overlay_revision.saturating_add(1);
 
         let base = Arc::clone(&state.base_config);
         let new_epoch = self
@@ -1917,6 +2485,7 @@ impl ControlPlaneCoordinator {
             .waf_mode_overrides
             .insert(req.scope.clone(), req.mode);
 
+        state.overlay_revision = state.overlay_revision.saturating_add(1);
         let base = Arc::clone(&state.base_config);
         let ban_created = state.ban_created_at.clone();
         let new_epoch = self
@@ -2271,6 +2840,241 @@ impl ControlPlaneCoordinator {
 #[must_use]
 pub fn merge_overlay(base: &NginoraConfig, overlay: &RuntimeOverlay) -> NginoraConfig {
     overlay.apply(base, now_unix_secs())
+}
+
+fn collect_upstream_summaries(
+    snap: &RuntimeSnapshot,
+    overlay: &RuntimeOverlay,
+    hooks: &dyn RuntimeHooks,
+) -> Vec<UpstreamSummary> {
+    snap.config
+        .http
+        .upstreams
+        .iter()
+        .map(|(name, up)| {
+            if let Some(&id) = snap.upstream_ids_by_name.get(name)
+                && let Some(pool) = snap.upstream(id)
+            {
+                let view = pool.summary_view();
+                return UpstreamSummary {
+                    name: view.name,
+                    algorithm: view.algorithm,
+                    servers: view
+                        .servers
+                        .into_iter()
+                        .map(|s| UpstreamServerState {
+                            addr: s.addr,
+                            weight: s.weight,
+                            state: s.state,
+                            health: s.health,
+                            active_connections: s.active_connections,
+                            backup: s.backup,
+                            last_check_latency_ms: s.last_check_latency_ms,
+                            last_error: s.last_error,
+                        })
+                        .collect(),
+                };
+            }
+            build_upstream_summary(name, up, overlay, hooks)
+        })
+        .collect()
+}
+
+fn merge_ip_ban_entries(existing: &IpBanEntry, incoming: &IpBanEntry) -> IpBanEntry {
+    let keep_incoming = match (existing.expires_at_unix, incoming.expires_at_unix) {
+        (None, _) => false,
+        (Some(_), None) => true,
+        (Some(a), Some(b)) => b > a,
+    };
+    if keep_incoming {
+        incoming.clone()
+    } else {
+        existing.clone()
+    }
+}
+
+fn prune_cluster_state_locked(
+    state: &mut ControlPlaneState,
+    acme_http01: &Http01ChallengeMap,
+    now_unix: u64,
+) {
+    state.overlay.ip_bans.retain(|cidr, entry| {
+        let keep = !is_ban_expired(entry, now_unix);
+        if !keep {
+            state.ban_created_at.remove(cidr);
+        }
+        keep
+    });
+    state
+        .revoked_bans
+        .retain(|_, revoked_at| now_unix.saturating_sub(*revoked_at) <= BAN_TOMBSTONE_TTL_SECS);
+    state.acme_tokens.retain(|token, entry| {
+        let keep = entry.expires_at_unix.is_none_or(|exp| exp > now_unix);
+        if !keep {
+            acme_http01.remove(token);
+        }
+        keep
+    });
+}
+
+fn collect_acme_tokens_locked(
+    state: &ControlPlaneState,
+    acme_http01: &Http01ChallengeMap,
+) -> Vec<ClusterAcmeHttp01Token> {
+    let mut merged: BTreeMap<String, ClusterAcmeHttp01Token> = state.acme_tokens.clone();
+    let live_map = acme_http01.as_arc_swap().load();
+    for (token, auth) in live_map.iter() {
+        merged
+            .entry(token.clone())
+            .or_insert_with(|| ClusterAcmeHttp01Token {
+                token: token.clone(),
+                key_authorization: auth.as_ref().to_owned(),
+                expires_at_unix: None,
+            });
+    }
+    merged.into_values().collect()
+}
+
+fn compute_cert_seconds_remaining(not_after: &str, days_remaining: i64, now_i64: i64) -> i64 {
+    if let Ok(dt) = OffsetDateTime::parse(not_after, &Rfc3339) {
+        return dt.unix_timestamp().saturating_sub(now_i64);
+    }
+    days_remaining.saturating_mul(86_400)
+}
+
+#[derive(Debug, Default)]
+struct ParsedPromTelemetry {
+    connections_active_sum: u64,
+    connections_accepted: u64,
+    status_2xx: u64,
+    status_3xx: u64,
+    status_4xx: u64,
+    status_5xx: u64,
+    status_other: u64,
+    waf_blocked: u64,
+    waf_challenged: u64,
+    ratelimit_rejections: u64,
+    cache_zones: BTreeMap<String, (u64, u64, u64)>,
+}
+
+fn parse_prometheus_telemetry_fallback(text: &str) -> ParsedPromTelemetry {
+    let mut out = ParsedPromTelemetry::default();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let Some((metric_part, val_part)) = trimmed.rsplit_once(' ') else {
+            continue;
+        };
+        let Ok(val_f64) = val_part.trim().parse::<f64>() else {
+            continue;
+        };
+        if !val_f64.is_finite() || val_f64 < 0.0 {
+            continue;
+        }
+        let val = val_f64 as u64;
+        let name = metric_part.split('{').next().unwrap_or(metric_part).trim();
+
+        match name {
+            "nginora_connections_active" => {
+                out.connections_active_sum = out.connections_active_sum.saturating_add(val);
+            }
+            "nginora_connections_accepted_total" => {
+                out.connections_accepted = out.connections_accepted.saturating_add(val);
+            }
+            "nginora_http_requests_total" => {
+                let status_class = extract_prom_label(metric_part, "status_class");
+                match status_class.as_deref() {
+                    Some("2xx") => out.status_2xx = out.status_2xx.saturating_add(val),
+                    Some("3xx") => out.status_3xx = out.status_3xx.saturating_add(val),
+                    Some("4xx") => out.status_4xx = out.status_4xx.saturating_add(val),
+                    Some("5xx") => out.status_5xx = out.status_5xx.saturating_add(val),
+                    _ => out.status_other = out.status_other.saturating_add(val),
+                }
+            }
+            "nginora_waf_events_total" => {
+                match extract_prom_label(metric_part, "action").as_deref() {
+                    Some("block") => out.waf_blocked = out.waf_blocked.saturating_add(val),
+                    Some("challenge") => {
+                        out.waf_challenged = out.waf_challenged.saturating_add(val)
+                    }
+                    _ => {}
+                }
+            }
+            "nginora_ratelimit_rejections_total" => {
+                out.ratelimit_rejections = out.ratelimit_rejections.saturating_add(val);
+            }
+            "nginora_cache_requests_total" => {
+                if let Some(zone) = extract_prom_label(metric_part, "zone") {
+                    let status = extract_prom_label(metric_part, "status").unwrap_or_default();
+                    let entry = out.cache_zones.entry(zone).or_insert((0, 0, 0));
+                    match status.as_str() {
+                        "HIT" | "REVALIDATED" => entry.0 = entry.0.saturating_add(val),
+                        "MISS" | "EXPIRED" => entry.1 = entry.1.saturating_add(val),
+                        "BYPASS" | "STALE" | "UPDATING" => {
+                            entry.2 = entry.2.saturating_add(val);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+fn extract_prom_label(metric_part: &str, key: &str) -> Option<String> {
+    let pattern = format!("{key}=\"");
+    let idx = metric_part.find(&pattern)?;
+    let rest = metric_part.get(idx + pattern.len()..)?;
+    let end = rest.find('"')?;
+    rest.get(..end).map(ToOwned::to_owned)
+}
+
+fn build_cache_zone_stats(cfg: &NginoraConfig, prom: &ParsedPromTelemetry) -> Vec<CacheZoneStats> {
+    let mut out = Vec::with_capacity(cfg.http.cache_zones.len());
+    for (name, zone_cfg) in &cfg.http.cache_zones {
+        let (hits, misses, bypasses) = prom.cache_zones.get(name).copied().unwrap_or((0, 0, 0));
+        let total = hits.saturating_add(misses).saturating_add(bypasses);
+        let hit_rate = if total > 0 {
+            (hits as f64) / (total as f64)
+        } else {
+            0.0
+        };
+        out.push(CacheZoneStats {
+            name: name.clone(),
+            memory_bytes: zone_cfg.memory_size.as_u64(),
+            max_disk_bytes: zone_cfg.max_disk_size.map(|s| s.as_u64()),
+            hits,
+            misses,
+            bypasses,
+            total_requests: total,
+            hit_rate,
+        });
+    }
+    for (name, &(hits, misses, bypasses)) in &prom.cache_zones {
+        if !cfg.http.cache_zones.contains_key(name) {
+            let total = hits.saturating_add(misses).saturating_add(bypasses);
+            let hit_rate = if total > 0 {
+                (hits as f64) / (total as f64)
+            } else {
+                0.0
+            };
+            out.push(CacheZoneStats {
+                name: name.clone(),
+                memory_bytes: 0,
+                max_disk_bytes: None,
+                hits,
+                misses,
+                bypasses,
+                total_requests: total,
+                hit_rate,
+            });
+        }
+    }
+    out
 }
 
 fn build_upstream_summary(
