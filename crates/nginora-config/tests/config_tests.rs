@@ -5,14 +5,15 @@ use std::path::Path;
 use ipnet::IpNet;
 use nginora_config::units::{is_loopback_listen_addr, normalize_listen_addr};
 use nginora_config::{
-    AccessRule, AcmeChallenge, AdminApiConfig, CompileOptions, ConfigDiff, DiagnosticCode,
-    DisableSymlinks, DurationSpec, DynamicUpstreamServer, GeoConfig, IfCondition, IpBanEntry,
-    LargeClientHeaderBuffers, LbAlgorithm, LocationConfig, LocationModifier, MAX_CONFIG_FILE_BYTES,
-    MAX_GLOB_MATCHES, MapConfig, NginoraConfig, OnBodyLimit, RateLimitBackendConfig, RateSpec,
-    ReloadTier, RuntimeOverlay, SecretString, ServerConfig, ServerOverrideState, Severity,
-    SizeBytes, UpstreamServerOverride, WafMode, WafRuleset, WorkerProcesses, audit_file, audit_str,
-    compile_from_str, compile_from_str_with_options, default_upstream_deny_cidrs, validate_file,
-    validate_file_with_options, validate_ir,
+    AccessRule, AcmeChallenge, AdminApiConfig, AutoindexFormat, CompileOptions, ConfigDiff,
+    DiagnosticCode, DisableSymlinks, DurationSpec, DynamicUpstreamServer, GeoConfig, IfCondition,
+    IpBanEntry, LargeClientHeaderBuffers, LbAlgorithm, LocationConfig, LocationModifier,
+    MAX_CONFIG_FILE_BYTES, MAX_GLOB_MATCHES, MapConfig, NginoraConfig, OnBodyLimit,
+    ProxyRedirectRule, RateLimitBackendConfig, RateSpec, ReloadTier, RuntimeOverlay, SecretString,
+    ServerConfig, ServerOverrideState, Severity, SizeBytes, StaticCompressionMode, StreamConfig,
+    StreamListenConfig, StreamServerConfig, UpstreamServerOverride, WafMode, WafRuleset,
+    WorkerProcesses, audit_file, audit_str, compile_from_str, compile_from_str_with_options,
+    default_upstream_deny_cidrs, validate_file, validate_file_with_options, validate_ir,
 };
 use proptest::prelude::*;
 use tempfile::TempDir;
@@ -841,30 +842,63 @@ fn cli_global_directives_prefix_geo_split_clients_and_nested_locations() -> Test
 
 #[test]
 fn sec_003_004_005_006_cache_bypass_auth_basic_symlinks_ssrf_and_limit_except() -> TestResult {
-    // NGN-SEC-004: auth_basic and auth_basic_user_file MUST fail closed with NGN-E0199
-    // even when ignore_unknown_directives is true or nested inside limit_except.
-    for snippet in [
-        "http { server { listen 80; auth_basic \"Restricted\"; } }",
-        "http { server { listen 80; location /admin { auth_basic_user_file /etc/htpasswd; } } }",
+    // auth_basic and auth_basic_user_file are natively lowered and inherited across http -> server -> location.
+    let auth_out = compile_from_str(
+        r#"
+        http {
+            auth_basic "Global";
+            auth_basic_user_file /etc/nginora/global.htpasswd;
+            server {
+                listen 80;
+                location /admin {
+                    auth_basic "Admin";
+                    auth_basic_user_file /etc/nginora/admin.htpasswd;
+                    proxy_pass http://127.0.0.1:8080;
+                }
+                location /public {
+                    auth_basic off;
+                    proxy_pass http://127.0.0.1:8080;
+                }
+            }
+        }
+        "#,
+    )
+    .map_err(|e| format!("{e:?}"))?;
+    let srv = auth_out
+        .config
+        .http
+        .servers
+        .first()
+        .ok_or("missing server")?;
+    let admin_loc = srv.locations.first().ok_or("missing /admin")?;
+    let admin_auth = admin_loc.auth_basic.as_ref().ok_or("missing admin auth")?;
+    assert_eq!(admin_auth.realm.as_deref(), Some("Admin"));
+    assert_eq!(
+        admin_auth.user_file.as_deref(),
+        Some("/etc/nginora/admin.htpasswd")
+    );
+    let public_loc = srv.locations.get(1).ok_or("missing /public")?;
+    let public_auth = public_loc
+        .auth_basic
+        .as_ref()
+        .ok_or("missing public auth")?;
+    assert_eq!(public_auth.realm, None);
+    assert_eq!(
+        public_auth.user_file.as_deref(),
+        Some("/etc/nginora/global.htpasswd")
+    );
+
+    // Inside limit_except, auth_basic is rejected as misplaced (NGN-E0101).
+    let Err(misplaced) = compile_from_str(
         "http { server { listen 80; location / { limit_except GET { auth_basic \"Admin\"; } } } }",
-    ] {
-        let Err(fail) = compile_from_str_with_options(
-            snippet,
-            &CompileOptions {
-                ignore_unknown_directives: true,
-                ..CompileOptions::default()
-            },
-        ) else {
-            return Err(format!(
-                "expected NGN-E0199 fail-closed rejection for: {snippet}"
-            ));
-        };
-        assert!(
-            fail.diagnostics
-                .iter()
-                .any(|d| d.code == DiagnosticCode::E0199 && d.severity == Severity::Error)
-        );
-    }
+    ) else {
+        return Err("expected misplaced auth_basic rejection inside limit_except".to_owned());
+    };
+    assert!(
+        misplaced
+            .iter()
+            .any(|d| d.code == DiagnosticCode::E0101 && d.severity == Severity::Error)
+    );
 
     // NGN-SEC-005: Default SSRF upstream_deny_cidrs populated with 12 blocks; `off` clears cleanly.
     let def_out =
@@ -1526,4 +1560,613 @@ proptest! {
             Ok(format!("0.0.0.0:{port}"))
         );
     }
+}
+
+#[test]
+fn p0_proxy_redirect_rules_and_tier3_directives_lowered_and_inherited() -> TestResult {
+    let out = compile_from_str(
+        r#"
+        http {
+            proxy_cache_path /var/cache/nginora keys_zone=api_cache:10m;
+            proxy_cache_lock on;
+            proxy_cache_use_stale error timeout updating http_502 http_503;
+            proxy_cache_valid 200 302 10m;
+            proxy_cache_methods GET HEAD POST;
+            proxy_cache_min_uses 3;
+            proxy_pass_request_body off;
+            proxy_pass_request_headers off;
+            absolute_redirect off;
+            port_in_redirect off;
+            server_name_in_redirect on;
+            fastcgi_intercept_errors on;
+            proxy_redirect http://backend:8080/ https://public.example.com/;
+            proxy_redirect ~*^http://([^:]+):\d+(/.*)$ https://$1$2;
+
+            server {
+                listen 80;
+                location /inherit {
+                    proxy_cache api_cache;
+                    proxy_pass http://127.0.0.1:8080;
+                }
+                location /override {
+                    proxy_redirect off;
+                    proxy_cache_lock off;
+                    proxy_cache_use_stale off;
+                    proxy_cache_min_uses 1;
+                    proxy_pass_request_body on;
+                    proxy_pass_request_headers on;
+                    absolute_redirect on;
+                    port_in_redirect on;
+                    server_name_in_redirect off;
+                    fastcgi_intercept_errors off;
+                    proxy_pass http://127.0.0.1:8080;
+                }
+                location /default-redirect {
+                    proxy_redirect default;
+                    proxy_pass http://127.0.0.1:8080;
+                }
+            }
+        }
+        "#,
+    )
+    .map_err(|e| format!("{e:?}"))?;
+
+    // None of the promoted directives may emit Tier-3 no-op notice NGN-I0301.
+    assert!(
+        !out.diagnostics
+            .iter()
+            .any(|d| d.code == DiagnosticCode::I0301),
+        "unexpected NGN-I0301 diagnostics: {:?}",
+        out.diagnostics
+    );
+
+    let srv = out.config.http.servers.first().ok_or("missing server")?;
+    let inherit = srv.locations.first().ok_or("missing /inherit")?;
+    assert!(inherit.proxy_cache_lock);
+    assert_eq!(
+        inherit.proxy_cache_use_stale,
+        vec!["error", "timeout", "updating", "http_502", "http_503"]
+    );
+    assert_eq!(inherit.proxy_cache_valid.len(), 1);
+    assert_eq!(inherit.proxy_cache_methods, vec!["GET", "HEAD", "POST"]);
+    assert_eq!(inherit.proxy_cache_min_uses, 3);
+    assert!(!inherit.proxy_pass_request_body);
+    assert!(!inherit.proxy_pass_request_headers);
+    assert!(!inherit.absolute_redirect);
+    assert!(!inherit.port_in_redirect);
+    assert!(inherit.server_name_in_redirect);
+    assert!(inherit.fastcgi_intercept_errors);
+    assert_eq!(
+        inherit.proxy_redirect_rules,
+        vec![
+            ProxyRedirectRule::Exact {
+                from: "http://backend:8080/".to_owned(),
+                to: "https://public.example.com/".to_owned(),
+            },
+            ProxyRedirectRule::Regex {
+                pattern: r"^http://([^:]+):\d+(/.*)$".to_owned(),
+                case_insensitive: true,
+                replacement: "https://$1$2".to_owned(),
+            },
+        ]
+    );
+    assert_eq!(inherit.proxy_redirects.len(), 2);
+
+    let over = srv.locations.get(1).ok_or("missing /override")?;
+    assert_eq!(over.proxy_redirect_rules, vec![ProxyRedirectRule::Off]);
+    assert!(over.proxy_redirects.is_empty());
+    assert!(!over.proxy_cache_lock);
+    assert!(over.proxy_cache_use_stale.is_empty());
+    assert_eq!(over.proxy_cache_min_uses, 1);
+    assert!(over.proxy_pass_request_body);
+    assert!(over.proxy_pass_request_headers);
+    assert!(over.absolute_redirect);
+    assert!(over.port_in_redirect);
+    assert!(!over.server_name_in_redirect);
+    assert!(!over.fastcgi_intercept_errors);
+
+    let def_loc = srv.locations.get(2).ok_or("missing /default-redirect")?;
+    assert_eq!(
+        def_loc.proxy_redirect_rules,
+        vec![ProxyRedirectRule::Default]
+    );
+    assert_eq!(
+        def_loc.proxy_redirects,
+        vec![("default".to_owned(), "default".to_owned())]
+    );
+    Ok(())
+}
+
+#[test]
+fn p0_listen_socket_options_http3_quic_and_tier2_classification() -> TestResult {
+    let base = compile_from_str(
+        r#"
+        admin_api {
+            listen 127.0.0.1:9099;
+            bearer_token "tok";
+        }
+        metrics {
+            listen 127.0.0.1:9100;
+        }
+        tracing {
+            otlp_endpoint http://127.0.0.1:4317/v1/traces;
+        }
+        http {
+            http3 on;
+            quic_retry on;
+            server {
+                listen 443 ssl http2 backlog=4096 so_keepalive=30s:10s:5 rcvbuf=65536 sndbuf=128k fastopen=256;
+                listen [::]:443 quic reuseport ipv6only=on;
+                ssl_certificate /etc/nginora/cert.pem;
+                ssl_certificate_key /etc/nginora/key.pem;
+                http3 on;
+                quic_retry off;
+                location / { return 200 "ok"; }
+            }
+        }
+        "#,
+    )
+    .map_err(|e| format!("{e:?}"))?;
+
+    assert!(base.config.http.http3);
+    assert!(base.config.http.quic_retry);
+    let srv = base.config.http.servers.first().ok_or("missing server")?;
+    assert!(srv.http3);
+    assert!(!srv.quic_retry);
+    let l0 = srv.listens.first().ok_or("missing listen 0")?;
+    assert_eq!(l0.backlog, Some(4096));
+    assert_eq!(l0.so_keepalive.as_deref(), Some("30s:10s:5"));
+    assert_eq!(l0.rcvbuf, Some(SizeBytes(65536)));
+    assert_eq!(l0.sndbuf, Some(SizeBytes(128 * 1024)));
+    assert_eq!(l0.fastopen, Some(256));
+    assert!(!l0.quic);
+
+    let l1 = srv.listens.get(1).ok_or("missing listen 1")?;
+    assert!(l1.quic);
+    assert!(l1.reuseport);
+    assert_eq!(l1.ipv6only, Some(true));
+
+    // Changing WAF / GeoIP / cache / auth stays Tier-1 SoftReloadable.
+    let mut soft_cfg = base.config.clone();
+    soft_cfg
+        .http
+        .servers
+        .first_mut()
+        .and_then(|s| s.locations.first_mut())
+        .ok_or("missing location")?
+        .waf_location
+        .allow_countries = vec!["US".to_owned()];
+    assert_eq!(
+        ConfigDiff::classify(&base.config, &soft_cfg).tier,
+        ReloadTier::Tier1Soft
+    );
+
+    // Changing QUIC listeners, stream, admin_api bind, metrics bind, or tracing endpoint -> Tier-2 Upgrade.
+    let mut quic_changed = base.config.clone();
+    quic_changed
+        .http
+        .servers
+        .first_mut()
+        .and_then(|s| s.listens.get_mut(1))
+        .ok_or("missing quic listen")?
+        .quic = false;
+    assert_eq!(
+        ConfigDiff::classify(&base.config, &quic_changed).tier,
+        ReloadTier::Tier2Upgrade
+    );
+
+    let mut admin_changed = base.config.clone();
+    if let Some(ref mut a) = admin_changed.admin_api {
+        a.listen = "127.0.0.1:9199".to_owned();
+    }
+    assert_eq!(
+        ConfigDiff::classify(&base.config, &admin_changed).tier,
+        ReloadTier::Tier2Upgrade
+    );
+
+    // JSON roundtrip redacts SecretString fields (like `ssl_certificate_key`) to `"[REDACTED]"`;
+    // `ConfigDiff::classify` must keep that Tier-1 soft-reloadable while flagging real key changes.
+    let roundtrip_json = serde_json::to_string(&base.config).map_err(|e| format!("{e:?}"))?;
+    let mut json_roundtrip_cfg: NginoraConfig =
+        serde_json::from_str(&roundtrip_json).map_err(|e| format!("{e:?}"))?;
+    json_roundtrip_cfg.http.server_tokens = true;
+    assert_eq!(
+        ConfigDiff::classify(&base.config, &json_roundtrip_cfg).tier,
+        ReloadTier::Tier1Soft
+    );
+    if let Some(ref mut a) = admin_changed.admin_api {
+        a.listen = "127.0.0.1:9191".to_owned();
+        a.ssl_certificate_key = Some(SecretString::new("/etc/nginora/other.key"));
+    }
+    assert_eq!(
+        ConfigDiff::classify(&base.config, &admin_changed).tier,
+        ReloadTier::Tier2Upgrade
+    );
+
+    let mut metrics_changed = base.config.clone();
+    if let Some(ref mut m) = metrics_changed.metrics {
+        m.listen = "127.0.0.1:9200".to_owned();
+    }
+    assert_eq!(
+        ConfigDiff::classify(&base.config, &metrics_changed).tier,
+        ReloadTier::Tier2Upgrade
+    );
+
+    let mut tracing_changed = base.config.clone();
+    if let Some(ref mut t) = tracing_changed.tracing {
+        t.otlp_endpoint = "http://127.0.0.1:4318/v1/traces".to_owned();
+    }
+    assert_eq!(
+        ConfigDiff::classify(&base.config, &tracing_changed).tier,
+        ReloadTier::Tier2Upgrade
+    );
+
+    let mut stream_changed = base.config.clone();
+    stream_changed.stream = Some(StreamConfig {
+        servers: vec![StreamServerConfig {
+            listens: vec![StreamListenConfig {
+                addr: "0.0.0.0:5432".to_owned(),
+                ..StreamListenConfig::default()
+            }],
+            ..StreamServerConfig::default()
+        }],
+        ..StreamConfig::default()
+    });
+    assert_eq!(
+        ConfigDiff::classify(&base.config, &stream_changed).tier,
+        ReloadTier::Tier2Upgrade
+    );
+    Ok(())
+}
+
+#[test]
+fn p0_waf_geoip_asn_paranoia_and_acme_eab_webhook() -> TestResult {
+    let out = compile_from_str(
+        r#"
+        acme {
+            email ops@example.com;
+            challenge dns-01;
+            dns_provider webhook;
+            dns_zone_id Z123456;
+            dns_webhook_url https://dns.internal.example/hook;
+            eab_kid kid_abc;
+            eab_hmac_key "super_secret_eab_hmac";
+        }
+        http {
+            waf {
+                mode block;
+                ruleset custom "/etc/nginora/crs-custom.conf";
+                paranoia_level 3;
+                flood_threshold_rps 500;
+                geoip_country_db /var/lib/geoip/Country.mmdb;
+                geoip_asn_db /var/lib/geoip/ASN.mmdb;
+                allow_country US CA;
+                deny_country XX;
+                allow_asn AS13335 15169;
+                deny_asn AS64512;
+            }
+            server {
+                listen 80;
+                location /api {
+                    paranoia_level 4;
+                    deny_asn 64513;
+                    return 200 "ok";
+                }
+            }
+        }
+        "#,
+    )
+    .map_err(|e| format!("{e:?}"))?;
+
+    let acme = out.config.acme.as_ref().ok_or("missing acme")?;
+    assert_eq!(
+        acme.challenge,
+        AcmeChallenge::Dns01 {
+            provider: "webhook".to_owned()
+        }
+    );
+    assert_eq!(acme.dns_token, None);
+    assert_eq!(acme.dns_zone_id.as_deref(), Some("Z123456"));
+    assert_eq!(
+        acme.dns_webhook_url.as_deref(),
+        Some("https://dns.internal.example/hook")
+    );
+    assert_eq!(acme.eab_kid.as_deref(), Some("kid_abc"));
+    assert_eq!(
+        acme.eab_hmac_key.as_ref().map(SecretString::expose),
+        Some("super_secret_eab_hmac")
+    );
+
+    let loc = out
+        .config
+        .http
+        .servers
+        .first()
+        .and_then(|s| s.locations.first())
+        .ok_or("missing location")?;
+    assert_eq!(loc.waf_location.paranoia_level, 4);
+    assert_eq!(loc.waf_location.flood_threshold_rps, Some(500));
+    assert_eq!(
+        loc.waf_location
+            .custom_ruleset_path
+            .as_ref()
+            .and_then(|p| p.to_str()),
+        Some("/etc/nginora/crs-custom.conf")
+    );
+    assert_eq!(loc.waf_location.allow_countries, vec!["US", "CA"]);
+    assert_eq!(loc.waf_location.deny_countries, vec!["XX"]);
+    assert_eq!(loc.waf_location.allow_asns, vec![13335, 15169]);
+    assert_eq!(loc.waf_location.deny_asns, vec![64513]);
+
+    // Missing EAB pair or webhook URL must fail validation.
+    assert!(
+        compile_from_str("acme { email ops@example.com; challenge http-01; eab_kid only_kid; }")
+            .is_err()
+    );
+    assert!(
+        compile_from_str("acme { email ops@example.com; challenge dns-01; dns_provider webhook; }")
+            .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn p1_standard_nginx_directives_and_grpc_fastcgi_stub_status() -> TestResult {
+    let out = compile_from_str(
+        r#"
+        http {
+            proxy_cache_path /var/cache/fcgi keys_zone=fcgi_zone:16m;
+            upstream grpc_backend {
+                server 127.0.0.1:50051;
+            }
+            server {
+                listen 80;
+                stub_status;
+
+                location /app {
+                    proxy_protocol on;
+                    proxy_cookie_domain internal.local public.example.com;
+                    proxy_cookie_path ~^/v1/(.*) /$1;
+                    proxy_cookie_flags ~*session secure httponly samesite=lax;
+                    sub_filter "http://internal" "https://public";
+                    sub_filter_once off;
+                    sub_filter_types text/html application/json;
+                    gzip_static always;
+                    brotli_static on;
+                    zstd_static on;
+                    brotli_comp_level 9;
+                    zstd_comp_level 15;
+                    autoindex on;
+                    autoindex_format json;
+                    autoindex_exact_size off;
+                    autoindex_localtime on;
+                    proxy_pass http://127.0.0.1:8080;
+                }
+
+                location /grpc.Service {
+                    grpc_pass grpc_backend;
+                    grpc_connect_timeout 2s;
+                    grpc_read_timeout 30s;
+                    grpc_send_timeout 30s;
+                    grpc_next_upstream error timeout http_503;
+                    grpc_set_header X-Grpc-Gw "nginora";
+                    grpc_ssl_verify on;
+                    grpc_ssl_trusted_certificate /etc/nginora/grpc-ca.pem;
+                    grpc_ssl_certificate /etc/nginora/grpc-client.pem;
+                    grpc_ssl_certificate_key /etc/nginora/grpc-client.key;
+                    grpc_ssl_name grpc.internal;
+                    grpc_ssl_server_name on;
+                }
+
+                location /php {
+                    internal;
+                    fastcgi_pass 127.0.0.1:9000;
+                    fastcgi_next_upstream error timeout invalid_header;
+                    fastcgi_cache fcgi_zone;
+                    fastcgi_cache_key "$scheme$request_method$host$request_uri";
+                    fastcgi_cache_valid 200 5m;
+                    fastcgi_buffering off;
+                }
+
+                location /nginx_status {
+                    stub_status on;
+                }
+            }
+        }
+        "#,
+    )
+    .map_err(|e| format!("{e:?}"))?;
+
+    let srv = out.config.http.servers.first().ok_or("missing server")?;
+    assert!(srv.stub_status);
+
+    let app = srv.locations.first().ok_or("missing /app")?;
+    assert!(app.proxy_protocol);
+    assert_eq!(app.proxy_cookie_domains.len(), 1);
+    let cookie_path = app
+        .proxy_cookie_paths
+        .first()
+        .ok_or("missing cookie path")?;
+    assert!(cookie_path.is_regex);
+    let cookie_flag = app
+        .proxy_cookie_flags
+        .first()
+        .ok_or("missing cookie flag")?;
+    assert!(cookie_flag.case_insensitive);
+    assert_eq!(
+        cookie_flag.flags,
+        vec!["secure", "httponly", "samesite=lax"]
+    );
+    assert_eq!(app.sub_filters.len(), 1);
+    assert!(!app.sub_filter_once);
+    assert_eq!(app.sub_filter_types, vec!["text/html", "application/json"]);
+    assert_eq!(
+        app.compression_ext.gzip_static,
+        StaticCompressionMode::Always
+    );
+    assert_eq!(app.compression_ext.brotli_static, StaticCompressionMode::On);
+    assert_eq!(app.compression_ext.zstd_static, StaticCompressionMode::On);
+    assert_eq!(app.compression_ext.brotli_comp_level, 9);
+    assert_eq!(app.compression_ext.zstd_comp_level, 15);
+    assert_eq!(app.autoindex_options.format, AutoindexFormat::Json);
+    assert!(!app.autoindex_options.exact_size);
+    assert!(app.autoindex_options.localtime);
+
+    let grpc_loc = srv.locations.get(1).ok_or("missing /grpc.Service")?;
+    assert_eq!(grpc_loc.grpc_pass.as_deref(), Some("grpc_backend"));
+    assert_eq!(
+        grpc_loc.grpc.connect_timeout,
+        Some(DurationSpec::from_secs(2))
+    );
+    assert_eq!(
+        grpc_loc.grpc.next_upstream,
+        vec!["error", "timeout", "http_503"]
+    );
+    assert!(grpc_loc.grpc.ssl.verify);
+    assert!(grpc_loc.grpc.ssl.server_name);
+    assert_eq!(grpc_loc.grpc.ssl.name.as_deref(), Some("grpc.internal"));
+
+    let fcgi_loc = srv.locations.get(2).ok_or("missing /php")?;
+    assert!(fcgi_loc.internal);
+    assert_eq!(
+        fcgi_loc.fastcgi_ext.next_upstream,
+        vec!["error", "timeout", "invalid_header"]
+    );
+    assert_eq!(fcgi_loc.fastcgi_ext.cache.as_deref(), Some("fcgi_zone"));
+    assert!(!fcgi_loc.fastcgi_ext.buffering);
+
+    let status_loc = srv.locations.get(3).ok_or("missing /nginx_status")?;
+    assert!(status_loc.stub_status);
+
+    // Out-of-range brotli/zstd compression levels & undeclared fastcgi_cache must fail.
+    assert!(compile_from_str("http { brotli_comp_level 12; }").is_err());
+    assert!(compile_from_str("http { zstd_comp_level 22; }").is_err());
+    assert!(
+        compile_from_str("http { server { listen 80; location / { fastcgi_cache missing; } } }")
+            .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn p1_stream_block_and_p3_gateway_auth_wasm_cluster() -> TestResult {
+    let out = compile_from_str(
+        r#"
+        cluster {
+            node https://node1.internal:9443;
+            node https://node2.internal:9443;
+            secret "cluster_hmac_secret";
+            sync_interval 10s;
+        }
+        stream {
+            upstream pg_pool {
+                least_conn;
+                server 10.0.1.10:5432;
+                server 10.0.1.11:5432;
+            }
+            server {
+                listen 5432 proxy_protocol reuseport;
+                proxy_pass pg_pool;
+                proxy_protocol on;
+                proxy_connect_timeout 3s;
+                proxy_timeout 120s;
+                allow 10.0.0.0/8;
+                deny all;
+            }
+            server {
+                listen 53 udp;
+                listen 8443 ssl_preread;
+                ssl_preread on;
+                proxy_pass 127.0.0.1:5353;
+            }
+        }
+        http {
+            server {
+                listen 80;
+                location /jwt {
+                    auth_jwt "API";
+                    auth_jwt_jwks_uri https://idp.example.com/.well-known/jwks.json;
+                    auth_jwt_key_file /etc/nginora/jwt.pub;
+                    auth_jwt_secret "jwt_inline_secret";
+                    auth_jwt_alg RS256;
+                    auth_jwt_iss https://idp.example.com;
+                    auth_jwt_aud api.example.com;
+                    wasm_filter "/opt/nginora/header_rewriter.wasm" config='{"mode":"strict"}';
+                    proxy_pass http://127.0.0.1:8080;
+                }
+                location /apikey {
+                    auth_apikey on;
+                    auth_apikey_header X-API-Key;
+                    auth_apikey_query api_key;
+                    auth_apikey_client "key_1" "key_2";
+                    proxy_pass http://127.0.0.1:8080;
+                }
+                location /webhook {
+                    auth_hmac on;
+                    auth_hmac_header X-Hub-Signature-256;
+                    auth_hmac_secret "webhook_secret";
+                    auth_hmac_alg sha256;
+                    proxy_pass http://127.0.0.1:8080;
+                }
+            }
+        }
+        "#,
+    )
+    .map_err(|e| format!("{e:?}"))?;
+
+    let cluster = out.config.cluster.as_ref().ok_or("missing cluster")?;
+    assert_eq!(cluster.nodes.len(), 2);
+    assert_eq!(cluster.sync_interval, DurationSpec::from_secs(10));
+    assert_eq!(
+        cluster.secret.as_ref().map(SecretString::expose),
+        Some("cluster_hmac_secret")
+    );
+    assert!(!format!("{cluster:?}").contains("cluster_hmac_secret"));
+
+    let stream = out.config.stream.as_ref().ok_or("missing stream")?;
+    assert!(stream.upstreams.contains_key("pg_pool"));
+    let ss0 = stream.servers.first().ok_or("missing stream server 0")?;
+    let ss0_l0 = ss0.listens.first().ok_or("missing ss0 listen 0")?;
+    assert!(ss0_l0.proxy_protocol);
+    assert!(ss0_l0.reuseport);
+    assert!(ss0.proxy_protocol);
+    let ss1 = stream.servers.get(1).ok_or("missing stream server 1")?;
+    assert!(ss1.listens.first().ok_or("missing ss1 listen 0")?.udp);
+    assert!(
+        ss1.listens
+            .get(1)
+            .ok_or("missing ss1 listen 1")?
+            .ssl_preread
+    );
+    assert!(ss1.ssl_preread);
+
+    let srv = out.config.http.servers.first().ok_or("missing server")?;
+    let jwt_loc = srv.locations.first().ok_or("missing /jwt")?;
+    let jwt = jwt_loc.auth_jwt.as_ref().ok_or("missing auth_jwt")?;
+    assert_eq!(jwt.realm.as_deref(), Some("API"));
+    assert_eq!(jwt.alg.as_deref(), Some("RS256"));
+    let wf0 = jwt_loc.wasm_filters.first().ok_or("missing wasm_filter")?;
+    assert_eq!(wf0.config.as_deref(), Some(r#"{"mode":"strict"}"#));
+
+    let apikey_loc = srv.locations.get(1).ok_or("missing /apikey")?;
+    let apikey = apikey_loc
+        .auth_apikey
+        .as_ref()
+        .ok_or("missing auth_apikey")?;
+    assert!(apikey.enabled);
+    assert_eq!(apikey.clients.len(), 2);
+
+    let hmac_loc = srv.locations.get(2).ok_or("missing /webhook")?;
+    let hmac = hmac_loc.auth_hmac.as_ref().ok_or("missing auth_hmac")?;
+    assert!(hmac.enabled);
+    assert_eq!(hmac.alg.as_deref(), Some("sha256"));
+
+    // Invalid JSON in wasm_filter config must fail validation.
+    assert!(
+        compile_from_str(
+            "http { server { listen 80; location / { wasm_filter \"/a.wasm\" config=\"{bad\"; } } }"
+        )
+        .is_err()
+    );
+    Ok(())
 }
