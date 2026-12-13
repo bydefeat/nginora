@@ -773,23 +773,32 @@ fn require_admin_endpoint(
 }
 
 /// Top-level synchronous dispatcher driving CLI flags, subcommands, or daemon server startup.
+///
+/// Note: intentionally uses unlocked [`io::Stdout`] / [`io::Stderr`] writers for one-shot CLI
+/// commands and holds zero stdio locks when entering [`crate::runtime::run_server_process`],
+/// ensuring multi-threaded Pingora worker and background `tracing_subscriber` writes to `stderr`
+/// never block on a main-thread `StderrLock`.
 pub fn dispatch_cli(cli: Cli) -> Result<(), CliError> {
-    let mut stdout = io::stdout().lock();
-    let mut stderr = io::stderr().lock();
-
     if cli.show_version || cli.show_build_info {
+        let mut stdout = io::stdout();
         return execute_version(&cli, &mut stdout);
     }
 
     if cli.test_and_dump {
+        let mut stdout = io::stdout();
+        let mut stderr = io::stderr();
         return execute_test_config(&cli, true, &mut stdout, &mut stderr);
     }
 
     if cli.test_config {
+        let mut stdout = io::stdout();
+        let mut stderr = io::stderr();
         return execute_test_config(&cli, false, &mut stdout, &mut stderr);
     }
 
     if let Some(sig_action) = cli.signal {
+        let mut stdout = io::stdout();
+        let mut stderr = io::stderr();
         let rt = build_cli_control_runtime()?;
         return rt.block_on(execute_signal_action(
             &cli,
@@ -800,6 +809,8 @@ pub fn dispatch_cli(cli: Cli) -> Result<(), CliError> {
     }
 
     if let Some(cmd) = &cli.command {
+        let mut stdout = io::stdout();
+        let mut stderr = io::stderr();
         return match cmd {
             crate::args::Command::Fmt(args) => execute_fmt(&cli, args, &mut stdout),
             crate::args::Command::Lint(args) => {
@@ -831,7 +842,7 @@ pub fn dispatch_cli(cli: Cli) -> Result<(), CliError> {
         };
     }
 
-    // No one-shot flag or subcommand: start the Pingora server process!
+    // No one-shot flag or subcommand: start the Pingora server process with zero stdio locks held!
     crate::runtime::run_server_process(&cli)
 }
 
