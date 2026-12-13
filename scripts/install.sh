@@ -457,6 +457,8 @@ install_from_deb() {
     fi
     verify_checksum_and_sig "$ACTIVE_BASE_URL" "$DOWNLOADED_PATH"
 
+    chmod 0755 "$TMP_DIR"
+    chmod 0644 "$DOWNLOADED_PATH"
     if command -v apt-get >/dev/null 2>&1; then
         DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "$DOWNLOADED_PATH"
     else
@@ -471,9 +473,12 @@ install_from_rpm() {
     rpm_ver="$(printf '%s' "$rpm_ver" | tr '-' '_')"
     rpm_name="nginora-${rpm_ver}-1.${RPM_ARCH}.rpm"
     if ! download_with_mirror_fallback "$rpm_name"; then
-        warn "Package ${rpm_name} not available; falling back to portable .tar.gz install"
-        install_from_tar
-        return
+        rpm_name_el9="nginora-${rpm_ver}-1.el9.${RPM_ARCH}.rpm"
+        if ! download_with_mirror_fallback "$rpm_name_el9"; then
+            warn "Package ${rpm_name} not available; falling back to portable .tar.gz install"
+            install_from_tar
+            return
+        fi
     fi
     verify_checksum_and_sig "$ACTIVE_BASE_URL" "$DOWNLOADED_PATH"
 

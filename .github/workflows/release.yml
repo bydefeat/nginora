@@ -278,7 +278,7 @@ jobs:
               mkdir -p /root/rpmbuild/{BUILD,RPMS,SOURCES,SPECS,SRPMS} &&
               cp /rpmstage/nginora-${RPM_VERSION}.tar.gz /root/rpmbuild/SOURCES/ &&
               cp /rpmstage/nginora.spec /root/rpmbuild/SPECS/nginora.spec &&
-              rpmbuild -bb --nodeps --target ${RPM_ARCH} /root/rpmbuild/SPECS/nginora.spec &&
+              rpmbuild -bb --nodeps --define 'dist %{nil}' --target ${RPM_ARCH} /root/rpmbuild/SPECS/nginora.spec &&
               rpm -qip /root/rpmbuild/RPMS/${RPM_ARCH}/*.rpm &&
               rpm -qlp /root/rpmbuild/RPMS/${RPM_ARCH}/*.rpm &&
               cp /root/rpmbuild/RPMS/${RPM_ARCH}/*.rpm /dist/
@@ -476,13 +476,13 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
-      - name: Create Draft GitHub Release
+      - name: Publish GitHub Release
         if: needs.verify-release-gate.outputs.is_tag_push == 'true'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ needs.verify-release-gate.outputs.version_tag }}
           name: "Nginora ${{ needs.verify-release-gate.outputs.version_tag }}"
-          draft: true
+          draft: false
           prerelease: ${{ needs.verify-release-gate.outputs.is_prerelease == 'true' }}
           generate_release_notes: true
           fail_on_unmatched_files: true

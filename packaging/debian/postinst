@@ -43,6 +43,10 @@ case "$1" in
             systemd-tmpfiles --create /usr/lib/tmpfiles.d/nginora.conf >/dev/null 2>&1 || true
         fi
 
+        if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
+            systemctl daemon-reload >/dev/null 2>&1 || true
+        fi
+
         # On package upgrade, validate config and trigger Tier-2 zero-downtime upgrade
         # instead of hard-restarting the running daemon.
         if [ -n "$2" ] && [ -f /run/nginora/nginora.pid ]; then

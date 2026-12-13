@@ -173,7 +173,7 @@ jobs:
 
   macos-tier2:
     name: macOS ARM64 Tier-2 Build & Lint Verification
-    runs-on: macos-14
+    runs-on: macos-15
     timeout-minutes: 25
     steps:
       - name: Checkout repository

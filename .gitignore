@@ -4,6 +4,9 @@
 *.pdb
 Cargo.lock.bak
 
+# Release artifacts
+/dist/
+
 # Fuzzing & Benchmarks
 /fuzz/artifacts/
 /fuzz/corpus/
