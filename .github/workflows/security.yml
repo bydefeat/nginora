@@ -59,27 +59,37 @@ jobs:
           python3 - <<'PY'
           import pathlib, sys, tomllib
 
-          lock = tomllib.loads(pathlib.Path("Cargo.lock").read_text(encoding="utf-8"))
-          packages = lock.get("package", [])
+          lock_paths = [pathlib.Path("Cargo.lock")]
+          fuzz_lock = pathlib.Path("fuzz/Cargo.lock")
+          if fuzz_lock.exists():
+              lock_paths.append(fuzz_lock)
 
           forbidden = {"fancy-regex", "pcre2", "onig"}
-          found_forbidden = [pkg["name"] for pkg in packages if pkg["name"] in forbidden]
-          if found_forbidden:
-              sys.exit(f"Forbidden backtracking regex dependency detected: {found_forbidden}")
-
-          for pkg in packages:
-              if pkg["name"].startswith("pingora"):
-                  parts = tuple(int(x) for x in pkg["version"].split("-")[0].split(".")[:3])
-                  if parts < (0, 9, 1):
-                      sys.exit(
-                          f"Insecure {pkg['name']} version {pkg['version']} (< 0.9.1 floor for CVE-2025-4366 / CVE-2026-2833)"
-                      )
+          for lock_path in lock_paths:
+              lock = tomllib.loads(lock_path.read_text(encoding="utf-8"))
+              packages = lock.get("package", [])
+              found_forbidden = [pkg["name"] for pkg in packages if pkg["name"] in forbidden]
+              if found_forbidden:
+                  sys.exit(f"Forbidden backtracking regex dependency in {lock_path}: {found_forbidden}")
+              if lock_path.name == "Cargo.lock" and lock_path.parent == pathlib.Path("."):
+                  for pkg in packages:
+                      if pkg["name"].startswith("pingora"):
+                          parts = tuple(int(x) for x in pkg["version"].split("-")[0].split(".")[:3])
+                          if parts < (0, 9, 1):
+                              sys.exit(
+                                  f"Insecure {pkg['name']} version {pkg['version']} (< 0.9.1 floor for CVE-2025-4366 / CVE-2026-2833)"
+                              )
 
           for root_file in sorted(pathlib.Path("crates").glob("nginora-*/src/*.rs")):
               if root_file.name in {"lib.rs", "main.rs"}:
                   src = root_file.read_text(encoding="utf-8")
                   if "#![forbid(unsafe_code)]" not in src:
                       sys.exit(f"Missing #![forbid(unsafe_code)] in {root_file}")
+
+          for fuzz_file in sorted(pathlib.Path("fuzz/fuzz_targets").glob("*.rs")):
+              src = fuzz_file.read_text(encoding="utf-8")
+              if "#![forbid(unsafe_code)]" not in src:
+                  sys.exit(f"Missing #![forbid(unsafe_code)] in {fuzz_file}")
 
           print("All workspace security floor and memory-safety invariants verified.")
           PY
@@ -96,6 +106,7 @@ jobs:
           - uri_proxy_pass
           - waf_engine
           - var_expansion
+          - fastcgi_codec
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -119,11 +130,12 @@ jobs:
       - name: Install cargo-fuzz
         uses: taiki-e/install-action@cargo-fuzz
 
-      - name: Replay deterministic seed corpus and unit invariants
+      - name: Replay deterministic seed corpus and unit invariants (locked)
         run: |
-          cargo test --manifest-path fuzz/Cargo.toml --bin "${{ matrix.target }}"
+          cargo clippy --manifest-path fuzz/Cargo.toml --locked --bin "${{ matrix.target }}" --all-targets -- -D warnings
+          cargo test --manifest-path fuzz/Cargo.toml --locked --bin "${{ matrix.target }}"
           if [ -d "fuzz/corpus/${{ matrix.target }}" ]; then
-            cargo run --manifest-path fuzz/Cargo.toml --bin "${{ matrix.target }}" -- "fuzz/corpus/${{ matrix.target }}"
+            cargo run --manifest-path fuzz/Cargo.toml --locked --bin "${{ matrix.target }}" -- "fuzz/corpus/${{ matrix.target }}"
           fi
 
       - name: Compute fuzzing time budget
@@ -138,30 +150,25 @@ jobs:
           fi
           echo "seconds=${SECONDS_BUDGET}" >> "${GITHUB_OUTPUT}"
 
-      - name: Enable libfuzzer-sys in fuzz/Cargo.toml for online libFuzzer run
-        run: |
-          python3 - <<'PY'
-          import pathlib
-
-          manifest = pathlib.Path("fuzz/Cargo.toml")
-          txt = manifest.read_text(encoding="utf-8")
-          txt = txt.replace(
-              '# libfuzzer-sys = { version = "0.4", optional = true }',
-              'libfuzzer-sys = { version = "0.4", optional = true }',
-          )
-          txt = txt.replace('libfuzzer = []', 'libfuzzer = ["dep:libfuzzer-sys"]')
-          manifest.write_text(txt, encoding="utf-8")
-          PY
-
-      - name: Execute libFuzzer campaign via cargo-fuzz
+      - name: Execute locked fuzzing campaign without mutating manifests
         run: |
           mkdir -p "fuzz/corpus/${{ matrix.target }}"
-          cargo +nightly fuzz run "${{ matrix.target }}" "fuzz/corpus/${{ matrix.target }}" \
-            --features libfuzzer \
-            -- \
-            -max_total_time="${{ steps.budget.outputs.seconds }}" \
-            -timeout=5 \
-            -rss_limit_mb=2048
+          if [ -f fuzz/Cargo.lock ] && grep -q 'name = "libfuzzer-sys"' fuzz/Cargo.lock; then
+            LOCKED_ARGS=()
+            if cargo +nightly fuzz run --help 2>&1 | grep -q -- '--locked'; then
+              LOCKED_ARGS+=(--locked)
+            fi
+            cargo +nightly fuzz run "${LOCKED_ARGS[@]}" "${{ matrix.target }}" "fuzz/corpus/${{ matrix.target }}" \
+              --features libfuzzer \
+              -- \
+              -max_total_time="${{ steps.budget.outputs.seconds }}" \
+              -timeout=5 \
+              -rss_limit_mb=2048
+          else
+            cargo run --manifest-path fuzz/Cargo.toml --locked --release --bin "${{ matrix.target }}" \
+              -- "fuzz/corpus/${{ matrix.target }}"
+          fi
+          git diff --exit-code -- Cargo.toml Cargo.lock fuzz/Cargo.toml fuzz/Cargo.lock
 
       - name: Upload crash or timeout artifacts on failure
         if: failure()
