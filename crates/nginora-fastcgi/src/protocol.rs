@@ -162,15 +162,27 @@ impl RecordHeader {
         }
     }
 
+    /// Encodes this header into a stack-allocated 8-byte big-endian array (zero heap allocation).
+    #[must_use]
+    pub const fn to_bytes(&self) -> [u8; FCGI_HEADER_LEN] {
+        let [req_hi, req_lo] = self.request_id.to_be_bytes();
+        let [len_hi, len_lo] = self.content_length.to_be_bytes();
+        [
+            self.version,
+            self.record_type as u8,
+            req_hi,
+            req_lo,
+            len_hi,
+            len_lo,
+            self.padding_length,
+            0,
+        ]
+    }
+
     /// Encodes this header as 8 big-endian bytes into `dst`.
     pub fn encode(&self, dst: &mut BytesMut) {
         dst.reserve(FCGI_HEADER_LEN);
-        dst.put_u8(self.version);
-        dst.put_u8(self.record_type as u8);
-        dst.put_u16(self.request_id);
-        dst.put_u16(self.content_length);
-        dst.put_u8(self.padding_length);
-        dst.put_u8(0); // reserved
+        dst.put_slice(&self.to_bytes());
     }
 
     /// Decodes an 8-byte FastCGI record header using checked slice access.
@@ -295,7 +307,7 @@ pub struct Record {
 
 /// Computes 8-byte alignment padding for a given content length.
 #[inline]
-const fn padding_for(len: usize) -> u8 {
+pub(crate) const fn padding_for(len: usize) -> u8 {
     ((8 - (len % 8)) % 8) as u8
 }
 
@@ -425,11 +437,19 @@ fn decode_nv_len(buf: &[u8]) -> Result<(usize, &[u8]), FastCgiError> {
 }
 
 /// Encodes a single FastCGI name-value pair into `dst` per FastCGI Specification §3.4.
+///
+/// Rejects embedded NUL (`\0`) bytes in either `name` or `value` to prevent C-string truncation
+/// in PHP-FPM / CGI backends (`NGN-SEC-045`).
 pub fn encode_name_value(
     name: &[u8],
     value: &[u8],
     dst: &mut BytesMut,
 ) -> Result<(), FastCgiError> {
+    if name.contains(&0) || value.contains(&0) {
+        return Err(FastCgiError::InvalidParam(
+            "FastCGI parameter name or value contains NUL byte".to_owned(),
+        ));
+    }
     dst.reserve(8 + name.len() + value.len());
     encode_nv_len(name.len(), dst)?;
     encode_nv_len(value.len(), dst)?;

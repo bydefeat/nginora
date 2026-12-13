@@ -155,6 +155,14 @@ fn find_header_terminator(buf: &[u8]) -> Option<(usize, usize)> {
 }
 
 /// Parses a raw CGI header block (without the trailing blank line) into a [`FastCgiResponseHead`].
+///
+/// Enforces RFC 9110 / RFC 9112 response header integrity (`NGN-SEC-022`):
+/// - Rejects bare `\r`, `\n`, `\0`, and ASCII control characters (`0x00..=0x08`, `0x0a..=0x1f`,
+///   `0x7f`) in header names, header values, and `Status:` reasons.
+/// - Rejects whitespace before `:` (no `.trim()` on header names).
+/// - Rejects duplicate `Status:` headers and conflicting/malformed `Content-Length` headers.
+/// - Strips hop-by-hop framing headers (`Transfer-Encoding`, `Connection`, `Keep-Alive`,
+///   `Upgrade`, `TE`, `Trailer`, `Proxy-Connection`, plus any header nominated by `Connection:`).
 pub fn parse_cgi_headers(raw: &[u8]) -> Result<FastCgiResponseHead, FastCgiError> {
     if raw.contains(&0) {
         return Err(FastCgiError::HeaderParse(
@@ -167,41 +175,96 @@ pub fn parse_cgi_headers(raw: &[u8]) -> Result<FastCgiResponseHead, FastCgiError
     })?;
 
     let mut explicit_status: Option<(u16, Option<String>)> = None;
+    let mut seen_content_length: Option<u64> = None;
     let mut has_location = false;
-    let mut headers = Vec::new();
+    let mut headers: Vec<(String, String)> = Vec::new();
+    let mut connection_tokens: Vec<String> = Vec::new();
 
     for raw_line in text.split('\n') {
+        // Strip at most a single line-ending `\r`; any remaining `\r` is rejected below.
         let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
         if line.is_empty() {
             continue;
         }
+        if !is_valid_header_line_chars(line) {
+            return Err(FastCgiError::HeaderParse(
+                "control character or bare CR detected in FastCGI response header".to_owned(),
+            ));
+        }
+
         let Some((raw_name, raw_value)) = line.split_once(':') else {
             return Err(FastCgiError::HeaderParse(format!(
                 "malformed CGI header line (missing ':'): {line}"
             )));
         };
 
-        let name = raw_name.trim();
-        if name.is_empty() || !is_valid_header_name(name) {
+        // RFC 9112 §5.1: reject any whitespace before `:` (do NOT trim `raw_name`).
+        if raw_name.is_empty() || !is_valid_header_name(raw_name) {
             return Err(FastCgiError::HeaderParse(format!(
-                "invalid CGI header name: '{name}'"
+                "invalid CGI header name: '{raw_name}'"
             )));
         }
 
-        let value = raw_value.trim();
+        // Trim only horizontal OWS (`SP` / `HTAB`), never control characters.
+        let value = raw_value.trim_matches([' ', '\t']);
 
-        if name.eq_ignore_ascii_case("status") {
+        if raw_name.eq_ignore_ascii_case("status") {
+            if explicit_status.is_some() {
+                return Err(FastCgiError::HeaderParse(
+                    "duplicate CGI Status header from FastCGI backend".to_owned(),
+                ));
+            }
             let (code, reason) = parse_status_value(value)?;
             explicit_status = Some((code, reason));
             // CGI `Status:` is a pseudo-header and MUST NOT be forwarded verbatim to HTTP clients.
             continue;
         }
 
-        if name.eq_ignore_ascii_case("location") && !value.is_empty() {
+        if raw_name.eq_ignore_ascii_case("connection") {
+            for token in value.split(',') {
+                let tok = token.trim_matches([' ', '\t']);
+                if !tok.is_empty()
+                    && !tok.eq_ignore_ascii_case("close")
+                    && !tok.eq_ignore_ascii_case("keep-alive")
+                {
+                    connection_tokens.push(tok.to_owned());
+                }
+            }
+            continue;
+        }
+
+        if is_hop_by_hop_header(raw_name) {
+            continue;
+        }
+
+        if raw_name.eq_ignore_ascii_case("content-length") {
+            let parsed_len = parse_strict_content_length(value)?;
+            if let Some(prev) = seen_content_length {
+                if prev != parsed_len {
+                    return Err(FastCgiError::HeaderParse(format!(
+                        "conflicting Content-Length headers from FastCGI backend ({prev} vs {parsed_len})"
+                    )));
+                }
+                // Deduplicate identical Content-Length headers.
+                continue;
+            }
+            seen_content_length = Some(parsed_len);
+        }
+
+        if raw_name.eq_ignore_ascii_case("location") && !value.is_empty() {
             has_location = true;
         }
 
-        headers.push((name.to_owned(), value.to_owned()));
+        headers.push((raw_name.to_owned(), value.to_owned()));
+    }
+
+    // Strip any additional headers nominated in `Connection: <header-name>`.
+    if !connection_tokens.is_empty() {
+        headers.retain(|(name, _)| {
+            !connection_tokens
+                .iter()
+                .any(|tok| name.eq_ignore_ascii_case(tok))
+        });
     }
 
     let (status, reason) = match explicit_status {
@@ -217,12 +280,49 @@ pub fn parse_cgi_headers(raw: &[u8]) -> Result<FastCgiResponseHead, FastCgiError
     })
 }
 
+/// Parses a strict RFC 9110 `Content-Length` integer (ASCII digits only).
+fn parse_strict_content_length(value: &str) -> Result<u64, FastCgiError> {
+    if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(FastCgiError::HeaderParse(format!(
+            "invalid Content-Length header from FastCGI backend: '{value}'"
+        )));
+    }
+    value.parse::<u64>().map_err(|_| {
+        FastCgiError::HeaderParse(format!(
+            "Content-Length overflow from FastCGI backend: '{value}'"
+        ))
+    })
+}
+
+/// Returns `true` if every byte in `line` is allowed inside an HTTP header field line
+/// (rejecting `\r`, `\n`, `\0`, C0 control chars except `HTAB`, and `DEL` `0x7f`).
+fn is_valid_header_line_chars(line: &str) -> bool {
+    line.bytes().all(|b| (b >= 0x20 && b != 0x7f) || b == b'\t')
+}
+
+/// Returns `true` for RFC 9110 hop-by-hop framing headers that MUST NOT be forwarded from a
+/// FastCGI responder to downstream HTTP clients.
+fn is_hop_by_hop_header(name: &str) -> bool {
+    name.eq_ignore_ascii_case("transfer-encoding")
+        || name.eq_ignore_ascii_case("connection")
+        || name.eq_ignore_ascii_case("keep-alive")
+        || name.eq_ignore_ascii_case("upgrade")
+        || name.eq_ignore_ascii_case("te")
+        || name.eq_ignore_ascii_case("trailer")
+        || name.eq_ignore_ascii_case("proxy-connection")
+}
+
 /// Parses a CGI `Status:` header value such as `"404 Not Found"` or `"201"`.
 fn parse_status_value(value: &str) -> Result<(u16, Option<String>), FastCgiError> {
-    let trimmed = value.trim();
-    let (code_str, reason) = match trimmed.split_once(|c: char| c.is_ascii_whitespace()) {
+    if !is_valid_header_line_chars(value) {
+        return Err(FastCgiError::HeaderParse(
+            "control character in CGI Status header".to_owned(),
+        ));
+    }
+    let trimmed = value.trim_matches([' ', '\t']);
+    let (code_str, reason) = match trimmed.split_once([' ', '\t']) {
         Some((code, rest)) => {
-            let rest_trimmed = rest.trim();
+            let rest_trimmed = rest.trim_matches([' ', '\t']);
             let reason = if rest_trimmed.is_empty() {
                 None
             } else {
@@ -233,7 +333,7 @@ fn parse_status_value(value: &str) -> Result<(u16, Option<String>), FastCgiError
         None => (trimmed, None),
     };
 
-    if code_str.len() != 3 {
+    if code_str.len() != 3 || !code_str.bytes().all(|b| b.is_ascii_digit()) {
         return Err(FastCgiError::HeaderParse(format!(
             "invalid CGI Status code: '{value}'"
         )));

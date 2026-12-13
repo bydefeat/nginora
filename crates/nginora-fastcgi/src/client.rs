@@ -14,8 +14,9 @@ use crate::params::{
 };
 use crate::pool::{FastCgiPool, PooledConnection};
 use crate::protocol::{
-    DEFAULT_REQUEST_ID, EndRequestBody, ProtocolStatus, RecordType, Role, read_record,
-    write_begin_request, write_params_records, write_stream_records,
+    DEFAULT_REQUEST_ID, EndRequestBody, FCGI_MAX_CONTENT_LEN, FCGI_VERSION_1, ProtocolStatus,
+    RecordHeader, RecordType, Role, padding_for, read_record, write_begin_request,
+    write_empty_record, write_params_records,
 };
 use crate::response::{
     CgiHeaderParser, DEFAULT_MAX_HEADER_BYTES, FastCgiResponse, FastCgiResponseHead,
@@ -93,7 +94,7 @@ impl FastCgiClient {
         extra_vars: Option<&HashMap<String, String>>,
         body: &[u8],
     ) -> Result<FastCgiResponse, FastCgiError> {
-        let params = config.build_params(meta, extra_vars);
+        let params = config.try_build_params(meta, extra_vars)?;
         let options = FastCgiRequestOptions::from(config);
         self.execute_with_params(&config.endpoint, &params, body, options)
             .await
@@ -141,7 +142,7 @@ impl FastCgiClient {
         extra_vars: Option<&HashMap<String, String>>,
         body: &[u8],
     ) -> Result<FastCgiResponseStream, FastCgiError> {
-        let params = config.build_params(meta, extra_vars);
+        let params = config.try_build_params(meta, extra_vars)?;
         let options = FastCgiRequestOptions::from(config);
         self.execute_streaming_with_params(&config.endpoint, &params, body, options)
             .await
@@ -149,9 +150,10 @@ impl FastCgiClient {
 
     /// Low-level streaming execution with explicit parameters and timeouts.
     ///
-    /// If a reused keepalive socket fails while sending the request or before the first response
-    /// record arrives (e.g., backend closed an idle socket concurrently), transparently retries
-    /// once on a fresh connection.
+    /// Streams `FCGI_STDIN` directly in `<= 65,535`-byte records without double-buffering `body`
+    /// into a second contiguous allocation (`NGN-SEC-068`). If a reused keepalive socket fails
+    /// while sending the request or before the first response record arrives (e.g., backend closed
+    /// an idle socket concurrently), transparently retries once on a fresh connection.
     pub async fn execute_streaming_with_params(
         &self,
         endpoint: &FastCgiEndpoint,
@@ -159,8 +161,12 @@ impl FastCgiClient {
         body: &[u8],
         options: FastCgiRequestOptions,
     ) -> Result<FastCgiResponseStream, FastCgiError> {
-        let wire_request =
-            encode_request_wire(DEFAULT_REQUEST_ID, params, body, options.keep_conn)?;
+        let request_head = encode_request_head(
+            DEFAULT_REQUEST_ID,
+            params,
+            body.is_empty(),
+            options.keep_conn,
+        )?;
 
         let mut allow_reuse = options.keep_conn;
         for attempt in 0..2u8 {
@@ -172,7 +178,8 @@ impl FastCgiClient {
 
             match start_exchange(
                 conn.stream_mut()?,
-                &wire_request,
+                &request_head,
+                body,
                 DEFAULT_REQUEST_ID,
                 options,
             )
@@ -401,39 +408,70 @@ enum StartFailure {
     Fatal(FastCgiError),
 }
 
-/// Encodes `FCGI_BEGIN_REQUEST` + `FCGI_PARAMS` (+ EOF) + `FCGI_STDIN` (+ EOF) into a contiguous
-/// write buffer to minimize syscalls.
-fn encode_request_wire(
+/// Encodes `FCGI_BEGIN_REQUEST` + `FCGI_PARAMS` (+ EOF) into a small contiguous head buffer.
+///
+/// When `body_is_empty` is `true`, also appends the 8-byte empty `FCGI_STDIN` terminator so
+/// bodyless requests still flush in a single syscall. Non-empty bodies are streamed directly in
+/// `<= 65,535`-byte chunks inside [`start_exchange`] without double-buffering (`NGN-SEC-068`).
+fn encode_request_head(
     request_id: u16,
     params: &[(String, String)],
-    body: &[u8],
+    body_is_empty: bool,
     keep_conn: bool,
 ) -> Result<Bytes, FastCgiError> {
-    let mut buf = BytesMut::with_capacity(512 + body.len());
+    let mut buf = BytesMut::with_capacity(512);
     write_begin_request(&mut buf, request_id, Role::Responder, keep_conn);
     write_params_records(
         &mut buf,
         request_id,
         params.iter().map(|(k, v)| (k.as_bytes(), v.as_bytes())),
     )?;
-    write_stream_records(&mut buf, RecordType::Stdin, request_id, body, true);
+    if body_is_empty {
+        write_empty_record(&mut buf, RecordType::Stdin, request_id);
+    }
     Ok(buf.freeze())
 }
 
-/// Sends the encoded FastCGI request and reads records until CGI headers are parsed (or `EndRequest`
-/// arrives).
+/// Sends the encoded FastCGI request head, streams any non-empty `body` in `<= 65,535`-byte
+/// `FCGI_STDIN` records without copying `body` into an intermediate buffer, and reads records
+/// until CGI headers are parsed (or `EndRequest` arrives).
 async fn start_exchange<S>(
     stream: &mut S,
-    wire_request: &[u8],
+    request_head: &[u8],
+    body: &[u8],
     request_id: u16,
     options: FastCgiRequestOptions,
 ) -> Result<ExchangeStart, StartFailure>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
-    // Write complete request frames under `send_timeout`.
+    // Write request head + chunked FCGI_STDIN records under `send_timeout`.
     let write_res = tokio::time::timeout(options.send_timeout, async {
-        stream.write_all(wire_request).await?;
+        stream.write_all(request_head).await?;
+        if !body.is_empty() {
+            let zeros = [0u8; 8];
+            for chunk in body.chunks(FCGI_MAX_CONTENT_LEN) {
+                let content_length = chunk.len() as u16;
+                let padding_length = padding_for(chunk.len());
+                let header = RecordHeader {
+                    version: FCGI_VERSION_1,
+                    record_type: RecordType::Stdin,
+                    request_id,
+                    content_length,
+                    padding_length,
+                }
+                .to_bytes();
+                stream.write_all(&header).await?;
+                stream.write_all(chunk).await?;
+                if padding_length > 0
+                    && let Some(pad) = zeros.get(..usize::from(padding_length))
+                {
+                    stream.write_all(pad).await?;
+                }
+            }
+            let eof_stdin = RecordHeader::new(RecordType::Stdin, request_id, 0).to_bytes();
+            stream.write_all(&eof_stdin).await?;
+        }
         stream.flush().await
     })
     .await;

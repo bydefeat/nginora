@@ -51,6 +51,13 @@ pub enum FastCgiError {
     #[error("FastCGI backend overloaded")]
     BackendOverloaded,
 
+    /// Per-endpoint active connection cap (`max_active_per_endpoint`) was reached.
+    #[error("FastCGI endpoint active connection limit ({limit}) reached")]
+    PoolOverloaded {
+        /// Configured `max_active_per_endpoint` concurrency limit.
+        limit: usize,
+    },
+
     /// Backend reported `FCGI_UNKNOWN_ROLE` in `FCGI_END_REQUEST`.
     #[error("FastCGI backend rejected responder role")]
     UnknownRole,
@@ -69,15 +76,21 @@ pub enum FastCgiError {
     /// Attempted to encode a FastCGI name or value larger than 2^31 - 1 bytes.
     #[error("FastCGI name-value length {0} exceeds protocol maximum")]
     ParamTooLarge(usize),
+
+    /// Rejected unsafe FastCGI parameter (e.g., NUL byte or `..` path traversal segment).
+    #[error("invalid FastCGI parameter: {0}")]
+    InvalidParam(String),
 }
 
 impl FastCgiError {
-    /// Maps a FastCGI error to an appropriate HTTP gateway status code (`502`, `503`, or `504`).
+    /// Maps a FastCGI error to an appropriate HTTP gateway status code (`400`, `502`, `503`, or
+    /// `504`).
     #[must_use]
     pub const fn to_http_status(&self) -> u16 {
         match self {
+            Self::InvalidParam(_) => 400,
             Self::ConnectTimeout(_) | Self::SendTimeout(_) | Self::ReadTimeout(_) => 504,
-            Self::BackendOverloaded => 503,
+            Self::BackendOverloaded | Self::PoolOverloaded { .. } => 503,
             Self::InvalidEndpoint(_)
             | Self::InvalidSplitPathInfo { .. }
             | Self::Io(_)

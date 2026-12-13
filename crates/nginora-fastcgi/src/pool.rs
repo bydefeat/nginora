@@ -8,11 +8,14 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore};
 
 use crate::error::FastCgiError;
 use crate::params::DEFAULT_CONNECT_TIMEOUT;
 use crate::transport::{FastCgiEndpoint, FastCgiStream};
+
+/// Default per-endpoint maximum concurrent active FastCGI connections (`NGN-SEC-068`).
+pub const DEFAULT_MAX_ACTIVE_PER_ENDPOINT: usize = 256;
 
 /// Configuration for [`FastCgiPool`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -26,6 +29,10 @@ pub struct FastCgiPoolConfig {
     /// Maximum FastCGI requests served on a single keepalive connection before recycling
     /// (`0` = unlimited, default `1000`).
     pub max_requests_per_conn: u64,
+    /// Optional per-endpoint active connection cap enforced via a non-blocking semaphore
+    /// (default `Some(256)`). When saturated, [`FastCgiPool::acquire`] fails fast with
+    /// [`FastCgiError::PoolOverloaded`] (`503 Service Unavailable`).
+    pub max_active_per_endpoint: Option<usize>,
 }
 
 impl Default for FastCgiPoolConfig {
@@ -35,7 +42,17 @@ impl Default for FastCgiPoolConfig {
             idle_timeout: Duration::from_secs(60),
             connect_timeout: DEFAULT_CONNECT_TIMEOUT,
             max_requests_per_conn: 1000,
+            max_active_per_endpoint: Some(DEFAULT_MAX_ACTIVE_PER_ENDPOINT),
         }
+    }
+}
+
+impl FastCgiPoolConfig {
+    /// Overrides the per-endpoint concurrent active connection cap (`max_active_per_endpoint`).
+    #[must_use]
+    pub const fn with_max_active_per_endpoint(mut self, cap: Option<usize>) -> Self {
+        self.max_active_per_endpoint = cap;
+        self
     }
 }
 
@@ -99,9 +116,21 @@ struct IdleConn {
     requests_served: u64,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct EndpointPool {
     idle: Mutex<VecDeque<IdleConn>>,
+    active_permits: Option<Arc<Semaphore>>,
+    max_active_limit: Option<usize>,
+}
+
+impl EndpointPool {
+    fn new(max_active_per_endpoint: Option<usize>) -> Self {
+        Self {
+            idle: Mutex::new(VecDeque::new()),
+            active_permits: max_active_per_endpoint.map(|cap| Arc::new(Semaphore::new(cap))),
+            max_active_limit: max_active_per_endpoint,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -111,11 +140,13 @@ struct FastCgiPoolInner {
     metrics: PoolMetrics,
 }
 
-/// RAII token tracking an in-flight active connection so `active_connections` is always
-/// decremented even if a request future is cancelled or a response stream is dropped early.
+/// RAII token tracking an in-flight active connection and its optional per-endpoint semaphore
+/// permit so both `active_connections` and the permit are always released even if a request future
+/// is cancelled or a response stream is dropped early.
 #[derive(Debug)]
 struct ActiveConnGuard {
     inner: Arc<FastCgiPoolInner>,
+    _permit: Option<OwnedSemaphorePermit>,
 }
 
 impl Drop for ActiveConnGuard {
@@ -275,6 +306,9 @@ impl FastCgiPool {
 
     /// Acquires a connection for `endpoint`, preferring a warm idle keepalive socket when
     /// `allow_reuse` is `true` and falling back to opening a new TCP/UDS connection.
+    ///
+    /// If `max_active_per_endpoint` is configured and already saturated, fails fast with
+    /// [`FastCgiError::PoolOverloaded`] (`503`).
     pub async fn acquire(
         &self,
         endpoint: &FastCgiEndpoint,
@@ -282,6 +316,18 @@ impl FastCgiPool {
         allow_reuse: bool,
     ) -> Result<PooledConnection, FastCgiError> {
         let ep_pool = self.get_or_create_endpoint_pool(endpoint).await;
+
+        let permit = match &ep_pool.active_permits {
+            Some(sem) => {
+                let owned = Arc::clone(sem).try_acquire_owned().map_err(|_| {
+                    FastCgiError::PoolOverloaded {
+                        limit: ep_pool.max_active_limit.unwrap_or(0),
+                    }
+                })?;
+                Some(owned)
+            }
+            None => None,
+        };
 
         if allow_reuse && self.inner.config.max_idle_per_endpoint > 0 {
             let now = Instant::now();
@@ -321,12 +367,13 @@ impl FastCgiPool {
                     requests_served: warm.requests_served,
                     _active_guard: ActiveConnGuard {
                         inner: Arc::clone(&self.inner),
+                        _permit: permit,
                     },
                 });
             }
         }
 
-        // Open a fresh connection outside any pool lock.
+        // Open a fresh connection outside any pool lock (if connect fails, `permit` drops here).
         self.inner
             .metrics
             .pool_misses
@@ -349,6 +396,7 @@ impl FastCgiPool {
             requests_served: 0,
             _active_guard: ActiveConnGuard {
                 inner: Arc::clone(&self.inner),
+                _permit: permit,
             },
         })
     }
@@ -387,7 +435,7 @@ impl FastCgiPool {
         if let Some(existing) = map.get(endpoint) {
             return Arc::clone(existing);
         }
-        let created = Arc::new(EndpointPool::default());
+        let created = Arc::new(EndpointPool::new(self.inner.config.max_active_per_endpoint));
         map.insert(endpoint.clone(), Arc::clone(&created));
         created
     }

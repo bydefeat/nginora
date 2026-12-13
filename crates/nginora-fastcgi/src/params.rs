@@ -251,6 +251,49 @@ impl CompiledFastCgiConfig {
         }
     }
 
+    /// Builds and validates the ordered FastCGI `FCGI_PARAMS` list for an HTTP request.
+    ///
+    /// Enforces security invariants before returning:
+    /// - Rejects embedded NUL (`\0`) bytes in URI, document root, script path, or any parameter
+    ///   name/value (`NGN-SEC-045`).
+    /// - Rejects `..` path traversal segments in `uri` or resolved `script_name` (`NGN-SEC-045`).
+    /// - Unconditionally strips client `Proxy` headers so untrusted requests can never populate
+    ///   `HTTP_PROXY` (CVE-2016-5385 "httpoxy", `NGN-SEC-013`).
+    pub fn try_build_params(
+        &self,
+        meta: &FastCgiRequestMeta,
+        extra_vars: Option<&HashMap<String, String>>,
+    ) -> Result<Vec<(String, String)>, FastCgiError> {
+        let split = self.resolve_script_and_path_info(&meta.uri);
+
+        if meta.uri.contains('\0')
+            || meta.document_root.contains('\0')
+            || split.script_name.contains('\0')
+            || split.path_info.contains('\0')
+        {
+            return Err(FastCgiError::InvalidParam(
+                "FastCGI request path or document_root contains NUL byte".to_owned(),
+            ));
+        }
+
+        if has_parent_dir_segment(&meta.uri) || has_parent_dir_segment(&split.script_name) {
+            return Err(FastCgiError::InvalidParam(format!(
+                "FastCGI script path '{}' contains disallowed '..' traversal segment",
+                split.script_name
+            )));
+        }
+
+        let params = self.build_params_with_split(meta, &split, extra_vars);
+        for (key, value) in &params {
+            if key.contains('\0') || value.contains('\0') {
+                return Err(FastCgiError::InvalidParam(format!(
+                    "FastCGI parameter '{key}' contains NUL byte"
+                )));
+            }
+        }
+        Ok(params)
+    }
+
     /// Builds the ordered FastCGI `FCGI_PARAMS` list for an HTTP request.
     ///
     /// 1. Evaluates all configured `fastcgi_param` templates against [`FastCgiRequestMeta`] and
@@ -258,7 +301,11 @@ impl CompiledFastCgiConfig {
     /// 2. Fills any standard CGI/1.1 baseline parameters not explicitly overridden by
     ///    `fastcgi_param`.
     /// 3. Forwards incoming HTTP request headers as `HTTP_<UPPER_SNAKE>` (merging duplicate
-    ///    headers per RFC 9110 / RFC 6265 and preserving explicit `fastcgi_param HTTP_*` overrides).
+    ///    headers per RFC 9110 / RFC 6265, unconditionally stripping `Proxy` / `HTTP_PROXY` for
+    ///    CVE-2016-5385 httpoxy defense, and preserving explicit `fastcgi_param HTTP_*` overrides).
+    ///
+    /// Prefer [`Self::try_build_params`] for direct callers to reject `..` traversal and `\0`
+    /// bytes cleanly.
     #[must_use]
     pub fn build_params(
         &self,
@@ -266,11 +313,20 @@ impl CompiledFastCgiConfig {
         extra_vars: Option<&HashMap<String, String>>,
     ) -> Vec<(String, String)> {
         let split = self.resolve_script_and_path_info(&meta.uri);
+        self.build_params_with_split(meta, &split, extra_vars)
+    }
+
+    fn build_params_with_split(
+        &self,
+        meta: &FastCgiRequestMeta,
+        split: &SplitPathInfo,
+        extra_vars: Option<&HashMap<String, String>>,
+    ) -> Vec<(String, String)> {
         let mut out = Vec::with_capacity(self.params.len() + meta.headers.len() + 16);
         let mut explicit_keys: HashSet<String> = HashSet::with_capacity(self.params.len() + 16);
 
         for (key, template) in &self.params {
-            let val = template.render(|var| meta.resolve_var(var, &split, extra_vars));
+            let val = template.render(|var| meta.resolve_var(var, split, extra_vars));
             explicit_keys.insert(key.clone());
             out.push((key.clone(), val));
         }
@@ -323,13 +379,16 @@ impl CompiledFastCgiConfig {
 
         for (raw_name, value) in &meta.headers {
             // CGI exposes Content-Type and Content-Length as dedicated top-level vars.
+            // Unconditionally strip `Proxy` (CVE-2016-5385 "httpoxy", NGN-SEC-013) so untrusted
+            // clients can never inject `HTTP_PROXY` into PHP-FPM/CGI backends.
             if raw_name.eq_ignore_ascii_case("content-type")
                 || raw_name.eq_ignore_ascii_case("content-length")
+                || raw_name.eq_ignore_ascii_case("proxy")
             {
                 continue;
             }
             let cgi_name = http_header_to_cgi_name(raw_name);
-            if explicit_keys.contains(&cgi_name) {
+            if cgi_name == "HTTP_PROXY" || explicit_keys.contains(&cgi_name) {
                 continue;
             }
             if let Some(&idx) = header_index.get(&cgi_name) {
@@ -450,11 +509,7 @@ impl FastCgiRequestMeta {
             "remote_port" => Some(self.remote_port.to_string()),
             "host" => {
                 if let Some(h) = self.find_header("host") {
-                    let host_only = h
-                        .split_once(':')
-                        .map_or(h, |(name, _)| name)
-                        .to_ascii_lowercase();
-                    Some(host_only)
+                    Some(strip_host_port(h).to_ascii_lowercase())
                 } else {
                     Some(self.server_name.clone())
                 }
@@ -508,4 +563,34 @@ fn join_doc_root(doc_root: &str, script_name: &str) -> String {
     }
     out.push_str(script_name);
     out
+}
+
+/// Bracket-aware IPv6/IPv4/hostname port stripping for `$host` (`NGN-SEC-045`).
+///
+/// Examples:
+/// - `"[::1]:8080"` -> `"[::1]"`
+/// - `"[2001:db8::1]"` -> `"[2001:db8::1]"`
+/// - `"example.com:8443"` -> `"example.com"`
+/// - `"::1"` -> `"::1"` (unbracketed IPv6 preserved without truncation)
+fn strip_host_port(host: &str) -> &str {
+    let trimmed = host.trim();
+    if trimmed.starts_with('[') {
+        if let Some(close_idx) = trimmed.find(']') {
+            return trimmed.get(..=close_idx).unwrap_or(trimmed);
+        }
+        return trimmed;
+    }
+    // Strip `:port` only when there is a single colon (IPv4 or hostname).
+    if let Some((name, rest)) = trimmed.split_once(':')
+        && !rest.contains(':')
+    {
+        return name;
+    }
+    trimmed
+}
+
+/// Returns `true` if `path` contains a `..` parent-directory traversal segment (separated by `/`
+/// or `\`).
+fn has_parent_dir_segment(path: &str) -> bool {
+    path.split(['/', '\\']).any(|seg| seg == "..")
 }

@@ -35,6 +35,7 @@ struct CapturedRequest {
     keep_conn: bool,
     params: HashMap<String, String>,
     stdin: Bytes,
+    stdin_chunk_lens: Vec<usize>,
 }
 
 #[derive(Debug, Clone)]
@@ -93,6 +94,7 @@ where
 
     let mut params_raw = BytesMut::new();
     let mut stdin_raw = BytesMut::new();
+    let mut stdin_chunk_lens = Vec::new();
     let mut params_done = false;
     let mut stdin_done = false;
 
@@ -110,6 +112,7 @@ where
                 if rec.content.is_empty() {
                     stdin_done = true;
                 } else {
+                    stdin_chunk_lens.push(rec.content.len());
                     stdin_raw.extend_from_slice(&rec.content);
                 }
             }
@@ -136,6 +139,7 @@ where
         keep_conn,
         params,
         stdin: stdin_raw.freeze(),
+        stdin_chunk_lens,
     }))
 }
 
@@ -887,6 +891,7 @@ async fn cross_thread_keepalive_pool_and_stale_connection_retry() -> TestResult 
         idle_timeout: Duration::from_secs(30),
         connect_timeout: Duration::from_secs(5),
         max_requests_per_conn: 100,
+        max_active_per_endpoint: Some(64),
     });
     let client = FastCgiClient::new(pool);
     let endpoint = FastCgiEndpoint::parse(&addr)?;
@@ -977,5 +982,364 @@ async fn cross_thread_keepalive_pool_and_stale_connection_retry() -> TestResult 
     assert_eq!(stale_client.pool().stats().active_connections, 0);
 
     stale_task.abort();
+    Ok(())
+}
+
+// ============================================================================
+// 7. Wave 2 Security Hardening Regression Tests (NGN-SEC-013, 022, 045, 068)
+// ============================================================================
+
+#[test]
+fn sec_013_httpoxy_strips_proxy_header() -> TestResult {
+    let cfg = CompiledFastCgiConfig::compile(&FastCgiConfig {
+        pass: "127.0.0.1:9000".to_owned(),
+        ..FastCgiConfig::default()
+    })?;
+
+    let meta = FastCgiRequestMeta {
+        uri: "/index.php".to_owned(),
+        request_uri: "/index.php".to_owned(),
+        document_root: "/var/www/html".to_owned(),
+        headers: vec![
+            ("Host".to_owned(), "app.example.com".to_owned()),
+            (
+                "Proxy".to_owned(),
+                "http://attacker.invalid:3128".to_owned(),
+            ),
+            (
+                "PROXY".to_owned(),
+                "http://attacker2.invalid:8080".to_owned(),
+            ),
+            ("X-Forwarded-For".to_owned(), "198.51.100.7".to_owned()),
+        ],
+        ..FastCgiRequestMeta::default()
+    };
+
+    let built = cfg.build_params(&meta, None);
+    assert!(
+        !built
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("HTTP_PROXY")),
+        "untrusted Proxy header must never produce HTTP_PROXY"
+    );
+    assert!(
+        built
+            .iter()
+            .any(|(k, v)| k == "HTTP_X_FORWARDED_FOR" && v == "198.51.100.7")
+    );
+
+    let validated = cfg.try_build_params(&meta, None)?;
+    assert!(
+        !validated
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("HTTP_PROXY"))
+    );
+    Ok(())
+}
+
+#[test]
+fn sec_022_cgi_headers_reject_smuggling_and_strip_hop_by_hop() -> TestResult {
+    // Bare CR inside header value
+    assert!(matches!(
+        parse_cgi_headers(b"Content-Type: text/plain\rX-Injected: 1"),
+        Err(FastCgiError::HeaderParse(_))
+    ));
+    // Bare CR inside Status reason
+    assert!(matches!(
+        parse_cgi_headers(b"Status: 200 OK\rInjected\r\nContent-Type: text/plain"),
+        Err(FastCgiError::HeaderParse(_))
+    ));
+    // ASCII control characters (0x0b VT, 0x0c FF, 0x7f DEL, 0x01 SOH)
+    assert!(matches!(
+        parse_cgi_headers(b"X-Test: \x0bfoo"),
+        Err(FastCgiError::HeaderParse(_))
+    ));
+    assert!(matches!(
+        parse_cgi_headers(b"X-Test: foo\x7fbar"),
+        Err(FastCgiError::HeaderParse(_))
+    ));
+    assert!(matches!(
+        parse_cgi_headers(b"X-Test: \x01bad"),
+        Err(FastCgiError::HeaderParse(_))
+    ));
+    // Whitespace before ':' (RFC 9112 §5.1)
+    assert!(matches!(
+        parse_cgi_headers(b"Content-Type : text/plain"),
+        Err(FastCgiError::HeaderParse(_))
+    ));
+    assert!(matches!(
+        parse_cgi_headers(b" Content-Type: text/plain"),
+        Err(FastCgiError::HeaderParse(_))
+    ));
+    // Duplicate Status header
+    assert!(matches!(
+        parse_cgi_headers(b"Status: 200 OK\r\nStatus: 403 Forbidden\r\nContent-Type: text/plain"),
+        Err(FastCgiError::HeaderParse(_))
+    ));
+    // Conflicting Content-Length headers
+    assert!(matches!(
+        parse_cgi_headers(b"Content-Length: 10\r\nContent-Length: 20"),
+        Err(FastCgiError::HeaderParse(_))
+    ));
+    // Malformed Content-Length header
+    assert!(matches!(
+        parse_cgi_headers(b"Content-Length: 10, 10"),
+        Err(FastCgiError::HeaderParse(_))
+    ));
+    // Identical duplicate Content-Length is deduplicated cleanly
+    let dedup =
+        parse_cgi_headers(b"Content-Length: 42\r\nContent-Length: 42\r\nContent-Type: text/plain")?;
+    assert_eq!(
+        dedup
+            .headers
+            .iter()
+            .filter(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+            .count(),
+        1
+    );
+
+    // Hop-by-hop framing headers + Connection-nominated headers are stripped
+    let stripped = parse_cgi_headers(
+        b"Status: 200 OK\r\n\
+          Content-Type: application/json\r\n\
+          Transfer-Encoding: chunked\r\n\
+          Connection: keep-alive, X-Hop-Secret\r\n\
+          Keep-Alive: timeout=5\r\n\
+          Upgrade: websocket\r\n\
+          TE: trailers\r\n\
+          Trailer: X-Checksum\r\n\
+          Proxy-Connection: keep-alive\r\n\
+          X-Hop-Secret: leaked\r\n\
+          X-App-Safe: yes",
+    )?;
+    assert_eq!(stripped.status, 200);
+    let names: Vec<String> = stripped
+        .headers
+        .iter()
+        .map(|(k, _)| k.to_ascii_lowercase())
+        .collect();
+    assert_eq!(names, vec!["content-type", "x-app-safe"]);
+    Ok(())
+}
+
+#[test]
+fn sec_045_rejects_nul_and_traversal_and_preserves_ipv6_host() -> TestResult {
+    // encode_name_value rejects NUL in name or value
+    let mut dst = BytesMut::new();
+    let err_name = encode_name_value(b"BAD\0NAME", b"ok", &mut dst);
+    assert!(matches!(err_name, Err(FastCgiError::InvalidParam(_))));
+    if let Err(e) = err_name {
+        assert_eq!(e.to_http_status(), 400);
+    }
+    let err_val = encode_name_value(b"SCRIPT_FILENAME", b"/var/www/a.php\0.jpg", &mut dst);
+    assert!(matches!(err_val, Err(FastCgiError::InvalidParam(_))));
+
+    let cfg = CompiledFastCgiConfig::compile(&FastCgiConfig {
+        pass: "127.0.0.1:9000".to_owned(),
+        params: vec![
+            ("HOST_VAR".to_owned(), "$host".to_owned()),
+            (
+                "SCRIPT_FILENAME".to_owned(),
+                "$document_root$fastcgi_script_name".to_owned(),
+            ),
+        ],
+        ..FastCgiConfig::default()
+    })?;
+
+    // Traversal `..` rejected in try_build_params
+    let traversal_meta = FastCgiRequestMeta {
+        uri: "/app/../../etc/passwd".to_owned(),
+        request_uri: "/app/../../etc/passwd".to_owned(),
+        document_root: "/var/www/html".to_owned(),
+        ..FastCgiRequestMeta::default()
+    };
+    assert!(matches!(
+        cfg.try_build_params(&traversal_meta, None),
+        Err(FastCgiError::InvalidParam(_))
+    ));
+
+    // Backslash traversal also rejected
+    let backslash_traversal = FastCgiRequestMeta {
+        uri: r"/app/..\secret.php".to_owned(),
+        request_uri: r"/app/..\secret.php".to_owned(),
+        document_root: "/var/www/html".to_owned(),
+        ..FastCgiRequestMeta::default()
+    };
+    assert!(matches!(
+        cfg.try_build_params(&backslash_traversal, None),
+        Err(FastCgiError::InvalidParam(_))
+    ));
+
+    // NUL byte in URI or header rejected
+    let nul_meta = FastCgiRequestMeta {
+        uri: "/index.php\0.png".to_owned(),
+        request_uri: "/index.php".to_owned(),
+        document_root: "/var/www/html".to_owned(),
+        ..FastCgiRequestMeta::default()
+    };
+    assert!(matches!(
+        cfg.try_build_params(&nul_meta, None),
+        Err(FastCgiError::InvalidParam(_))
+    ));
+
+    let nul_header_meta = FastCgiRequestMeta {
+        uri: "/index.php".to_owned(),
+        request_uri: "/index.php".to_owned(),
+        document_root: "/var/www/html".to_owned(),
+        headers: vec![("X-Custom".to_owned(), "abc\0def".to_owned())],
+        ..FastCgiRequestMeta::default()
+    };
+    assert!(matches!(
+        cfg.try_build_params(&nul_header_meta, None),
+        Err(FastCgiError::InvalidParam(_))
+    ));
+
+    // Bracket-aware IPv6 `$host` resolution (`[::1]:8080` -> `[::1]`)
+    let ipv6_meta = FastCgiRequestMeta {
+        uri: "/index.php".to_owned(),
+        request_uri: "/index.php".to_owned(),
+        document_root: "/var/www/html".to_owned(),
+        headers: vec![("Host".to_owned(), "[::1]:8080".to_owned())],
+        ..FastCgiRequestMeta::default()
+    };
+    let ipv6_params: HashMap<String, String> = cfg
+        .try_build_params(&ipv6_meta, None)?
+        .into_iter()
+        .collect();
+    assert_eq!(
+        ipv6_params.get("HOST_VAR").map(String::as_str),
+        Some("[::1]")
+    );
+
+    let ipv6_upper_meta = FastCgiRequestMeta {
+        uri: "/index.php".to_owned(),
+        request_uri: "/index.php".to_owned(),
+        document_root: "/var/www/html".to_owned(),
+        headers: vec![("Host".to_owned(), "[2001:DB8::1]:443".to_owned())],
+        ..FastCgiRequestMeta::default()
+    };
+    let ipv6_upper_params: HashMap<String, String> = cfg
+        .try_build_params(&ipv6_upper_meta, None)?
+        .into_iter()
+        .collect();
+    assert_eq!(
+        ipv6_upper_params.get("HOST_VAR").map(String::as_str),
+        Some("[2001:db8::1]")
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn sec_068_streams_large_stdin_chunks_and_caps_active_connections() -> TestResult {
+    // Part A: Stream > 128 KiB body in <= 65,535-byte FCGI_STDIN records
+    let recorded_chunks = Arc::new(tokio::sync::Mutex::new(Vec::<usize>::new()));
+    let recorded_bg = Arc::clone(&recorded_chunks);
+    let (addr, _accepts, server_task) = spawn_tcp_mock(move |req| {
+        if let Ok(mut guard) = recorded_bg.try_lock() {
+            guard.extend_from_slice(&req.stdin_chunk_lens);
+        }
+        let header = format!(
+            "Status: 200 OK\r\nContent-Type: application/octet-stream\r\nX-Stdin-Chunks: {}\r\n\r\n",
+            req.stdin_chunk_lens.len()
+        );
+        MockReply {
+            stdout_chunks: vec![Bytes::from(header), req.stdin],
+            stderr: Bytes::new(),
+            app_status: 0,
+            protocol_status: ProtocolStatus::RequestComplete,
+            delay_before_reply: None,
+            close_after_reply: false,
+        }
+    })
+    .await?;
+
+    let payload: Vec<u8> = (0..150_000usize).map(|i| (i % 251) as u8).collect();
+    let client = FastCgiClient::default();
+    let ep = FastCgiEndpoint::parse(&addr)?;
+    let resp = client
+        .execute_with_params(
+            &ep,
+            &[("REQUEST_METHOD".to_owned(), "POST".to_owned())],
+            &payload,
+            FastCgiRequestOptions::default(),
+        )
+        .await?;
+
+    assert_eq!(resp.status, 200);
+    assert_eq!(resp.body.as_ref(), payload.as_slice());
+    let chunks = recorded_chunks.lock().await;
+    assert_eq!(chunks.len(), 3);
+    assert!(chunks.iter().all(|&len| len <= FCGI_MAX_CONTENT_LEN));
+    assert_eq!(chunks.first().copied(), Some(FCGI_MAX_CONTENT_LEN));
+    assert_eq!(chunks.get(1).copied(), Some(FCGI_MAX_CONTENT_LEN));
+    assert_eq!(
+        chunks.get(2).copied(),
+        Some(150_000 - 2 * FCGI_MAX_CONTENT_LEN)
+    );
+    drop(chunks);
+    server_task.abort();
+
+    // Part B: Verify `max_active_per_endpoint` semaphore cap returns PoolOverloaded (503)
+    let (slow_addr, _slow_accepts, slow_task) = spawn_tcp_mock(|_req| MockReply {
+        stdout_chunks: vec![Bytes::from_static(
+            b"Content-Type: text/plain\r\n\r\nslow-ok",
+        )],
+        stderr: Bytes::new(),
+        app_status: 0,
+        protocol_status: ProtocolStatus::RequestComplete,
+        delay_before_reply: Some(Duration::from_millis(120)),
+        close_after_reply: false,
+    })
+    .await?;
+
+    let capped_pool =
+        FastCgiPool::new(FastCgiPoolConfig::default().with_max_active_per_endpoint(Some(2)));
+    let capped_client = FastCgiClient::new(capped_pool);
+    let slow_ep = FastCgiEndpoint::parse(&slow_addr)?;
+
+    let c1 = capped_client.clone();
+    let ep1 = slow_ep.clone();
+    let t1 = tokio::spawn(async move {
+        c1.execute_with_params(&ep1, &[], b"", FastCgiRequestOptions::default())
+            .await
+    });
+
+    let c2 = capped_client.clone();
+    let ep2 = slow_ep.clone();
+    let t2 = tokio::spawn(async move {
+        c2.execute_with_params(&ep2, &[], b"", FastCgiRequestOptions::default())
+            .await
+    });
+
+    // Wait briefly until both permits are checked out.
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    assert_eq!(capped_client.pool().stats().active_connections, 2);
+
+    // 3rd concurrent request fails fast with PoolOverloaded -> HTTP 503.
+    let overflow = capped_client
+        .execute_with_params(&slow_ep, &[], b"", FastCgiRequestOptions::default())
+        .await;
+    assert!(matches!(
+        overflow,
+        Err(FastCgiError::PoolOverloaded { limit: 2 })
+    ));
+    if let Err(e) = overflow {
+        assert_eq!(e.to_http_status(), 503);
+    }
+
+    // Both in-flight requests finish cleanly and release permits.
+    assert_eq!(t1.await??.status, 200);
+    assert_eq!(t2.await??.status, 200);
+    assert_eq!(capped_client.pool().stats().active_connections, 0);
+
+    // Subsequent request succeeds immediately once permits are released.
+    let after = capped_client
+        .execute_with_params(&slow_ep, &[], b"", FastCgiRequestOptions::default())
+        .await?;
+    assert_eq!(after.status, 200);
+    assert_eq!(capped_client.pool().stats().active_connections, 0);
+
+    slow_task.abort();
     Ok(())
 }

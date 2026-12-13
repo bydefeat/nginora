@@ -26,7 +26,10 @@ pub use params::{
     CompiledFastCgiConfig, DEFAULT_CONNECT_TIMEOUT, DEFAULT_READ_TIMEOUT, DEFAULT_SEND_TIMEOUT,
     FastCgiRequestMeta, SplitPathInfo, http_header_to_cgi_name,
 };
-pub use pool::{FastCgiPool, FastCgiPoolConfig, FastCgiPoolStats, PooledConnection};
+pub use pool::{
+    DEFAULT_MAX_ACTIVE_PER_ENDPOINT, FastCgiPool, FastCgiPoolConfig, FastCgiPoolStats,
+    PooledConnection,
+};
 pub use protocol::{
     BeginRequestBody, DEFAULT_REQUEST_ID, EndRequestBody, FCGI_HEADER_LEN, FCGI_KEEP_CONN,
     FCGI_MAX_CONTENT_LEN, FCGI_VERSION_1, ProtocolStatus, Record, RecordHeader, RecordType, Role,
