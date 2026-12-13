@@ -9,21 +9,28 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use axum::body::{Body, to_bytes};
-use axum::http::header::{AUTHORIZATION, CONTENT_TYPE, ETAG, IF_MATCH};
+use axum::http::header::{
+    AUTHORIZATION, CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, ETAG, HOST, IF_MATCH,
+    ORIGIN, X_CONTENT_TYPE_OPTIONS, X_FRAME_OPTIONS,
+};
 use axum::http::{Method, Request, StatusCode};
 use nginora_admin::{
-    AcmeRenewResponse, AdminApiConfig, AdminBindTarget, AdminServer, AuditListResponse, AuditLog,
-    AuthConfig, BearerTokenSpec, CachePurgeResponse, CertListResponse, ClientCertIdentity,
-    ConfigDiffResponse, ControlPlaneCoordinator, ErrorEnvelope, HealthResponse, MutationAck,
-    OverlayResponse, ReloadResponse, Role, RouteExplainResponse, RuntimeSnapshot, StatusResponse,
-    UpstreamDetail, UpstreamListResponse, ValidationResponse, WafBansListResponse,
-    WafRateLimitsResponse, WafStatusResponse,
+    AcmeRenewResponse, AdminApiConfig, AdminBindTarget, AdminError, AdminServer, AuditListResponse,
+    AuditLog, AuthConfig, BearerTokenSpec, CLUSTER_SIGNATURE_HEADER, CLUSTER_TIMESTAMP_HEADER,
+    CachePurgeRequest, CachePurgeResponse, CacheZoneStats, CertListResponse, CertSummary,
+    CertUploadRequest, ClientCertIdentity, ClusterStateResponse, ClusterSyncClient,
+    ClusterSyncRequest, ClusterSyncResponse, ConfigDiffResponse, ControlPlaneCoordinator,
+    DASHBOARD_APP_JS, DASHBOARD_HTML, ErrorEnvelope, HealthResponse, MutationAck, OverlayResponse,
+    PeerRuntimeInfo, ReloadResponse, Role, RouteExplainResponse, RuntimeHooks, RuntimeSnapshot,
+    RuntimeStatsSample, StatsResponse, StatusResponse, UpstreamDetail, UpstreamListResponse,
+    ValidationResponse, WafBansListResponse, WafRateLimitsResponse, WafStatusResponse,
+    compute_cluster_signature,
 };
 use nginora_config::{
-    AcmeChallenge, AcmeConfig, CacheZoneConfig, DurationSpec, LimitReqZoneConfig, ListenConfig,
-    LocationConfig, LocationModifier, NginoraConfig, RateSpec, ReloadTier, SecretString,
-    ServerConfig, ServerOverrideState, SizeBytes, UpstreamConfig, UpstreamServerConfig, WafConfig,
-    WafMode, WafRuleset,
+    AcmeChallenge, AcmeConfig, CacheZoneConfig, ClusterConfig, DurationSpec, LimitReqZoneConfig,
+    ListenConfig, LocationConfig, LocationModifier, NginoraConfig, RateSpec, ReloadTier,
+    SecretString, ServerConfig, ServerOverrideState, SizeBytes, UpstreamConfig,
+    UpstreamServerConfig, WafConfig, WafMode, WafRuleset,
 };
 use openssl::asn1::Asn1Time;
 use openssl::bn::BigNum;
@@ -1322,5 +1329,707 @@ async fn unix_socket_handoff_preserves_replacement_inode_on_old_shutdown() -> Te
     handle2.shutdown();
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+struct MockStatsRuntimeHooks;
+
+impl RuntimeHooks for MockStatsRuntimeHooks {
+    fn active_connections(&self) -> u64 {
+        17
+    }
+
+    fn tls_backend(&self) -> &'static str {
+        "openssl"
+    }
+
+    fn waf_counters(&self) -> (u64, u64) {
+        (12, 4)
+    }
+
+    fn upstream_peer_runtime(&self, _upstream: &str, addr: &str) -> PeerRuntimeInfo {
+        if addr == "10.0.1.10:8080" {
+            PeerRuntimeInfo {
+                health: "healthy".to_owned(),
+                active_connections: 6,
+                last_check_latency_ms: Some(3.25),
+                last_error: None,
+            }
+        } else {
+            PeerRuntimeInfo {
+                health: "unhealthy".to_owned(),
+                active_connections: 0,
+                last_check_latency_ms: Some(150.0),
+                last_error: Some("connection refused".to_owned()),
+            }
+        }
+    }
+
+    fn list_certs(&self) -> Vec<CertSummary> {
+        let future_ts = time::OffsetDateTime::now_utc() + time::Duration::days(10);
+        let not_after = future_ts
+            .format(&time::format_description::well_known::Rfc3339)
+            .unwrap_or_else(|_| "2099-01-01T00:00:00Z".to_owned());
+        vec![CertSummary {
+            domains: vec!["api.example.com".to_owned()],
+            issuer: "Let's Encrypt R10".to_owned(),
+            not_after,
+            source: "acme".to_owned(),
+            days_remaining: 10,
+        }]
+    }
+
+    fn upload_cert(&self, _req: &CertUploadRequest) -> Result<CertSummary, AdminError> {
+        Err(AdminError::bad_request("unused in mock"))
+    }
+
+    fn trigger_acme_renew(
+        &self,
+        _snapshot: &RuntimeSnapshot,
+        domain: &str,
+    ) -> Result<AcmeRenewResponse, AdminError> {
+        Ok(AcmeRenewResponse {
+            domain: domain.to_owned(),
+            status: "queued".to_owned(),
+        })
+    }
+
+    fn purge_cache(
+        &self,
+        _snapshot: &RuntimeSnapshot,
+        _req: &CachePurgeRequest,
+    ) -> Result<u64, AdminError> {
+        Ok(0)
+    }
+
+    fn stats_sample(&self, _snapshot: &RuntimeSnapshot) -> RuntimeStatsSample {
+        RuntimeStatsSample {
+            active_connections: 17,
+            accepted_connections: 420,
+            total_requests: 1000,
+            rps: Some(42.5),
+            status_2xx: 950,
+            status_3xx: 20,
+            status_4xx: 25,
+            status_5xx: 5,
+            status_other: 0,
+            waf_blocked_total: Some(12),
+            waf_challenged_total: Some(4),
+            waf_rate_limited_total: Some(9),
+            cache_zones: vec![CacheZoneStats {
+                name: "api_cache".to_owned(),
+                memory_bytes: 64 * 1024 * 1024,
+                max_disk_bytes: Some(512 * 1024 * 1024),
+                hits: 800,
+                misses: 150,
+                bypasses: 50,
+                total_requests: 1000,
+                hit_rate: 0.8,
+            }],
+        }
+    }
+}
+
+#[tokio::test]
+async fn stats_endpoint_aggregates_telemetry_and_enforces_auth() -> TestResult {
+    let snap = RuntimeSnapshot::bootstrap(7, sample_config()).into_shared();
+    let coord = Arc::new(ControlPlaneCoordinator::with_hooks(
+        snap,
+        sample_admin_config(None, None),
+        None,
+        Arc::new(MockStatsRuntimeHooks),
+    ));
+    let router = AdminServer::new(coord).router();
+
+    // Unauthenticated request -> 401
+    let (st, _, _) = send(
+        &router,
+        Method::GET,
+        "/v1/stats",
+        None,
+        None,
+        None,
+        Body::empty(),
+    )
+    .await?;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+    // Operator adds a ban so active_bans reflects it
+    let (st, _, _) = send(
+        &router,
+        Method::POST,
+        "/v1/waf/bans",
+        Some("tok-operator-secret"),
+        None,
+        Some("application/json"),
+        r#"{"cidr":"203.0.113.88/32","ttl_seconds":120}"#,
+    )
+    .await?;
+    assert_eq!(st, StatusCode::CREATED);
+
+    // Viewer can read /v1/stats -> 200
+    let (st, _, body) = send(
+        &router,
+        Method::GET,
+        "/v1/stats",
+        Some("tok-viewer-secret"),
+        None,
+        None,
+        Body::empty(),
+    )
+    .await?;
+    assert_eq!(st, StatusCode::OK);
+
+    let stats: StatsResponse = serde_json::from_slice(&body)?;
+    assert_eq!(stats.epoch, 8);
+    assert_eq!(stats.connections.active, 17);
+    assert_eq!(stats.connections.accepted, 420);
+    assert_eq!(stats.requests.total, 1000);
+    assert!((stats.requests.rps - 42.5).abs() < f64::EPSILON);
+    assert_eq!(stats.requests.status_buckets.status_2xx, 950);
+    assert_eq!(stats.requests.status_buckets.status_3xx, 20);
+    assert_eq!(stats.requests.status_buckets.status_4xx, 25);
+    assert_eq!(stats.requests.status_buckets.status_5xx, 5);
+    assert_eq!(stats.waf.active_bans, 1);
+    assert_eq!(stats.waf.blocked_total, 12);
+    assert_eq!(stats.waf.challenged_total, 4);
+    assert_eq!(stats.waf.rate_limited_total, 9);
+    assert_eq!(stats.waf.rate_limit_zones.len(), 1);
+    assert_eq!(stats.cache_zones.len(), 1);
+    let zone = stats.cache_zones.first().ok_or("expected cache zone")?;
+    assert_eq!(zone.name, "api_cache");
+    assert!((zone.hit_rate - 0.8).abs() < f64::EPSILON);
+    assert_eq!(stats.certs.len(), 1);
+    let cert = stats.certs.first().ok_or("expected cert expiry entry")?;
+    assert!(!cert.expired);
+    assert!(cert.seconds_remaining > 8 * 86_400);
+    assert_eq!(stats.upstreams.len(), 1);
+
+    // Standalone DefaultRuntimeHooks also returns valid defaults with configured zones
+    let standalone_snap = RuntimeSnapshot::bootstrap(1, sample_config()).into_shared();
+    let standalone_coord = Arc::new(ControlPlaneCoordinator::new(
+        standalone_snap,
+        sample_admin_config(None, None),
+        None,
+    ));
+    let standalone_router = AdminServer::new(standalone_coord).router();
+    let (st, _, body) = send(
+        &standalone_router,
+        Method::GET,
+        "/v1/stats",
+        Some("tok-viewer-secret"),
+        None,
+        None,
+        Body::empty(),
+    )
+    .await?;
+    assert_eq!(st, StatusCode::OK);
+    let standalone_stats: StatsResponse = serde_json::from_slice(&body)?;
+    assert_eq!(standalone_stats.epoch, 1);
+    assert_eq!(standalone_stats.cache_zones.len(), 1);
+    assert_eq!(standalone_stats.upstreams.len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn embedded_dashboard_served_self_contained_with_csp_and_same_origin_auth() -> TestResult {
+    let mut cfg = sample_admin_config(None, None);
+    cfg.listen = "127.0.0.1:9443".to_owned();
+    let snap = RuntimeSnapshot::bootstrap(1, sample_config()).into_shared();
+    let coord = Arc::new(ControlPlaneCoordinator::new(snap, cfg, None));
+    let router = AdminServer::new(coord).router();
+
+    // 1. GET /dashboard serves self-contained dark-mode HTML with strict CSP & zero external CDNs
+    let html_req = Request::builder()
+        .method(Method::GET)
+        .uri("/dashboard")
+        .header(HOST, "127.0.0.1:9443")
+        .body(Body::empty())?;
+    let html_resp = router.clone().oneshot(html_req).await?;
+    assert_eq!(html_resp.status(), StatusCode::OK);
+    assert_eq!(
+        html_resp
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+        Some("text/html; charset=utf-8")
+    );
+    assert_eq!(
+        html_resp
+            .headers()
+            .get(CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+    assert_eq!(
+        html_resp
+            .headers()
+            .get(X_CONTENT_TYPE_OPTIONS)
+            .and_then(|v| v.to_str().ok()),
+        Some("nosniff")
+    );
+    assert_eq!(
+        html_resp
+            .headers()
+            .get(X_FRAME_OPTIONS)
+            .and_then(|v| v.to_str().ok()),
+        Some("DENY")
+    );
+    let csp = html_resp
+        .headers()
+        .get(CONTENT_SECURITY_POLICY)
+        .and_then(|v| v.to_str().ok())
+        .ok_or("missing CSP header on /dashboard")?;
+    assert!(csp.contains("default-src 'none'"));
+    assert!(csp.contains("script-src 'self'"));
+
+    let html_body = String::from_utf8(to_bytes(html_resp.into_body(), usize::MAX).await?.to_vec())?;
+    assert!(html_body.contains(r#"<script src="/dashboard/app.js" defer></script>"#));
+    assert!(html_body.contains("auth-modal"));
+    assert!(html_body.contains("upstreams-container"));
+    assert!(html_body.contains("bans-tbody"));
+    assert!(html_body.contains("purge-form"));
+    assert!(html_body.contains("certs-tbody"));
+    assert!(!DASHBOARD_HTML.contains("http://"));
+    assert!(!DASHBOARD_HTML.contains("https://"));
+    assert!(
+        !DASHBOARD_APP_JS
+            .replace("http://www.w3.org/2000/svg", "")
+            .contains("http://")
+    );
+    assert!(!DASHBOARD_APP_JS.contains("https://"));
+
+    // 2. GET /dashboard/app.js serves vanilla JS bundle
+    let js_req = Request::builder()
+        .method(Method::GET)
+        .uri("/dashboard/app.js")
+        .header(HOST, "127.0.0.1:9443")
+        .body(Body::empty())?;
+    let js_resp = router.clone().oneshot(js_req).await?;
+    assert_eq!(js_resp.status(), StatusCode::OK);
+    assert_eq!(
+        js_resp
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+        Some("application/javascript; charset=utf-8")
+    );
+    let js_body = String::from_utf8(to_bytes(js_resp.into_body(), usize::MAX).await?.to_vec())?;
+    assert!(js_body.contains("/v1/stats"));
+    assert!(js_body.contains("/v1/waf/bans"));
+    assert!(js_body.contains("/v1/cache/purge"));
+    assert!(js_body.contains("sessionStorage"));
+
+    // 3. Dashboard API calls enforce Bearer auth (`401` without token, `200` with token)
+    let unauth_stats = Request::builder()
+        .method(Method::GET)
+        .uri("/v1/stats")
+        .header(HOST, "127.0.0.1:9443")
+        .body(Body::empty())?;
+    assert_eq!(
+        router.clone().oneshot(unauth_stats).await?.status(),
+        StatusCode::UNAUTHORIZED
+    );
+
+    // 4. Same-origin browser POST from /dashboard succeeds, while cross-origin Origin -> 403
+    let same_origin_ban = Request::builder()
+        .method(Method::POST)
+        .uri("/v1/waf/bans")
+        .header(HOST, "127.0.0.1:9443")
+        .header(ORIGIN, "http://127.0.0.1:9443")
+        .header("Sec-Fetch-Site", "same-origin")
+        .header("X-Nginora-Admin", "1")
+        .header(AUTHORIZATION, "Bearer tok-operator-secret")
+        .header(CONTENT_TYPE, "application/json")
+        .body(Body::from(r#"{"cidr":"203.0.113.55/32","ttl_seconds":60}"#))?;
+    assert_eq!(
+        router.clone().oneshot(same_origin_ban).await?.status(),
+        StatusCode::CREATED
+    );
+
+    let cross_origin_ban = Request::builder()
+        .method(Method::POST)
+        .uri("/v1/waf/bans")
+        .header(HOST, "127.0.0.1:9443")
+        .header(ORIGIN, "https://evil.example")
+        .header(AUTHORIZATION, "Bearer tok-operator-secret")
+        .header(CONTENT_TYPE, "application/json")
+        .body(Body::from(r#"{"cidr":"203.0.113.56/32","ttl_seconds":60}"#))?;
+    assert_eq!(
+        router.oneshot(cross_origin_ban).await?.status(),
+        StatusCode::FORBIDDEN
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn cluster_sync_rejects_replay_bad_hmac_and_missing_headers() -> TestResult {
+    let secret = SecretString::new("cluster-hmac-test-secret-01");
+    let mut cfg = sample_config();
+    cfg.cluster = Some(ClusterConfig {
+        nodes: vec!["http://127.0.0.1:9444".to_owned()],
+        secret: Some(secret.clone()),
+        sync_interval: DurationSpec::from_secs(5),
+    });
+
+    let snap = RuntimeSnapshot::bootstrap(1, cfg).into_shared();
+    let coord = Arc::new(ControlPlaneCoordinator::new(
+        snap,
+        sample_admin_config(None, None),
+        None,
+    ));
+    let router = AdminServer::new(Arc::clone(&coord)).router();
+
+    let payload = coord.build_cluster_sync_payload("peer-a").await;
+    let body_bytes = serde_json::to_vec(&payload)?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_secs();
+
+    // 1. Missing cluster auth headers -> 401
+    let missing_req = Request::builder()
+        .method(Method::POST)
+        .uri("/v1/cluster/sync")
+        .header(CONTENT_TYPE, "application/json")
+        .body(Body::from(body_bytes.clone()))?;
+    assert_eq!(
+        router.clone().oneshot(missing_req).await?.status(),
+        StatusCode::UNAUTHORIZED
+    );
+
+    // 2. Bad HMAC signature -> 401
+    let bad_sig_req = Request::builder()
+        .method(Method::POST)
+        .uri("/v1/cluster/sync")
+        .header(CONTENT_TYPE, "application/json")
+        .header(CLUSTER_TIMESTAMP_HEADER, now.to_string())
+        .header(CLUSTER_SIGNATURE_HEADER, "0".repeat(64))
+        .body(Body::from(body_bytes.clone()))?;
+    assert_eq!(
+        router.clone().oneshot(bad_sig_req).await?.status(),
+        StatusCode::UNAUTHORIZED
+    );
+
+    // 3. Expired timestamp outside bounded replay window (now - 300) -> 401
+    let stale_ts = now.saturating_sub(300);
+    let stale_sig =
+        compute_cluster_signature(&secret, stale_ts, "POST", "/v1/cluster/sync", &body_bytes);
+    let stale_req = Request::builder()
+        .method(Method::POST)
+        .uri("/v1/cluster/sync")
+        .header(CONTENT_TYPE, "application/json")
+        .header(CLUSTER_TIMESTAMP_HEADER, stale_ts.to_string())
+        .header(CLUSTER_SIGNATURE_HEADER, stale_sig)
+        .body(Body::from(body_bytes.clone()))?;
+    assert_eq!(
+        router.clone().oneshot(stale_req).await?.status(),
+        StatusCode::UNAUTHORIZED
+    );
+
+    // 4. Future timestamp outside replay window (now + 300) -> 401
+    let future_ts = now.saturating_add(300);
+    let future_sig =
+        compute_cluster_signature(&secret, future_ts, "POST", "/v1/cluster/sync", &body_bytes);
+    let future_req = Request::builder()
+        .method(Method::POST)
+        .uri("/v1/cluster/sync")
+        .header(CONTENT_TYPE, "application/json")
+        .header(CLUSTER_TIMESTAMP_HEADER, future_ts.to_string())
+        .header(CLUSTER_SIGNATURE_HEADER, future_sig)
+        .body(Body::from(body_bytes.clone()))?;
+    assert_eq!(
+        router.clone().oneshot(future_req).await?.status(),
+        StatusCode::UNAUTHORIZED
+    );
+
+    // 5. Tampered body with valid signature for original body -> 401
+    let valid_sig =
+        compute_cluster_signature(&secret, now, "POST", "/v1/cluster/sync", &body_bytes);
+    let mut tampered_payload = payload;
+    tampered_payload.node_id = "tampered-node".to_owned();
+    let tampered_bytes = serde_json::to_vec(&tampered_payload)?;
+    let tampered_req = Request::builder()
+        .method(Method::POST)
+        .uri("/v1/cluster/sync")
+        .header(CONTENT_TYPE, "application/json")
+        .header(CLUSTER_TIMESTAMP_HEADER, now.to_string())
+        .header(CLUSTER_SIGNATURE_HEADER, valid_sig.clone())
+        .body(Body::from(tampered_bytes))?;
+    assert_eq!(
+        router.clone().oneshot(tampered_req).await?.status(),
+        StatusCode::UNAUTHORIZED
+    );
+
+    // 6. Valid timestamp + HMAC signature -> 200 OK
+    let valid_req = Request::builder()
+        .method(Method::POST)
+        .uri("/v1/cluster/sync")
+        .header(CONTENT_TYPE, "application/json")
+        .header(CLUSTER_TIMESTAMP_HEADER, now.to_string())
+        .header(CLUSTER_SIGNATURE_HEADER, valid_sig)
+        .body(Body::from(body_bytes))?;
+    let ok_resp = router.clone().oneshot(valid_req).await?;
+    assert_eq!(ok_resp.status(), StatusCode::OK);
+    let sync_ack: ClusterSyncResponse =
+        serde_json::from_slice(&to_bytes(ok_resp.into_body(), usize::MAX).await?)?;
+    assert!(sync_ack.accepted);
+
+    // 7. GET /v1/cluster/state rejects bad HMAC and accepts valid HMAC
+    let bad_state_req = Request::builder()
+        .method(Method::GET)
+        .uri("/v1/cluster/state")
+        .header(CLUSTER_TIMESTAMP_HEADER, now.to_string())
+        .header(CLUSTER_SIGNATURE_HEADER, "f".repeat(64))
+        .body(Body::empty())?;
+    assert_eq!(
+        router.clone().oneshot(bad_state_req).await?.status(),
+        StatusCode::UNAUTHORIZED
+    );
+
+    let state_sig = compute_cluster_signature(&secret, now, "GET", "/v1/cluster/state", b"");
+    let ok_state_req = Request::builder()
+        .method(Method::GET)
+        .uri("/v1/cluster/state")
+        .header(CLUSTER_TIMESTAMP_HEADER, now.to_string())
+        .header(CLUSTER_SIGNATURE_HEADER, state_sig)
+        .body(Body::empty())?;
+    let state_resp = router.oneshot(ok_state_req).await?;
+    assert_eq!(state_resp.status(), StatusCode::OK);
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn two_node_cluster_sync_replicates_waf_bans_overlay_and_acme_tokens() -> TestResult {
+    let secret = SecretString::new("two-node-cluster-hmac-secret");
+
+    let mut cfg_b = sample_config();
+    cfg_b.cluster = Some(ClusterConfig {
+        nodes: Vec::new(),
+        secret: Some(secret.clone()),
+        sync_interval: DurationSpec::from_secs(5),
+    });
+    let mut admin_b = sample_admin_config(None, None);
+    admin_b.listen = "127.0.0.1:0".to_owned();
+    let snap_b = RuntimeSnapshot::bootstrap(1, cfg_b).into_shared();
+    let coord_b = Arc::new(ControlPlaneCoordinator::new(
+        Arc::clone(&snap_b),
+        admin_b,
+        None,
+    ));
+    let router_b = AdminServer::new(Arc::clone(&coord_b)).router();
+
+    let mut handle_b = None;
+    let mut peer_b_url = String::new();
+    match AdminServer::new(Arc::clone(&coord_b))
+        .spawn_tcp("127.0.0.1:0".parse()?, false)
+        .await
+    {
+        Ok(h) => {
+            if let Some(addr) = h.tcp_addr() {
+                peer_b_url = format!("http://{addr}");
+            }
+            handle_b = Some(h);
+        }
+        Err(err) if is_sandbox_perm_err(&err.to_string()) => {}
+        Err(err) => return Err(err.into()),
+    }
+
+    let mut cfg_a = sample_config();
+    cfg_a.cluster = Some(ClusterConfig {
+        nodes: if peer_b_url.is_empty() {
+            Vec::new()
+        } else {
+            vec![peer_b_url.clone()]
+        },
+        secret: Some(secret.clone()),
+        sync_interval: DurationSpec::from_secs(5),
+    });
+    let mut admin_a = sample_admin_config(None, None);
+    admin_a.listen = "127.0.0.1:0".to_owned();
+    let snap_a = RuntimeSnapshot::bootstrap(1, cfg_a).into_shared();
+    let coord_a = Arc::new(ControlPlaneCoordinator::new(snap_a, admin_a, None));
+    let router_a = AdminServer::new(Arc::clone(&coord_a)).router();
+
+    // 1. Node A adds dynamic WAF ban, drains an upstream peer, and registers an ACME HTTP-01 token
+    let (st, _, _) = send(
+        &router_a,
+        Method::POST,
+        "/v1/waf/bans",
+        Some("tok-operator-secret"),
+        None,
+        Some("application/json"),
+        r#"{"cidr":"198.51.100.77/32","ttl_seconds":300,"reason":"syn-flood"}"#,
+    )
+    .await?;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let (st, _, _) = send(
+        &router_a,
+        Method::PATCH,
+        "/v1/upstreams/api_backend/servers?addr=10.0.1.10:8080",
+        Some("tok-operator-secret"),
+        None,
+        Some("application/json"),
+        r#"{"state":"drain","weight":5}"#,
+    )
+    .await?;
+    assert_eq!(st, StatusCode::OK);
+
+    coord_a
+        .register_acme_http01_token(
+            "tok_acme_cluster_01".to_owned(),
+            "tok_acme_cluster_01.thumbprint-abc".to_owned(),
+            Some(120),
+        )
+        .await?;
+
+    // 2. Replicate Node A -> Node B using ClusterSyncClient over loopback HTTP (or direct signed oneshot fallback)
+    if handle_b.is_some() {
+        let client_a = ClusterSyncClient::new(Arc::clone(&coord_a)).with_node_id("node-a");
+        let summary = client_a.sync_once().await;
+        assert_eq!(summary.attempted, 1);
+        assert_eq!(summary.succeeded, 1);
+        assert_eq!(summary.failed, 0);
+    } else {
+        let payload = coord_a.build_cluster_sync_payload("node-a").await;
+        let body = serde_json::to_vec(&payload)?;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_secs();
+        let sig = compute_cluster_signature(&secret, now, "POST", "/v1/cluster/sync", &body);
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/v1/cluster/sync")
+            .header(CONTENT_TYPE, "application/json")
+            .header(CLUSTER_TIMESTAMP_HEADER, now.to_string())
+            .header(CLUSTER_SIGNATURE_HEADER, sig)
+            .body(Body::from(body))?;
+        let resp = router_b.clone().oneshot(req).await?;
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    // 3. Verify Node B now enforces the dynamic WAF ban, upstream drain/weight, and ACME token
+    let (st, _, body) = send(
+        &router_b,
+        Method::GET,
+        "/v1/waf/bans",
+        Some("tok-viewer-secret"),
+        None,
+        None,
+        Body::empty(),
+    )
+    .await?;
+    assert_eq!(st, StatusCode::OK);
+    let bans_b: WafBansListResponse = serde_json::from_slice(&body)?;
+    assert_eq!(bans_b.bans.len(), 1);
+    let replicated_ban = bans_b.bans.first().ok_or("missing replicated ban")?;
+    assert_eq!(replicated_ban.cidr, "198.51.100.77/32");
+    assert_eq!(replicated_ban.reason, "syn-flood");
+    assert!(replicated_ban.ttl_remaining_secs.is_some());
+
+    // Confirm Data Plane RuntimeSnapshot on Node B also enforces the IP ban
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_secs();
+    assert!(!snap_b.load().waf.active_bans(now).is_empty());
+    assert!(
+        snap_b
+            .load()
+            .waf
+            .evaluate_stage1_multi("198.51.100.77".parse()?, false, None, &[])
+            .early_reject
+            .is_some()
+    );
+
+    let (st, _, body) = send(
+        &router_b,
+        Method::GET,
+        "/v1/upstreams/api_backend",
+        Some("tok-viewer-secret"),
+        None,
+        None,
+        Body::empty(),
+    )
+    .await?;
+    assert_eq!(st, StatusCode::OK);
+    let up_b: UpstreamDetail = serde_json::from_slice(&body)?;
+    let drained_srv = up_b
+        .servers
+        .iter()
+        .find(|s| s.addr == "10.0.1.10:8080")
+        .ok_or("missing drained server on node B")?;
+    assert_eq!(drained_srv.state, ServerOverrideState::Drain);
+    assert_eq!(drained_srv.weight, 5);
+
+    assert_eq!(
+        coord_b
+            .acme_http01()
+            .get_token("tok_acme_cluster_01")
+            .as_deref(),
+        Some("tok_acme_cluster_01.thumbprint-abc")
+    );
+
+    // 4. Verify pull_peer_state works from Node A -> Node B when TCP is available
+    if handle_b.is_some() {
+        let client_a = ClusterSyncClient::new(Arc::clone(&coord_a)).with_node_id("node-a");
+        let pulled: ClusterStateResponse = client_a.pull_peer_state(&peer_b_url).await?;
+        assert!(pulled.overlay.ip_bans.contains_key("198.51.100.77/32"));
+        assert_eq!(pulled.acme_http01_tokens.len(), 1);
+    }
+
+    // 5. Verify unban tombstone propagates from Node A -> Node B
+    let (st, _, _) = send(
+        &router_a,
+        Method::DELETE,
+        "/v1/waf/bans?cidr=198.51.100.77/32",
+        Some("tok-operator-secret"),
+        None,
+        None,
+        Body::empty(),
+    )
+    .await?;
+    assert_eq!(st, StatusCode::OK);
+
+    if handle_b.is_some() {
+        let client_a = ClusterSyncClient::new(Arc::clone(&coord_a)).with_node_id("node-a");
+        let summary = client_a.sync_once().await;
+        assert_eq!(summary.succeeded, 1);
+    } else {
+        let payload: ClusterSyncRequest = coord_a.build_cluster_sync_payload("node-a").await;
+        let body = serde_json::to_vec(&payload)?;
+        let now2 = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_secs();
+        let sig = compute_cluster_signature(&secret, now2, "POST", "/v1/cluster/sync", &body);
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/v1/cluster/sync")
+            .header(CONTENT_TYPE, "application/json")
+            .header(CLUSTER_TIMESTAMP_HEADER, now2.to_string())
+            .header(CLUSTER_SIGNATURE_HEADER, sig)
+            .body(Body::from(body))?;
+        let resp = router_b.clone().oneshot(req).await?;
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    let (st, _, body) = send(
+        &router_b,
+        Method::GET,
+        "/v1/waf/bans",
+        Some("tok-viewer-secret"),
+        None,
+        None,
+        Body::empty(),
+    )
+    .await?;
+    assert_eq!(st, StatusCode::OK);
+    let bans_after: WafBansListResponse = serde_json::from_slice(&body)?;
+    assert!(bans_after.bans.is_empty());
+
+    if let Some(h) = handle_b {
+        h.shutdown();
+    }
     Ok(())
 }
