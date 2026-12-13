@@ -12,7 +12,7 @@ use bytes::{Bytes, BytesMut};
 use flate2::Compression;
 use flate2::write::GzEncoder;
 use http::header::{self, HeaderName, HeaderValue};
-use nginora_config::{CompressionConfig, HeaderDirective, StaticFileConfig};
+use nginora_config::{CompressionConfig, DisableSymlinks, HeaderDirective, StaticFileConfig};
 use pingora_error::{Error, ErrorType, OrErr, Result as PingoraResult};
 use pingora_http::ResponseHeader;
 use pingora_proxy::Session;
@@ -1073,13 +1073,20 @@ impl StaticFileHandler {
                 let check_dir = scratch.ends_with('/');
                 let cand_uri = scratch.trim_end_matches('/');
                 let probe_uri = if cand_uri.is_empty() { "/" } else { cand_uri };
-                if let Some(resolved) =
-                    resolve_contained_path(base_dir_str, location_prefix, probe_uri, is_alias).await
+                if let ContainedPathResolution::Resolved(resolved) = resolve_contained_path(
+                    base_dir_str,
+                    location_prefix,
+                    probe_uri,
+                    is_alias,
+                    &cfg.disable_symlinks,
+                )
+                .await
                 {
                     if let Ok(meta) = tokio::fs::metadata(&resolved).await {
                         if check_dir && meta.is_dir() {
                             return Self::serve_resolved_path(
                                 session,
+                                base_dir_str,
                                 &resolved,
                                 is_head,
                                 params,
@@ -1120,28 +1127,60 @@ impl StaticFileHandler {
             return Ok(StaticOutcome::InternalRedirect(scratch));
         }
 
-        let Some(target_path) =
-            resolve_contained_path(base_dir_str, location_prefix, normalized_uri, is_alias).await
-        else {
-            let sent = LocalResponseWriter::write_sanitized_error(
-                session,
-                404,
-                is_head,
-                policy,
-                resolve_var,
-            )
-            .await?;
-            return Ok(StaticOutcome::Served {
-                status: 404,
-                bytes_sent: sent,
-            });
+        let target_path = match resolve_contained_path(
+            base_dir_str,
+            location_prefix,
+            normalized_uri,
+            is_alias,
+            &cfg.disable_symlinks,
+        )
+        .await
+        {
+            ContainedPathResolution::Resolved(p) => p,
+            ContainedPathResolution::Forbidden => {
+                let sent = LocalResponseWriter::write_sanitized_error(
+                    session,
+                    403,
+                    is_head,
+                    policy,
+                    resolve_var,
+                )
+                .await?;
+                return Ok(StaticOutcome::Served {
+                    status: 403,
+                    bytes_sent: sent,
+                });
+            }
+            ContainedPathResolution::NotFound => {
+                let sent = LocalResponseWriter::write_sanitized_error(
+                    session,
+                    404,
+                    is_head,
+                    policy,
+                    resolve_var,
+                )
+                .await?;
+                return Ok(StaticOutcome::Served {
+                    status: 404,
+                    bytes_sent: sent,
+                });
+            }
         };
 
-        Self::serve_resolved_path(session, &target_path, is_head, params, resolve_var).await
+        Self::serve_resolved_path(
+            session,
+            base_dir_str,
+            &target_path,
+            is_head,
+            params,
+            resolve_var,
+        )
+        .await
     }
 
     async fn serve_resolved_path<'a, F>(
         session: &mut Session,
+        base_dir_str: &str,
         target_path: &Path,
         is_head: bool,
         params: &StaticServeParams<'a>,
@@ -1168,32 +1207,48 @@ impl StaticFileHandler {
         };
 
         if meta.is_dir() {
+            let default_idx = [String::from("index.html")];
             let indexes: &[String] = if cfg.index.is_empty() {
-                &[String::from("index.html")]
+                &default_idx
             } else {
                 &cfg.index
             };
+            let mut saw_forbidden_index = false;
             for idx_name in indexes {
-                if idx_name.contains('/') || idx_name.contains("..") {
+                if idx_name.starts_with('/') {
+                    return Ok(StaticOutcome::InternalRedirect(idx_name.clone()));
+                }
+                if idx_name.contains("..") || idx_name.contains('\\') || idx_name.contains('\0') {
+                    saw_forbidden_index = true;
                     continue;
                 }
-                let candidate = target_path.join(idx_name);
-                if let Ok(idx_meta) = tokio::fs::metadata(&candidate).await
-                    && idx_meta.is_file()
+                match resolve_contained_index_candidate(
+                    base_dir_str,
+                    target_path,
+                    idx_name,
+                    &cfg.disable_symlinks,
+                )
+                .await
                 {
-                    return Self::serve_file(
-                        session,
-                        &candidate,
-                        &idx_meta,
-                        is_head,
-                        params,
-                        resolve_var,
-                    )
-                    .await;
+                    IndexResolution::ResolvedFile(canonical_idx, idx_meta) => {
+                        return Self::serve_file(
+                            session,
+                            &canonical_idx,
+                            &idx_meta,
+                            is_head,
+                            params,
+                            resolve_var,
+                        )
+                        .await;
+                    }
+                    IndexResolution::Forbidden => {
+                        saw_forbidden_index = true;
+                    }
+                    IndexResolution::NotFound => {}
                 }
             }
 
-            if cfg.autoindex {
+            if cfg.autoindex && !saw_forbidden_index {
                 return Self::serve_autoindex(
                     session,
                     target_path,
@@ -1491,14 +1546,134 @@ impl StaticFileHandler {
     }
 }
 
-/// Resolves `normalized_uri` against `base_dir` (`root` or `alias`) on `spawn_blocking` and verifies
-/// canonical root containment (`canonical_target.starts_with(&canonical_base)`).
+#[derive(Debug)]
+enum ContainedPathResolution {
+    Resolved(PathBuf),
+    NotFound,
+    Forbidden,
+}
+
+#[derive(Debug)]
+enum IndexResolution {
+    ResolvedFile(PathBuf, std::fs::Metadata),
+    NotFound,
+    Forbidden,
+}
+
+/// Checks a single filesystem entry against `disable_symlinks` (`NGN-SEC-004`).
+fn check_component_symlink_policy(
+    entry_path: &Path,
+    canonical_from: Option<&Path>,
+    policy: &DisableSymlinks,
+) -> Result<std::fs::Metadata, ContainedPathResolution> {
+    let lstat = std::fs::symlink_metadata(entry_path).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::PermissionDenied {
+            ContainedPathResolution::Forbidden
+        } else {
+            ContainedPathResolution::NotFound
+        }
+    })?;
+
+    if !lstat.file_type().is_symlink() {
+        return Ok(lstat);
+    }
+
+    // If `from=<prefix>` is configured and `entry_path` is strictly above `canonical_from`, allow.
+    if let Some(from_dir) = canonical_from
+        && !entry_path.starts_with(from_dir)
+    {
+        return std::fs::metadata(entry_path).map_err(|_| ContainedPathResolution::NotFound);
+    }
+
+    match policy {
+        DisableSymlinks::Off => {
+            std::fs::metadata(entry_path).map_err(|_| ContainedPathResolution::NotFound)
+        }
+        DisableSymlinks::On { .. } => Err(ContainedPathResolution::Forbidden),
+        DisableSymlinks::IfNotOwner { .. } => {
+            let target_meta =
+                std::fs::metadata(entry_path).map_err(|_| ContainedPathResolution::Forbidden)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if lstat.uid() != target_meta.uid() {
+                    return Err(ContainedPathResolution::Forbidden);
+                }
+            }
+            Ok(target_meta)
+        }
+    }
+}
+
+fn verify_walk_and_containment_sync(
+    base_owned: &Path,
+    start_dir: &Path,
+    rel_path: &Path,
+    policy: &DisableSymlinks,
+) -> ContainedPathResolution {
+    let canonical_from: Option<PathBuf> = match policy {
+        DisableSymlinks::Off => None,
+        DisableSymlinks::On { from } | DisableSymlinks::IfNotOwner { from } => {
+            from.as_deref().and_then(|p| std::fs::canonicalize(p).ok())
+        }
+    };
+
+    // Check `base_owned` itself when symlink checking is enabled (unless `from` is deeper than `base_owned`).
+    if !matches!(policy, DisableSymlinks::Off)
+        && let Err(res) =
+            check_component_symlink_policy(base_owned, canonical_from.as_deref(), policy)
+    {
+        return res;
+    }
+
+    let Ok(canonical_base) = std::fs::canonicalize(base_owned) else {
+        return ContainedPathResolution::NotFound;
+    };
+
+    let mut cur = if start_dir == base_owned {
+        canonical_base.clone()
+    } else {
+        match std::fs::canonicalize(start_dir) {
+            Ok(c) if c.starts_with(&canonical_base) => c,
+            Ok(_) => return ContainedPathResolution::Forbidden,
+            Err(_) => return ContainedPathResolution::NotFound,
+        }
+    };
+
+    for comp in rel_path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::Normal(seg) => {
+                cur.push(seg);
+                if let Err(res) =
+                    check_component_symlink_policy(&cur, canonical_from.as_deref(), policy)
+                {
+                    return res;
+                }
+            }
+            _ => return ContainedPathResolution::Forbidden,
+        }
+    }
+
+    let Ok(canonical_target) = std::fs::canonicalize(&cur) else {
+        return ContainedPathResolution::NotFound;
+    };
+    if canonical_target.starts_with(&canonical_base) {
+        ContainedPathResolution::Resolved(canonical_target)
+    } else {
+        ContainedPathResolution::Forbidden
+    }
+}
+
+/// Resolves `normalized_uri` against `base_dir` (`root` or `alias`) on `spawn_blocking`, enforcing
+/// `disable_symlinks` (`NGN-SEC-004`) and canonical root containment (`canonical_target.starts_with(&canonical_base)`).
 async fn resolve_contained_path(
     base_dir: &str,
     location_prefix: &str,
     normalized_uri: &str,
     is_alias: bool,
-) -> Option<PathBuf> {
+    disable_symlinks: &DisableSymlinks,
+) -> ContainedPathResolution {
     let rel_raw = if is_alias {
         normalized_uri
             .strip_prefix(location_prefix)
@@ -1509,28 +1684,59 @@ async fn resolve_contained_path(
     let rel_trimmed = rel_raw.trim_start_matches('/');
 
     // Reject any `..` or root/prefix components before touching filesystem.
-    let rel_path = Path::new(rel_trimmed);
-    for comp in rel_path.components() {
+    let rel_path_check = Path::new(rel_trimmed);
+    for comp in rel_path_check.components() {
         if !matches!(comp, Component::Normal(_) | Component::CurDir) {
-            return None;
+            return ContainedPathResolution::Forbidden;
         }
     }
 
     let base_owned = PathBuf::from(base_dir);
-    let candidate = base_owned.join(rel_path);
+    let rel_owned = PathBuf::from(rel_trimmed);
+    let policy = disable_symlinks.clone();
 
     tokio::task::spawn_blocking(move || {
-        let canonical_base = std::fs::canonicalize(&base_owned).ok()?;
-        let canonical_target = std::fs::canonicalize(&candidate).ok()?;
-        if canonical_target.starts_with(&canonical_base) {
-            Some(canonical_target)
-        } else {
-            None
+        verify_walk_and_containment_sync(&base_owned, &base_owned, &rel_owned, &policy)
+    })
+    .await
+    .unwrap_or(ContainedPathResolution::NotFound)
+}
+
+/// Resolves a directory `index` candidate on `spawn_blocking`, enforcing `disable_symlinks` (`NGN-SEC-004`)
+/// and canonical root containment (`NGN-SEC-035`) so symlinked `index.html` files cannot escape `root`/`alias`.
+async fn resolve_contained_index_candidate(
+    base_dir: &str,
+    target_dir: &Path,
+    idx_name: &str,
+    disable_symlinks: &DisableSymlinks,
+) -> IndexResolution {
+    let idx_rel = Path::new(idx_name);
+    for comp in idx_rel.components() {
+        if !matches!(comp, Component::Normal(_) | Component::CurDir) {
+            return IndexResolution::Forbidden;
+        }
+    }
+    let base_owned = PathBuf::from(base_dir);
+    let dir_owned = target_dir.to_path_buf();
+    let idx_owned = PathBuf::from(idx_name);
+    let policy = disable_symlinks.clone();
+
+    tokio::task::spawn_blocking(move || {
+        match verify_walk_and_containment_sync(&base_owned, &dir_owned, &idx_owned, &policy) {
+            ContainedPathResolution::Resolved(canonical_idx) => {
+                match std::fs::metadata(&canonical_idx) {
+                    Ok(meta) if meta.is_file() => {
+                        IndexResolution::ResolvedFile(canonical_idx, meta)
+                    }
+                    _ => IndexResolution::NotFound,
+                }
+            }
+            ContainedPathResolution::Forbidden => IndexResolution::Forbidden,
+            ContainedPathResolution::NotFound => IndexResolution::NotFound,
         }
     })
     .await
-    .ok()
-    .flatten()
+    .unwrap_or(IndexResolution::NotFound)
 }
 
 fn etag_matches(if_none_match: &str, current_etag: &str) -> bool {

@@ -1,13 +1,27 @@
 //! HTTP response caching layer (`proxy_cache` / `cache_zone`) backed by `pingora-cache` (`MemCache`
 //! + `CacheLock` stampede coalescing + `use_stale` resilience + exact/prefix `/v1/cache/purge`).
+//!
+//! Enforces `NGN-SEC-003` shared-cache security invariants:
+//! - RFC 9111 §3 response cacheability filtering (`Set-Cookie`, `Vary: *`, `Cache-Control: private`,
+//!   `no-store`, `no-cache`, `max-age=0`, `s-maxage=0`, `Pragma: no-cache`, expired `Expires`).
+//! - RFC 9111 §4.1 `Vary` secondary variance key hashing (`compute_vary_hash` via `VarianceBuilder`).
+//! - Race-free `ArcSwap::rcu` per-key epoch invalidation (bounded to `65_536` keys with generation
+//!   rollover) so purged keys immediately miss AND cleanly re-cache subsequent upstream responses.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use arc_swap::ArcSwap;
+use http::header;
 use nginora_config::CacheZoneConfig;
+#[cfg(feature = "cache")]
+use pingora_http::RequestHeader;
+use pingora_http::ResponseHeader;
+
+/// Maximum tracked raw keys / per-key purge epochs per cache zone before generation rollover.
+pub const MAX_TRACKED_CACHE_KEYS: usize = 65_536;
 
 /// Outcome recorded into `$upstream_cache_status` and `X-Cache-Status`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -19,7 +33,7 @@ pub enum CacheStatus {
     Hit,
     /// Cache miss forwarded to upstream (`MISS`).
     Miss,
-    /// Explicitly bypassed via `proxy_cache_bypass` or uncacheable method (`BYPASS`).
+    /// Explicitly bypassed via `proxy_cache_bypass`, `Authorization`, or uncacheable method (`BYPASS`).
     Bypass,
     /// Stale cached response served during upstream error or background update (`STALE`).
     Stale,
@@ -45,18 +59,24 @@ impl CacheStatus {
     }
 }
 
+#[derive(Debug, Clone, Default)]
+struct ZoneKeyIndex {
+    /// Currently admitted raw keys (for prefix purge enumeration).
+    tracked_keys: BTreeSet<String>,
+    /// Monotonic per-key invalidation epochs (`raw_key -> epoch`) incremented on exact/prefix purge.
+    key_epochs: BTreeMap<String, u64>,
+}
+
 /// Live runtime state of a single named `cache_zone` / `proxy_cache_path`.
 pub struct CacheZoneRuntime {
     /// Zone identifier.
     pub name: String,
     /// Zone configuration.
     pub config: CacheZoneConfig,
-    /// Generation epoch incremented on zone-wide / prefix purge so invalidated keys miss cleanly.
+    /// Generation epoch incremented on zone-wide purge (or epoch table rollover).
     generation: AtomicU64,
-    /// Tracked raw cache keys for prefix purge support (`POST /v1/cache/purge`).
-    tracked_keys: ArcSwap<BTreeSet<String>>,
-    /// Purged key tombstones (`(generation, raw_key)`).
-    purged_keys: ArcSwap<BTreeSet<String>>,
+    /// Lock-free RCU-updated key tracking & per-key invalidation epochs (`NGN-SEC-003`).
+    key_index: ArcSwap<ZoneKeyIndex>,
     #[cfg(feature = "cache")]
     pub(crate) storage: &'static pingora_cache::MemCache,
     #[cfg(feature = "cache")]
@@ -96,8 +116,7 @@ impl CacheZoneRuntime {
             name: cfg.name.clone(),
             config: cfg,
             generation: AtomicU64::new(1),
-            tracked_keys: ArcSwap::from_pointee(BTreeSet::new()),
-            purged_keys: ArcSwap::from_pointee(BTreeSet::new()),
+            key_index: ArcSwap::from_pointee(ZoneKeyIndex::default()),
             #[cfg(feature = "cache")]
             storage,
             #[cfg(feature = "cache")]
@@ -111,82 +130,124 @@ impl CacheZoneRuntime {
         self.generation.load(Ordering::Acquire)
     }
 
-    /// Returns `true` if `raw_key` was explicitly tombstoned via `purge`.
+    /// Current per-key invalidation epoch for `raw_key` (`0` if never individually purged in this generation).
     #[must_use]
-    pub fn is_key_purged(&self, raw_key: &str) -> bool {
-        self.purged_keys.load().contains(raw_key)
+    pub fn key_epoch(&self, raw_key: &str) -> u64 {
+        self.key_index
+            .load()
+            .key_epochs
+            .get(raw_key)
+            .copied()
+            .unwrap_or(0)
     }
 
-    /// Registers `raw_key` on admission (bounded to `65_536` tracked entries to guarantee bounded RAM)
-    /// and clears any prior tombstone for `raw_key`.
+    /// Returns `true` if `raw_key` was purged in the current generation and has not yet been re-admitted.
+    #[must_use]
+    pub fn is_key_purged(&self, raw_key: &str) -> bool {
+        let guard = self.key_index.load();
+        guard.key_epochs.contains_key(raw_key) && !guard.tracked_keys.contains(raw_key)
+    }
+
+    /// Registers `raw_key` on admission (bounded to [`MAX_TRACKED_CACHE_KEYS`] entries via race-free
+    /// `ArcSwap::rcu` to guarantee bounded RAM).
     pub fn record_admitted_key(&self, raw_key: &str) {
-        if self.purged_keys.load().contains(raw_key) {
-            let mut next_purged = (*self.purged_keys.load_full()).clone();
-            next_purged.remove(raw_key);
-            self.purged_keys.store(Arc::new(next_purged));
+        if self.key_index.load().tracked_keys.contains(raw_key) {
+            return;
         }
-        let current = self.tracked_keys.load();
-        if !current.contains(raw_key) && current.len() < 65_536 {
+        self.key_index.rcu(|current| {
+            if current.tracked_keys.contains(raw_key)
+                || current.tracked_keys.len() >= MAX_TRACKED_CACHE_KEYS
+            {
+                return Arc::clone(current);
+            }
             let mut next = (**current).clone();
-            next.insert(raw_key.to_owned());
-            self.tracked_keys.store(Arc::new(next));
-        }
+            next.tracked_keys.insert(raw_key.to_owned());
+            Arc::new(next)
+        });
     }
 
     /// Purges entries matching an exact `key` or `prefix` (or flushes the whole zone if neither is set),
     /// returning the count of invalidated entries (`POST /v1/cache/purge`).
+    ///
+    /// Uses per-key epoch increments (`NGN-SEC-003`) rather than permanent tombstones so purged URLs
+    /// miss immediately on the next request AND cleanly re-cache fresh upstream responses!
     pub fn purge(&self, exact_key: Option<&str>, prefix: Option<&str>) -> u64 {
-        let tracked = self.tracked_keys.load_full();
-        let mut matched: Vec<String> = Vec::new();
-
-        if let Some(k) = exact_key {
-            if tracked.contains(k) {
-                matched.push(k.to_owned());
-            } else {
-                // Record tombstone even if key wasn't in tracked index yet
-                let mut next_purged = (*self.purged_keys.load_full()).clone();
-                next_purged.insert(k.to_owned());
-                self.purged_keys.store(Arc::new(next_purged));
-                return 1;
-            }
-        } else if let Some(pfx) = prefix {
-            for k in tracked.iter() {
-                if k.starts_with(pfx) {
-                    matched.push(k.clone());
-                }
-            }
-        } else {
-            let count = tracked.len() as u64;
+        if exact_key.is_none() && prefix.is_none() {
+            let count = self.key_index.load().tracked_keys.len() as u64;
             self.generation.fetch_add(1, Ordering::AcqRel);
-            self.tracked_keys.store(Arc::new(BTreeSet::new()));
-            self.purged_keys.store(Arc::new(BTreeSet::new()));
+            self.key_index.store(Arc::new(ZoneKeyIndex::default()));
             return count.max(1);
         }
 
-        if matched.is_empty() {
-            return 0;
-        }
+        let mut purged_count = 0_u64;
+        let mut overflow_flush = false;
 
-        let mut next_tracked = (*tracked).clone();
-        let mut next_purged = (*self.purged_keys.load_full()).clone();
-        for k in &matched {
-            next_tracked.remove(k);
-            next_purged.insert(k.clone());
+        self.key_index.rcu(|current| {
+            purged_count = 0;
+            overflow_flush = false;
+            let mut next = (**current).clone();
+
+            if let Some(k) = exact_key {
+                if !next.key_epochs.contains_key(k)
+                    && next.key_epochs.len() >= MAX_TRACKED_CACHE_KEYS
+                {
+                    overflow_flush = true;
+                    purged_count = 1;
+                    return Arc::new(ZoneKeyIndex::default());
+                }
+                next.tracked_keys.remove(k);
+                let entry = next.key_epochs.entry(k.to_owned()).or_insert(0);
+                *entry = entry.saturating_add(1);
+                purged_count = 1;
+                return Arc::new(next);
+            }
+
+            if let Some(pfx) = prefix {
+                let matched: Vec<String> = next
+                    .tracked_keys
+                    .iter()
+                    .filter(|k| k.starts_with(pfx))
+                    .cloned()
+                    .collect();
+                if matched.is_empty() {
+                    return Arc::clone(current);
+                }
+                for k in &matched {
+                    if !next.key_epochs.contains_key(k)
+                        && next.key_epochs.len() >= MAX_TRACKED_CACHE_KEYS
+                    {
+                        overflow_flush = true;
+                        purged_count = matched.len() as u64;
+                        return Arc::new(ZoneKeyIndex::default());
+                    }
+                    next.tracked_keys.remove(k);
+                    let entry = next.key_epochs.entry(k.clone()).or_insert(0);
+                    *entry = entry.saturating_add(1);
+                }
+                purged_count = matched.len() as u64;
+                return Arc::new(next);
+            }
+
+            Arc::clone(current)
+        });
+
+        if overflow_flush {
+            self.generation.fetch_add(1, Ordering::AcqRel);
         }
-        self.tracked_keys.store(Arc::new(next_tracked));
-        self.purged_keys.store(Arc::new(next_purged));
-        matched.len() as u64
+        purged_count
     }
 
-    /// Builds a Pingora [`pingora_cache::CacheKey`] incorporating the zone's active generation.
+    /// Builds a Pingora [`pingora_cache::CacheKey`] incorporating the zone's active generation AND
+    /// per-key purge epoch (`NGN-SEC-003`).
     #[cfg(feature = "cache")]
     #[must_use]
     pub fn build_cache_key(&self, raw_key: &str) -> pingora_cache::CacheKey {
         let primary = format!(
-            "{}:{}:{}:{raw_key}",
+            "{}:{}:{}:{}:{raw_key}",
             self.name.len(),
             self.name,
-            self.generation()
+            self.generation(),
+            self.key_epoch(raw_key),
         );
         pingora_cache::CacheKey::new(primary, self.name.clone())
     }
@@ -245,6 +306,190 @@ impl CacheManager {
         let zone = self.get_zone(zone_name)?;
         Some(zone.purge(exact_key, prefix))
     }
+}
+
+/// Evaluates RFC 9111 §3 shared-cache response cacheability (`NGN-SEC-003`).
+///
+/// Rejects responses carrying:
+/// - `Set-Cookie` (prevents cross-user session/cookie leakage),
+/// - `Vary: *`,
+/// - `Cache-Control: private`, `no-store`, `no-cache`, `max-age=0`, or `s-maxage=0`,
+/// - `Pragma: no-cache` (when not overridden by positive `s-maxage` / `max-age`),
+/// - `Expires: 0` / `-1` / past IMF-fixdate (when not overridden by positive `s-maxage` / `max-age`).
+#[must_use]
+pub fn is_rfc9111_response_cacheable(resp: &ResponseHeader) -> bool {
+    if resp.headers.contains_key(header::SET_COOKIE) {
+        return false;
+    }
+
+    for vary_val in resp.headers.get_all(header::VARY) {
+        let Ok(vary_str) = vary_val.to_str() else {
+            return false;
+        };
+        if vary_str.split(',').any(|tok| tok.trim() == "*") {
+            return false;
+        }
+    }
+
+    let mut s_maxage: Option<u64> = None;
+    let mut max_age: Option<u64> = None;
+
+    for cc_val in resp.headers.get_all(header::CACHE_CONTROL) {
+        let Ok(cc_str) = cc_val.to_str() else {
+            return false;
+        };
+        for raw_dir in cc_str.split(',') {
+            let dir = raw_dir.trim();
+            if dir.is_empty() {
+                continue;
+            }
+            let (name, opt_val) = match dir.split_once('=') {
+                Some((n, v)) => (n.trim(), Some(v.trim().trim_matches('"'))),
+                None => (dir, None),
+            };
+            if name.eq_ignore_ascii_case("private")
+                || name.eq_ignore_ascii_case("no-store")
+                || name.eq_ignore_ascii_case("no-cache")
+            {
+                return false;
+            }
+            if name.eq_ignore_ascii_case("s-maxage") {
+                let Some(parsed) = opt_val.and_then(|v| v.parse::<u64>().ok()) else {
+                    return false;
+                };
+                if parsed == 0 {
+                    return false;
+                }
+                s_maxage = Some(parsed);
+            } else if name.eq_ignore_ascii_case("max-age") {
+                let Some(parsed) = opt_val.and_then(|v| v.parse::<u64>().ok()) else {
+                    return false;
+                };
+                if parsed == 0 {
+                    return false;
+                }
+                max_age = Some(parsed);
+            }
+        }
+    }
+
+    let has_explicit_positive_cc_ttl = s_maxage.is_some() || max_age.is_some();
+    if !has_explicit_positive_cc_ttl {
+        for pragma_val in resp.headers.get_all(header::PRAGMA) {
+            let Ok(p_str) = pragma_val.to_str() else {
+                return false;
+            };
+            if p_str
+                .split(',')
+                .any(|tok| tok.trim().eq_ignore_ascii_case("no-cache"))
+            {
+                return false;
+            }
+        }
+
+        if let Some(exp_val) = resp.headers.get(header::EXPIRES) {
+            let Ok(exp_str) = exp_val.to_str() else {
+                return false;
+            };
+            let trimmed = exp_str.trim();
+            if trimmed == "0" || trimmed.starts_with('-') {
+                return false;
+            }
+            let now_unix = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0_i64, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
+            match parse_http_date_unix(trimmed) {
+                Some(exp_unix) if exp_unix <= now_unix => return false,
+                None => return false,
+                Some(_) => {}
+            }
+        }
+    }
+
+    true
+}
+
+/// Computes a 128-bit `pingora-cache` secondary variance hash from the upstream response's `Vary`
+/// header list and the incoming request's corresponding headers (`NGN-SEC-003`).
+#[cfg(feature = "cache")]
+#[must_use]
+pub fn compute_vary_hash(
+    resp_headers: &http::HeaderMap,
+    req: &RequestHeader,
+) -> Option<pingora_cache::key::HashBinary> {
+    let mut vary_names: BTreeSet<String> = BTreeSet::new();
+    for vary_val in resp_headers.get_all(header::VARY) {
+        let Ok(vary_str) = vary_val.to_str() else {
+            continue;
+        };
+        for tok in vary_str.split(',') {
+            let trimmed = tok.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if trimmed == "*" {
+                return None;
+            }
+            vary_names.insert(trimmed.to_ascii_lowercase());
+        }
+    }
+    if vary_names.is_empty() {
+        return None;
+    }
+
+    let mut builder = pingora_cache::VarianceBuilder::new();
+    for hdr_name in vary_names {
+        let mut combined = Vec::new();
+        let mut first = true;
+        for val in req.headers.get_all(hdr_name.as_str()) {
+            if !first {
+                combined.push(0x1f);
+            }
+            first = false;
+            combined.extend_from_slice(val.as_bytes());
+        }
+        builder.add_owned_name_value(hdr_name, combined);
+    }
+    builder.finalize()
+}
+
+fn parse_http_date_unix(raw: &str) -> Option<i64> {
+    // Standard RFC 9110 IMF-fixdate: `Sun, 06 Nov 1994 08:49:37 GMT`
+    let (_, after_comma) = raw.split_once(',')?;
+    let mut parts = after_comma.split_whitespace();
+    let day: u8 = parts.next()?.parse().ok()?;
+    let month_str = parts.next()?;
+    let year: i32 = parts.next()?.parse().ok()?;
+    let hms = parts.next()?;
+    let tz = parts.next()?;
+    if !tz.eq_ignore_ascii_case("GMT") && !tz.eq_ignore_ascii_case("UTC") {
+        return None;
+    }
+    let month = match month_str {
+        "Jan" => time::Month::January,
+        "Feb" => time::Month::February,
+        "Mar" => time::Month::March,
+        "Apr" => time::Month::April,
+        "May" => time::Month::May,
+        "Jun" => time::Month::June,
+        "Jul" => time::Month::July,
+        "Aug" => time::Month::August,
+        "Sep" => time::Month::September,
+        "Oct" => time::Month::October,
+        "Nov" => time::Month::November,
+        "Dec" => time::Month::December,
+        _ => return None,
+    };
+    let mut hms_parts = hms.split(':');
+    let hour: u8 = hms_parts.next()?.parse().ok()?;
+    let minute: u8 = hms_parts.next()?.parse().ok()?;
+    let second: u8 = hms_parts.next()?.parse().ok()?;
+    if hms_parts.next().is_some() {
+        return None;
+    }
+    let date = time::Date::from_calendar_date(year, month, day).ok()?;
+    let tm = time::Time::from_hms(hour, minute, second).ok()?;
+    Some(date.with_time(tm).assume_utc().unix_timestamp())
 }
 
 /// Resolves the TTL duration for `status` from `proxy_cache_valid` rules (falling back to 60s on `200`/`301`/`302` if unspecified).

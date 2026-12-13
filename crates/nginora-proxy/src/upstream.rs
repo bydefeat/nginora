@@ -1419,6 +1419,7 @@ impl BackgroundService for ActiveHealthCheckService {
     async fn start(&self, mut shutdown: ShutdownWatch) {
         let client = reqwest::Client::builder()
             .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
             .pool_max_idle_per_host(2)
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
@@ -1443,8 +1444,11 @@ impl BackgroundService for ActiveHealthCheckService {
 // Async TTL-Aware DNS Resolver & Service Discovery (`hickory-resolver`)
 // ============================================================================
 
+/// Maximum entries retained in [`AsyncDnsResolver`]'s TTL cache (`NGN-SEC-055`).
+pub const MAX_DNS_CACHE_ENTRIES: usize = 4_096;
+
 /// Async non-blocking DNS resolver supporting custom nameservers, TTL clamping, stale-on-error,
-/// and `upstream_deny_cidrs` SSRF enforcement.
+/// bounded RCU cache capacity, and `upstream_deny_cidrs` SSRF enforcement.
 pub struct AsyncDnsResolver {
     resolver: TokioResolver,
     min_ttl: Duration,
@@ -1522,6 +1526,34 @@ impl AsyncDnsResolver {
         self.error_count.load(Ordering::Relaxed)
     }
 
+    /// Current number of cached hostnames in the bounded TTL cache.
+    #[must_use]
+    pub fn cached_entry_count(&self) -> usize {
+        self.cache.load().len()
+    }
+
+    /// Inserts or updates a resolved hostname in the bounded (`<= 4_096`) TTL cache using race-free RCU.
+    pub fn insert_cached_entry(&self, host: String, ips: Vec<IpAddr>, ttl: Duration) {
+        let now = Instant::now();
+        let expires_at = now + ttl;
+        self.cache.rcu(|current| {
+            let mut next = (**current).clone();
+            if !next.contains_key(&host) && next.len() >= MAX_DNS_CACHE_ENTRIES {
+                next.retain(|_, (_, exp)| *exp > now);
+                if next.len() >= MAX_DNS_CACHE_ENTRIES
+                    && let Some(oldest_key) = next
+                        .iter()
+                        .min_by_key(|(_, (_, exp))| *exp)
+                        .map(|(k, _)| k.clone())
+                {
+                    next.remove(&oldest_key);
+                }
+            }
+            next.insert(host.clone(), (ips.clone(), expires_at));
+            Arc::new(next)
+        });
+    }
+
     /// Resolves `host` to IP addresses, respecting TTL cache, stale-on-error fallback, and SSRF deny CIDRs.
     pub async fn resolve_host(
         &self,
@@ -1563,9 +1595,7 @@ impl AsyncDnsResolver {
                     .fixed_ttl
                     .unwrap_or_else(|| raw_ttl.clamp(self.min_ttl, self.max_ttl));
 
-                let mut next = (*self.cache.load_full()).clone();
-                next.insert(host.to_owned(), (ips.clone(), Instant::now() + ttl));
-                self.cache.store(Arc::new(next));
+                self.insert_cached_entry(host.to_owned(), ips.clone(), ttl);
                 Ok((ips, ttl))
             }
             Ok(Err(e)) => self.stale_or_err(host, &e.to_string(), deny_cidrs),
@@ -1601,10 +1631,41 @@ impl AsyncDnsResolver {
     }
 }
 
-/// Validates that `ip` does not fall within any configured `upstream_deny_cidrs` SSRF block.
+/// Canonicalizes IPv4-mapped IPv6 addresses (`::ffff:a.b.c.d` -> `a.b.c.d`) so IPv4 SSRF CIDRs
+/// (`127.0.0.0/8`, `169.254.0.0/16`, RFC1918) cannot be bypassed via IPv6 mapped literals or AAAA records (`NGN-SEC-005`).
+#[must_use]
+pub const fn canonicalize_ssrf_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V4(v4) => IpAddr::V4(v4),
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => IpAddr::V4(v4),
+            None => IpAddr::V6(v6),
+        },
+    }
+}
+
+fn canonicalize_ssrf_net(net: IpNet) -> IpNet {
+    match net {
+        IpNet::V4(_) => net.trunc(),
+        IpNet::V6(v6net) => {
+            if v6net.prefix_len() >= 96
+                && let Some(v4) = v6net.addr().to_ipv4_mapped()
+                && let Ok(v4net) = ipnet::Ipv4Net::new(v4, v6net.prefix_len().saturating_sub(96))
+            {
+                return IpNet::V4(v4net.trunc());
+            }
+            IpNet::V6(v6net.trunc())
+        }
+    }
+}
+
+/// Validates that `ip` (including IPv4-mapped IPv6 `::ffff:a.b.c.d`) does not fall within any
+/// configured `upstream_deny_cidrs` SSRF block (`NGN-SEC-005`).
 pub fn check_ssrf_cidrs(host: &str, ip: IpAddr, deny_cidrs: &[IpNet]) -> Result<(), UpstreamError> {
-    for net in deny_cidrs {
-        if net.contains(&ip) {
+    let canonical_ip = canonicalize_ssrf_ip(ip);
+    for &raw_net in deny_cidrs {
+        let net = canonicalize_ssrf_net(raw_net);
+        if net.contains(&canonical_ip) || raw_net.contains(&ip) {
             return Err(UpstreamError::SsrfDenied {
                 host: host.to_owned(),
                 ip,

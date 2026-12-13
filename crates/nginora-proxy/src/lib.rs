@@ -17,11 +17,17 @@ pub mod snapshot;
 pub mod tls;
 pub mod upstream;
 
-pub use cache::{CacheManager, CacheStatus, CacheZoneRuntime, resolve_cache_ttl};
+#[cfg(feature = "cache")]
+pub use cache::compute_vary_hash;
+pub use cache::{
+    CacheManager, CacheStatus, CacheZoneRuntime, MAX_TRACKED_CACHE_KEYS,
+    is_rfc9111_response_cacheable, resolve_cache_ttl,
+};
 pub use nginora_config::{ConfigDiff, NginoraConfig, ReloadTier, RuntimeOverlay};
 pub use nginora_router::{LocationId, ServerId};
 pub use proxy::{
-    DEFAULT_MIRROR_QUEUE_CAPACITY, MirrorTask, NginoraCtx, NginoraProxy, ProxyRuntimeEngine,
+    DEFAULT_MIRROR_QUEUE_CAPACITY, MirrorTask, NginoraCtx, NginoraProxy, ProxyProtocolClientMeta,
+    ProxyRuntimeEngine,
 };
 pub use response::{
     CompiledExpires, CompiledHeaderTemplate, CompiledResponsePolicy, ContentEncoding,
@@ -34,14 +40,18 @@ pub use snapshot::{
     SnapshotCompileError, SnapshotCompiler, UpstreamId, merge_config_with_overlay,
 };
 #[cfg(feature = "tls-openssl")]
-pub use tls::build_tls_settings;
+pub use tls::configure_tls_acceptor_builder;
 pub use tls::{
-    CertSource, CertStore, CertSummary, CompiledCert, NginoraTlsAccept, TlsCertError,
-    TlsConnectionMeta, normalize_sni_host,
+    CertSource, CertStore, CertSummary, CompiledCert, CompiledDownstreamSslPolicy,
+    DownstreamVerifyMode, NginoraTlsAccept, TlsCertError, TlsConnectionMeta, cert_covers_domain,
+    normalize_sni_host, read_private_key_zeroizing, verify_private_key_permissions,
 };
+#[cfg(any(feature = "tls-openssl", feature = "tls-rustls"))]
+pub use tls::{build_tls_settings, build_tls_settings_for_listener};
 pub use upstream::{
-    ActiveConnGuard, ActiveHealthCheckService, AsyncDnsResolver, DnsDiscoveryService, PeerRuntime,
-    PeerSelectInput, ProbeErrorKind, UpstreamDetailView, UpstreamError, UpstreamPool,
-    UpstreamRuntimeRegistry, UpstreamServerStateView, UpstreamSummaryView, check_ssrf_cidrs,
-    compute_nginx_ip_hash, parse_peer_socket_addr, probe_peer_once,
+    ActiveConnGuard, ActiveHealthCheckService, AsyncDnsResolver, DnsDiscoveryService,
+    MAX_DNS_CACHE_ENTRIES, PeerRuntime, PeerSelectInput, ProbeErrorKind, UpstreamDetailView,
+    UpstreamError, UpstreamPool, UpstreamRuntimeRegistry, UpstreamServerStateView,
+    UpstreamSummaryView, canonicalize_ssrf_ip, check_ssrf_cidrs, compute_nginx_ip_hash,
+    parse_peer_socket_addr, probe_peer_once,
 };
