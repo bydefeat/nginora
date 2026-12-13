@@ -1,0 +1,216 @@
+# Declarative Nginx Behavioral Conformance Fixture
+# Category 10: RFC 9111 Shared Cache Isolation (NGN-SEC-007)
+
+suite: rfc9111-cache-isolation
+description: >
+  Verifies RFC 9111 shared HTTP cache isolation (`NGN-SEC-007`):
+  - Public cacheable responses (`Cache-Control: public, max-age=60`) serve subsequent requests
+    from cache without contacting upstream (`upstream_not_called: true`)
+  - Responses with `Cache-Control: private`, `Cache-Control: no-store`, `Set-Cookie`, or
+    `Vary: *` are NEVER stored in the shared cache and always reach the upstream on repeat requests.
+requirements:
+  - FR-026
+  - NGN-SEC-007
+diff_nginx: false
+
+upstreams:
+  pub_up:
+    protocol: http1
+    mode: static_status
+    status: 200
+    body: "public-cacheable-payload"
+    headers:
+      Cache-Control: "public, max-age=60"
+  priv_up:
+    protocol: http1
+    mode: static_status
+    status: 200
+    body: "private-user-payload"
+    headers:
+      Cache-Control: "private, max-age=60"
+  nostore_up:
+    protocol: http1
+    mode: static_status
+    status: 200
+    body: "nostore-secret-payload"
+    headers:
+      Cache-Control: "no-store"
+  cookie_up:
+    protocol: http1
+    mode: static_status
+    status: 200
+    body: "session-cookie-payload"
+    headers:
+      Set-Cookie: "sid=secret-token; HttpOnly; Path=/"
+  vary_star_up:
+    protocol: http1
+    mode: static_status
+    status: 200
+    body: "vary-star-payload"
+    headers:
+      Vary: "*"
+
+nginx_conf: |
+  worker_processes 1;
+  events { worker_connections 1024; }
+
+  http {
+      cache_zone sec_cache {
+          memory_size 16m;
+          lock on;
+      }
+
+      server {
+          listen {{listener.http.addr}};
+          server_name cache.example.test;
+
+          location /public/ {
+              proxy_cache sec_cache;
+              proxy_cache_valid 200 60s;
+              proxy_pass http://{{upstream.pub_up.addr}};
+          }
+
+          location /private/ {
+              proxy_cache sec_cache;
+              proxy_cache_valid 200 60s;
+              proxy_pass http://{{upstream.priv_up.addr}};
+          }
+
+          location /nostore/ {
+              proxy_cache sec_cache;
+              proxy_cache_valid 200 60s;
+              proxy_pass http://{{upstream.nostore_up.addr}};
+          }
+
+          location /cookie/ {
+              proxy_cache sec_cache;
+              proxy_cache_valid 200 60s;
+              proxy_pass http://{{upstream.cookie_up.addr}};
+          }
+
+          location /vary-star/ {
+              proxy_cache sec_cache;
+              proxy_cache_valid 200 60s;
+              proxy_pass http://{{upstream.vary_star_up.addr}};
+          }
+      }
+  }
+
+cases:
+  - id: public-response-first-request-populates-cache
+    request:
+      method: GET
+      host: cache.example.test
+      raw_uri: /public/data
+    expect:
+      status: 200
+      body_exact: "public-cacheable-payload"
+      upstream_received:
+        upstream: pub_up
+        raw_uri: /public/data
+
+  - id: public-response-second-request-served-from-cache
+    request:
+      method: GET
+      host: cache.example.test
+      raw_uri: /public/data
+    expect:
+      status: 200
+      body_exact: "public-cacheable-payload"
+      upstream_not_called: true
+
+  - id: cache-control-private-first-request-reaches-upstream
+    request:
+      method: GET
+      host: cache.example.test
+      raw_uri: /private/profile
+    expect:
+      status: 200
+      body_exact: "private-user-payload"
+      upstream_received:
+        upstream: priv_up
+        raw_uri: /private/profile
+
+  - id: cache-control-private-never-served-from-shared-cache
+    request:
+      method: GET
+      host: cache.example.test
+      raw_uri: /private/profile
+    expect:
+      status: 200
+      body_exact: "private-user-payload"
+      upstream_received:
+        upstream: priv_up
+        raw_uri: /private/profile
+
+  - id: cache-control-no-store-first-request-reaches-upstream
+    request:
+      method: GET
+      host: cache.example.test
+      raw_uri: /nostore/token
+    expect:
+      status: 200
+      body_exact: "nostore-secret-payload"
+      upstream_received:
+        upstream: nostore_up
+        raw_uri: /nostore/token
+
+  - id: cache-control-no-store-never-cached
+    request:
+      method: GET
+      host: cache.example.test
+      raw_uri: /nostore/token
+    expect:
+      status: 200
+      body_exact: "nostore-secret-payload"
+      upstream_received:
+        upstream: nostore_up
+        raw_uri: /nostore/token
+
+  - id: set-cookie-response-first-request-reaches-upstream
+    request:
+      method: GET
+      host: cache.example.test
+      raw_uri: /cookie/login
+    expect:
+      status: 200
+      body_exact: "session-cookie-payload"
+      upstream_received:
+        upstream: cookie_up
+        raw_uri: /cookie/login
+
+  - id: set-cookie-response-never-leaked-via-shared-cache
+    request:
+      method: GET
+      host: cache.example.test
+      raw_uri: /cookie/login
+    expect:
+      status: 200
+      body_exact: "session-cookie-payload"
+      upstream_received:
+        upstream: cookie_up
+        raw_uri: /cookie/login
+
+  - id: vary-star-response-first-request-reaches-upstream
+    request:
+      method: GET
+      host: cache.example.test
+      raw_uri: /vary-star/resource
+    expect:
+      status: 200
+      body_exact: "vary-star-payload"
+      upstream_received:
+        upstream: vary_star_up
+        raw_uri: /vary-star/resource
+
+  - id: vary-star-response-never-cached
+    request:
+      method: GET
+      host: cache.example.test
+      raw_uri: /vary-star/resource
+    expect:
+      status: 200
+      body_exact: "vary-star-payload"
+      upstream_received:
+        upstream: vary_star_up
+        raw_uri: /vary-star/resource

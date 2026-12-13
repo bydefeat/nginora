@@ -1,0 +1,83 @@
+# Declarative Nginx Behavioral Conformance Fixture
+# Category 9: Static File `disable_symlinks` Containment Enforcement (NGN-SEC-003)
+
+suite: static-disable-symlinks
+description: >
+  Verifies `disable_symlinks on;` vs `disable_symlinks off;` for static file serving
+  (`NGN-SEC-003`):
+  - Regular files inside `root` succeed (`200 OK`) under both modes
+  - Symlinks escaping `root` (or any symlink component) are rejected with `403 Forbidden`
+    when `disable_symlinks on;` is configured
+  - Symlinks are permitted when `disable_symlinks off;` is explicitly configured.
+requirements:
+  - FR-024
+  - NGN-SEC-003
+diff_nginx: true
+
+static_files:
+  www/strict/hello.txt: "hello-strict"
+  www/open/hello.txt: "hello-open"
+  outside/secret.txt: "outside-secret"
+
+static_symlinks:
+  www/strict/link.txt: "{{tempdir}}/outside/secret.txt"
+  www/open/link.txt: "{{tempdir}}/outside/secret.txt"
+
+nginx_conf: |
+  worker_processes 1;
+  events { worker_connections 1024; }
+
+  http {
+      default_type text/plain;
+
+      server {
+          listen {{listener.http.addr}};
+          server_name sym.example.test;
+
+          location /strict/ {
+              root {{tempdir}}/www;
+              disable_symlinks on;
+          }
+
+          location /open/ {
+              root {{tempdir}}/www;
+              disable_symlinks off;
+          }
+      }
+  }
+
+cases:
+  - id: disable-symlinks-on-serves-regular-file
+    request:
+      method: GET
+      host: sym.example.test
+      raw_uri: /strict/hello.txt
+    expect:
+      status: 200
+      body_exact: "hello-strict"
+
+  - id: disable-symlinks-on-rejects-symlink-with-403
+    request:
+      method: GET
+      host: sym.example.test
+      raw_uri: /strict/link.txt
+    expect:
+      status: 403
+
+  - id: disable-symlinks-off-serves-regular-file
+    request:
+      method: GET
+      host: sym.example.test
+      raw_uri: /open/hello.txt
+    expect:
+      status: 200
+      body_exact: "hello-open"
+
+  - id: disable-symlinks-off-follows-symlink
+    request:
+      method: GET
+      host: sym.example.test
+      raw_uri: /open/link.txt
+    expect:
+      status: 200
+      body_exact: "outside-secret"

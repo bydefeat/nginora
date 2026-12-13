@@ -1,0 +1,104 @@
+# Declarative Nginx Behavioral Conformance Fixture
+# Category 8a: `limit_except` Method-Scoped Access Control (NGN-SEC-006)
+
+suite: limit-except-method-access-control
+description: >
+  Verifies exact Nginx `limit_except` semantics (`NGN-SEC-006`):
+  - `limit_except GET { deny all; }` permits `GET` and automatically exempts `HEAD`
+  - Non-exempt methods (`POST`, `DELETE`) are blocked with `403 Forbidden` before contacting upstream
+  - `limit_except GET { allow 127.0.0.1/32; deny all; }` applies nested CIDR ACLs to non-exempt methods.
+requirements:
+  - FR-030
+  - NGN-SEC-006
+diff_nginx: true
+
+upstreams:
+  le_up:
+    protocol: http1
+    mode: echo_json
+
+nginx_conf: |
+  worker_processes 1;
+  events { worker_connections 1024; }
+
+  http {
+      server {
+          listen {{listener.http.addr}};
+          server_name le.example.test;
+
+          # Only GET (and implicit HEAD) allowed; all other methods denied
+          location /read-only/ {
+              limit_except GET {
+                  deny all;
+              }
+              proxy_pass http://{{upstream.le_up.addr}};
+          }
+
+          # Non-GET methods permitted only from loopback 127.0.0.1/32
+          location /admin-write/ {
+              limit_except GET {
+                  allow 127.0.0.1/32;
+                  deny all;
+              }
+              proxy_pass http://{{upstream.le_up.addr}};
+          }
+      }
+  }
+
+cases:
+  - id: limit-except-allows-exempt-get
+    request:
+      method: GET
+      host: le.example.test
+      raw_uri: /read-only/doc
+    expect:
+      status: 200
+      upstream_received:
+        upstream: le_up
+        method: GET
+        raw_uri: /read-only/doc
+
+  - id: limit-except-implicitly-exempts-head-when-get-listed
+    request:
+      method: HEAD
+      host: le.example.test
+      raw_uri: /read-only/doc
+    expect:
+      status: 200
+      upstream_received:
+        upstream: le_up
+        method: HEAD
+        raw_uri: /read-only/doc
+
+  - id: limit-except-blocks-post-with-403-before-upstream
+    request:
+      method: POST
+      host: le.example.test
+      raw_uri: /read-only/doc
+      body: "mutate"
+    expect:
+      status: 403
+      upstream_not_called: true
+
+  - id: limit-except-blocks-delete-with-403-before-upstream
+    request:
+      method: DELETE
+      host: le.example.test
+      raw_uri: /read-only/doc
+    expect:
+      status: 403
+      upstream_not_called: true
+
+  - id: limit-except-nested-allow-permits-loopback-post
+    request:
+      method: POST
+      host: le.example.test
+      raw_uri: /admin-write/item
+      body: "ok"
+    expect:
+      status: 200
+      upstream_received:
+        upstream: le_up
+        method: POST
+        raw_uri: /admin-write/item
+        body_exact: "ok"

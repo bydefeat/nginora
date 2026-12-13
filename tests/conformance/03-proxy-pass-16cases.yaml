@@ -22,6 +22,10 @@ nginx_conf: |
   events { worker_connections 1024; }
 
   http {
+      # Allow loopback dynamic variable targets (`127.0.0.1`) in Cases 13–15;
+      # `nginx_oracle.rs` strips this Nginora-only directive before running `nginx`.
+      upstream_deny_cidrs off;
+
       server {
           listen {{listener.http.addr}};
           server_name proxy.example.test;

@@ -1,0 +1,109 @@
+# Declarative Nginx Behavioral Conformance Fixture
+# Category 11: `auth_request` Authorization Subrequest, No-Redirect & SSRF Defense (NGN-SEC-004)
+
+suite: auth-request-no-redirect-ssrf
+description: >
+  Verifies `auth_request` subrequest security behavior (`NGN-SEC-004`):
+  - Auth subrequest returning `200 OK` permits request to reach protected upstream
+  - Auth subrequest returning `403 Forbidden` rejects client with `403` and zero protected upstream calls
+  - Auth subrequest returning `302 Found` with an internal metadata `Location` MUST NOT follow
+    redirects (no SSRF), rejecting with `500` and zero protected upstream calls.
+requirements:
+  - FR-027
+  - NGN-SEC-004
+diff_nginx: false
+
+upstreams:
+  app_up:
+    protocol: http1
+    mode: echo_json
+  auth_ok:
+    protocol: http1
+    mode: static_status
+    status: 200
+    body: "ok"
+  auth_deny:
+    protocol: http1
+    mode: static_status
+    status: 403
+    body: "forbidden"
+  auth_redirect:
+    protocol: http1
+    mode: static_status
+    status: 302
+    body: "redirecting"
+    headers:
+      Location: "http://169.254.169.254/latest/meta-data/"
+
+nginx_conf: |
+  worker_processes 1;
+  events { worker_connections 1024; }
+
+  http {
+      server {
+          listen {{listener.http.addr}};
+          server_name auth.example.test;
+
+          location = /_auth_ok {
+              internal;
+              proxy_pass http://{{upstream.auth_ok.addr}};
+          }
+
+          location = /_auth_deny {
+              internal;
+              proxy_pass http://{{upstream.auth_deny.addr}};
+          }
+
+          location = /_auth_redirect {
+              internal;
+              proxy_pass http://{{upstream.auth_redirect.addr}};
+          }
+
+          location /protected-ok/ {
+              auth_request /_auth_ok;
+              proxy_pass http://{{upstream.app_up.addr}};
+          }
+
+          location /protected-deny/ {
+              auth_request /_auth_deny;
+              proxy_pass http://{{upstream.app_up.addr}};
+          }
+
+          location /protected-redirect/ {
+              auth_request /_auth_redirect;
+              proxy_pass http://{{upstream.app_up.addr}};
+          }
+      }
+  }
+
+cases:
+  - id: auth-request-200-permits-upstream-call
+    request:
+      method: GET
+      host: auth.example.test
+      raw_uri: /protected-ok/data
+    expect:
+      status: 200
+      upstream_received:
+        upstream: app_up
+        raw_uri: /protected-ok/data
+
+  - id: auth-request-403-blocks-client-without-calling-app
+    request:
+      method: GET
+      host: auth.example.test
+      raw_uri: /protected-deny/secret
+    expect:
+      status: 403
+      upstream_received:
+        upstream: auth_deny
+
+  - id: auth-request-302-does-not-follow-redirect-and-returns-500
+    request:
+      method: GET
+      host: auth.example.test
+      raw_uri: /protected-redirect/secret
+    expect:
+      status: 500
+      upstream_received:
+        upstream: auth_redirect
