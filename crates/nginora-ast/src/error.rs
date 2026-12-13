@@ -68,3 +68,42 @@ impl ParseError {
         }
     }
 }
+
+/// Errors returned by bounded AST formatting and traversal helpers.
+#[derive(Debug, Clone, PartialEq, Eq, Error, Diagnostic)]
+pub enum FormatError {
+    /// AST block nesting exceeded the maximum permitted depth (`MAX_BLOCK_DEPTH = 128`).
+    #[error(
+        "block nesting depth exceeds maximum of {max_depth} at line {}, col {}",
+        span.line,
+        span.col
+    )]
+    #[diagnostic(
+        code("NGN-E0006"),
+        help("reduce nested block depth to at most 128 levels")
+    )]
+    MaxDepthExceeded {
+        /// Maximum permitted block nesting depth.
+        max_depth: usize,
+        /// Source span of the block that exceeded the limit.
+        span: SourceSpan,
+    },
+}
+
+impl FormatError {
+    /// Returns the source span associated with this format error.
+    #[must_use]
+    pub const fn span(&self) -> SourceSpan {
+        match self {
+            Self::MaxDepthExceeded { span, .. } => *span,
+        }
+    }
+
+    /// Returns the stable Nginora diagnostic code for this format error.
+    #[must_use]
+    pub const fn code_str(&self) -> &'static str {
+        match self {
+            Self::MaxDepthExceeded { .. } => "NGN-E0006",
+        }
+    }
+}

@@ -21,8 +21,12 @@ pub use crate::ast::{
     ArgKind, ArgToken, Argument, Comment, ConfigFile, Directive, QuoteStyle, Statement, Trivia,
     TriviaKind,
 };
-pub use crate::error::ParseError;
-pub use crate::formatter::{ConfigFormatter, FormatOptions, format_config, format_str};
+pub use crate::error::{FormatError, ParseError};
+pub use crate::formatter::{
+    ConfigFormatter, FormatOptions, MAX_FORMAT_DEPTH, SECRET_DIRECTIVES, collect_secret_arg_spans,
+    format_config, format_config_redacted, format_str, is_secret_directive, is_secret_kv_key,
+    redact_url_userinfo, try_format_config, try_format_config_redacted,
+};
 pub use crate::lexer::{Lexer, Token, TokenKind};
 pub use crate::parser::{MAX_BLOCK_DEPTH, Parser, parse_str};
 pub use crate::span::{FileId, SourceSpan};
