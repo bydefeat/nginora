@@ -177,7 +177,8 @@ fn version_flags_render_expected_metadata() -> TestResult {
     let mut out = Vec::new();
     execute_version(&cli_short, &mut out)?;
     let short_str = String::from_utf8(out)?;
-    assert!(short_str.contains("nginora/0.1.0 (pingora/0.9.1)"));
+    let expected_ver = format!("nginora/{} (pingora/0.9.1)", env!("CARGO_PKG_VERSION"));
+    assert!(short_str.contains(&expected_ver));
 
     let cli_verbose = Cli::try_parse_iter(["nginora", "-V"])?;
     let mut v_out = Vec::new();

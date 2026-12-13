@@ -380,7 +380,8 @@ curl -fsSL https://nginora.com/install.sh | sh -s -- --no-systemd
 
 - **100% `#![forbid(unsafe_code)]` Rust Workspace**: 11 acyclic crates with zero-panic hot-path lints (`unwrap_used`, `expect_used`, `panic`, `indexing_slicing` denied).
 - **Drop-In Nginx `.conf` Shell**: 5-tier `server_name`, 5-tier hybrid `location` + `matchit` parameterized routes, all 16 `proxy_pass` URI rewrite rules, and `miette` caret diagnostics (`nginora -t --strict`, `nginora audit`).
-- **Dual-Tier Zero-Downtime Reload**: Sub-millisecond lock-free `ArcSwap` Tier-1 soft reloads (`0` dropped requests across rapid reloads, flat RSS) + Pingora `SCM_RIGHTS` FD-handoff Tier-2 binary upgrades (`nginora -s upgrade`).
+- **Dual-Tier Zero-Downtime Reload**: Sub-millisecond lock-free `ArcSwap` Tier-1 soft reloads (`0` dropped requests across rapid reloads, flat RSS) + Pingora `SCM_RIGHTS` FD-handoff Tier-2 binary upgrades (`nginora -s upgrade`, strictly ordered via `BootstrapService` -> `ReadyAwareListeningService` for standard non-`reuseport` listeners, with inode-safe Admin UDS handoff and upgrade bind retry).
+- **Wire-Level PROXY Protocol v1/v2 & Passive JA3/JA4**: Native HAProxy PROXY protocol v1 and v2 parsing on both HTTPS (`listen ... ssl proxy_protocol;`) and HTTP/UDS listeners (coexisting with `$ssl_ja3`, `$ssl_ja4`, `$ssl_ja3_string`, `$ssl_ja4_r`, and `real_ip_header proxy_protocol;`).
 - **Built-In Security & Automation**: Native OWASP CRS WAF, fixed-capacity GCRA rate limiting, HMAC JS/PoW challenge, strict post-`101` WebSocket gating (`CVE-2026-2833`), and built-in `instant-acme` automated TLS (HTTP-01, TLS-ALPN-01, Cloudflare/Route53 DNS-01).
 - **Verified Benchmarks & Conformance (`x86_64-unknown-linux-gnu`)**: `300/300` live E2E conformance pass, `73/73` differential parity vs `nginx`, `68,255 RPS` edge throughput (P99 `3.18ms`), `49,795 RPS` WAF mitigation (P99 `2.90ms`).
 

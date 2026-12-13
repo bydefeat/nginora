@@ -341,7 +341,10 @@ impl CompiledFastCgiConfig {
 
         let script_filename = join_doc_root(&meta.document_root, &split.script_name);
         push_default("GATEWAY_INTERFACE", "CGI/1.1".to_owned());
-        push_default("SERVER_SOFTWARE", "nginora/0.1.0".to_owned());
+        push_default(
+            "SERVER_SOFTWARE",
+            concat!("nginora/", env!("CARGO_PKG_VERSION")).to_owned(),
+        );
         push_default("REQUEST_METHOD", meta.method.clone());
         push_default("QUERY_STRING", meta.query_string.clone());
         push_default("SCRIPT_NAME", split.script_name.clone());

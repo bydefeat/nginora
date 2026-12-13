@@ -1,5 +1,5 @@
 Name:           nginora
-Version:        0.1.0
+Version:        0.1.1
 Release:        1%{?dist}
 Summary:        High-performance Pingora reverse proxy, API gateway, and WAF
 
@@ -106,5 +106,9 @@ fi
 %dir %attr(0750,nginora,adm) %{_localstatedir}/log/nginora
 
 %changelog
+* Mon Dec 14 2026 Nginora Maintainers <maintainers@nginora.io> - 0.1.1-1
+- Add passive JA3/JA4 TLS client fingerprinting ($ssl_ja3, $ssl_ja4, $ssl_ja3_string, $ssl_ja4_r)
+- Fix Tier-2 SCM_RIGHTS upgrade BootstrapService dependency race on non-reuseport listeners and harden admin UDS/metrics handoff
+
 * Sun Dec 13 2026 Nginora Maintainers <maintainers@nginora.io> - 0.1.0-1
 - Initial Nginora production RPM package with hardened systemd unit and Tier-2 upgrade support
