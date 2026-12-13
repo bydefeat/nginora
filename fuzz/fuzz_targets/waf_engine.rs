@@ -150,6 +150,7 @@ pub fn fuzz_input(data: &[u8]) {
     // 2. Exercise MIME/method pre-upstream body gate.
     let waf_cfg = WafConfig {
         mode: WafMode::Block,
+        mode_explicit: true,
         ruleset: WafRuleset::CrsCore,
         anomaly_threshold: 5,
         inspect_body_limit: SizeBytes(MAX_INPUT_BYTES as u64),
