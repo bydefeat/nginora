@@ -7,6 +7,7 @@ Cargo.lock.bak
 # Fuzzing & Benchmarks
 /fuzz/artifacts/
 /fuzz/corpus/
+/fuzz/target/
 /benches/results/
 
 # OS & Editor
