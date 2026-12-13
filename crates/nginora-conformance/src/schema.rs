@@ -32,6 +32,12 @@ pub struct ConformanceSuite {
     /// Pre-seeded ACME HTTP-01 `(token -> key_authorization)` entries for pre-routing tests.
     #[serde(default)]
     pub acme_http01_challenges: BTreeMap<String, String>,
+    /// Static files `(relative_path -> utf8_contents)` materialized under `{{tempdir}}` before startup.
+    #[serde(default)]
+    pub static_files: BTreeMap<String, String>,
+    /// Symbolic links `(relative_link_path -> target_path)` materialized under `{{tempdir}}` before startup.
+    #[serde(default)]
+    pub static_symlinks: BTreeMap<String, String>,
     /// Negative configuration compile test cases verifying exact `NGN-Exxxx` diagnostic codes.
     #[serde(default)]
     pub compile_error_cases: Vec<CompileErrorCase>,
@@ -100,6 +106,9 @@ pub struct MockUpstreamSpec {
     /// Optional artificial response latency in milliseconds (for timeout / drain tests).
     #[serde(default)]
     pub delay_ms: Option<u64>,
+    /// Optional custom response headers emitted on `static_status` / `echo_json` responses.
+    #[serde(default)]
+    pub headers: BTreeMap<String, String>,
 }
 
 /// Negative compile-time validation test case.

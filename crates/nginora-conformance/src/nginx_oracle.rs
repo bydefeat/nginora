@@ -88,7 +88,8 @@ impl PreparedNginxWorkspace {
         let conf_path = base.join("nginx.conf");
         let error_log_path = base.join("error.log");
         let pid_path = base.join("nginx.pid");
-        let quoted = quote_inline_regex_quantifiers_for_nginx(raw_conf);
+        let stripped = strip_nginora_only_directives_for_nginx(raw_conf);
+        let quoted = quote_inline_regex_quantifiers_for_nginx(&stripped);
         let adapted = inject_sandbox_http_temp_paths(&quoted, base);
         std::fs::write(&conf_path, adapted)?;
 
@@ -103,6 +104,25 @@ impl PreparedNginxWorkspace {
     fn global_directive_arg(&self) -> String {
         format!("daemon off; pid {};", self.pid_path.display())
     }
+}
+
+/// Strips Nginora-specific hardening directives (such as `upstream_deny_cidrs ...;`) that stock C
+/// `nginx` does not recognize so shared `diff_nginx: true` suites run cleanly on both binaries.
+fn strip_nginora_only_directives_for_nginx(conf: &str) -> String {
+    let mut out = String::with_capacity(conf.len());
+    for line in conf.lines() {
+        let trimmed = line.trim();
+        if !trimmed.starts_with('#')
+            && (trimmed.starts_with("upstream_deny_cidrs ")
+                || trimmed.starts_with("upstream_deny_cidrs\t"))
+            && trimmed.ends_with(';')
+        {
+            continue;
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
 }
 
 /// Wraps unquoted regex tokens containing inline `{m,n}` quantifier braces (supported natively
@@ -400,16 +420,20 @@ pub fn assert_differential_parity(
         && nginx_resp.body_text().contains("<center>nginx")
         && !nginora_resp.body_text().contains("<center>nginx");
 
-    let norm_nginora_hdrs = normalize_response_headers(
-        &nginora_resp.headers,
-        is_synthetic_non_2xx,
-        parsed_echo_pair.is_some(),
-    );
-    let norm_nginx_hdrs = normalize_response_headers(
-        &nginx_resp.headers,
-        is_synthetic_non_2xx,
-        parsed_echo_pair.is_some(),
-    );
+    let is_head_echo_json = parsed_echo_pair.is_none()
+        && nginora_resp.body.is_empty()
+        && nginx_resp.body.is_empty()
+        && !nginora_upstreams.is_empty()
+        && nginora_resp
+            .headers
+            .get("content-type")
+            .is_some_and(|ct| ct.eq_ignore_ascii_case("application/json"));
+    let strip_echo_cl = parsed_echo_pair.is_some() || is_head_echo_json;
+
+    let norm_nginora_hdrs =
+        normalize_response_headers(&nginora_resp.headers, is_synthetic_non_2xx, strip_echo_cl);
+    let norm_nginx_hdrs =
+        normalize_response_headers(&nginx_resp.headers, is_synthetic_non_2xx, strip_echo_cl);
 
     if norm_nginora_hdrs != norm_nginx_hdrs {
         return Err(ConformanceError::DifferentialMismatch {

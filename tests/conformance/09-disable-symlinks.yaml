@@ -1,27 +1,31 @@
 # Declarative Nginx Behavioral Conformance Fixture
-# Category 9: Static File `disable_symlinks` Containment Enforcement (NGN-SEC-003)
+# Category 9: Static File `disable_symlinks` & Root Containment Enforcement (NGN-SEC-003, NGN-SEC-035)
 
 suite: static-disable-symlinks
 description: >
-  Verifies `disable_symlinks on;` vs `disable_symlinks off;` for static file serving
-  (`NGN-SEC-003`):
+  Verifies `disable_symlinks on;` vs `disable_symlinks off;` and canonical root containment
+  for static file serving (`NGN-SEC-003`, `NGN-SEC-035`):
   - Regular files inside `root` succeed (`200 OK`) under both modes
-  - Symlinks escaping `root` (or any symlink component) are rejected with `403 Forbidden`
-    when `disable_symlinks on;` is configured
-  - Symlinks are permitted when `disable_symlinks off;` is explicitly configured.
+  - In-root symlinks are rejected with `403 Forbidden` when `disable_symlinks on;`
+  - In-root symlinks are followed (`200 OK`) when `disable_symlinks off;`
+  - Symlinks escaping `root` are unconditionally rejected with `403 Forbidden` in Nginora
+    even when `disable_symlinks off;` (`NGN-SEC-035`).
 requirements:
   - FR-024
   - NGN-SEC-003
+  - NGN-SEC-035
 diff_nginx: true
 
 static_files:
   www/strict/hello.txt: "hello-strict"
   www/open/hello.txt: "hello-open"
+  www/shared/target.txt: "shared-inside-root"
   outside/secret.txt: "outside-secret"
 
 static_symlinks:
-  www/strict/link.txt: "{{tempdir}}/outside/secret.txt"
-  www/open/link.txt: "{{tempdir}}/outside/secret.txt"
+  www/strict/link.txt: "{{tempdir}}/www/shared/target.txt"
+  www/open/link.txt: "{{tempdir}}/www/shared/target.txt"
+  www/open/escape.txt: "{{tempdir}}/outside/secret.txt"
 
 nginx_conf: |
   worker_processes 1;
@@ -73,11 +77,21 @@ cases:
       status: 200
       body_exact: "hello-open"
 
-  - id: disable-symlinks-off-follows-symlink
+  - id: disable-symlinks-off-follows-in-root-symlink
     request:
       method: GET
       host: sym.example.test
       raw_uri: /open/link.txt
     expect:
       status: 200
-      body_exact: "outside-secret"
+      body_exact: "shared-inside-root"
+
+  - id: disable-symlinks-off-blocks-root-escape
+    diff_nginx: false
+    allow_nginx_divergence: "NGN-SEC-035: Nginora enforces canonical root containment even when disable_symlinks is off."
+    request:
+      method: GET
+      host: sym.example.test
+      raw_uri: /open/escape.txt
+    expect:
+      status: 403

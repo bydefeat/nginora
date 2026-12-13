@@ -93,7 +93,7 @@ impl RunningMockUpstream {
                         tokio::spawn(async move {
                             match conn_spec.protocol {
                                 UpstreamProtocol::Fastcgi => {
-                                    let _ = serve_fastcgi_conn(stream, conn_name, conn_spec, conn_log).await;
+                                    let _ = serve_fastcgi_conn(stream, conn_name, conn_spec, conn_log, conn_cnt).await;
                                 }
                                 UpstreamProtocol::Websocket
                                 | UpstreamProtocol::Http1
@@ -351,7 +351,7 @@ async fn serve_http1_conn(
                 .is_some_and(|c| c.eq_ignore_ascii_case("close"));
         let conn_hdr = if want_close { "close" } else { "keep-alive" };
 
-        let (status_code, content_type, resp_body) = match spec.mode {
+        let (status_code, default_ct, resp_body) = match spec.mode {
             UpstreamMode::StaticStatus => {
                 let code = spec.status.unwrap_or(200);
                 let text = spec.body.clone().unwrap_or_default();
@@ -364,11 +364,30 @@ async fn serve_http1_conn(
             }
         };
 
+        let custom_ct = spec
+            .headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+            .map(|(_, v)| v.as_str());
+        let content_type = custom_ct.unwrap_or(default_ct);
+
         let reason = http_reason_phrase(status_code);
-        let resp_head = format!(
-            "HTTP/1.1 {status_code} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: {conn_hdr}\r\n\r\n",
+        let mut resp_head = format!(
+            "HTTP/1.1 {status_code} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: {conn_hdr}\r\n",
             resp_body.len()
         );
+        for (hk, hv) in &spec.headers {
+            if !hk.eq_ignore_ascii_case("content-type")
+                && !hk.eq_ignore_ascii_case("content-length")
+                && !hk.eq_ignore_ascii_case("connection")
+            {
+                resp_head.push_str(hk);
+                resp_head.push_str(": ");
+                resp_head.push_str(hv);
+                resp_head.push_str("\r\n");
+            }
+        }
+        resp_head.push_str("\r\n");
         stream.write_all(resp_head.as_bytes()).await?;
         stream.write_all(&resp_body).await?;
         stream.flush().await?;
@@ -454,6 +473,7 @@ async fn serve_fastcgi_conn(
     upstream_name: String,
     spec: MockUpstreamSpec,
     captured: Arc<Mutex<Vec<EchoPayload>>>,
+    counters: Arc<MockUpstreamCounters>,
 ) -> Result<(), ConformanceError> {
     const FCGI_VERSION_1: u8 = 1;
     const FCGI_BEGIN_REQUEST: u8 = 1;
@@ -510,6 +530,7 @@ async fn serve_fastcgi_conn(
                     stdin_buf.extend_from_slice(&content);
                 } else {
                     // End of FCGI_STDIN -> execute mock responder!
+                    counters.requests_in.fetch_add(1, Ordering::Relaxed);
                     if let Some(delay) = spec.delay_ms {
                         if delay > 0 {
                             tokio::time::sleep(Duration::from_millis(delay)).await;
@@ -567,6 +588,7 @@ async fn serve_fastcgi_conn(
                     )
                     .await?;
                     stream.flush().await?;
+                    counters.responses_out.fetch_add(1, Ordering::Relaxed);
 
                     if !keep_conn {
                         return Ok(());

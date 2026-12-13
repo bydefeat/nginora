@@ -107,7 +107,16 @@ async fn send_raw_http1_inner(
         .headers
         .keys()
         .any(|k| k.eq_ignore_ascii_case("content-length"));
+    let is_chunked_req = req.headers.iter().any(|(k, v)| {
+        k.eq_ignore_ascii_case("transfer-encoding") && v.to_ascii_lowercase().contains("chunked")
+    });
+    let has_transfer_encoding = req
+        .headers
+        .keys()
+        .any(|k| k.eq_ignore_ascii_case("transfer-encoding"));
+
     if !has_content_length
+        && !has_transfer_encoding
         && (!body_bytes.is_empty() || req.method == "POST" || req.method == "PUT")
     {
         wire.extend_from_slice(format!("Content-Length: {}\r\n", body_bytes.len()).as_bytes());
@@ -120,7 +129,11 @@ async fn send_raw_http1_inner(
         wire.extend_from_slice(b"\r\n");
     }
     wire.extend_from_slice(b"\r\n");
-    wire.extend_from_slice(body_bytes);
+    if is_chunked_req {
+        append_chunked_request_body(&mut wire, body_bytes);
+    } else {
+        wire.extend_from_slice(body_bytes);
+    }
 
     stream.write_all(&wire).await?;
     stream.flush().await?;
@@ -324,4 +337,33 @@ pub(crate) fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack
         .windows(needle.len())
         .position(|window| window == needle)
+}
+
+/// Encodes `body_bytes` into HTTP/1.1 chunked transfer-encoding frames (preserving pre-framed
+/// chunk streams that already terminate with `0\r\n\r\n`, and splitting larger payloads into two
+/// chunks so multi-chunk streaming inspection is exercised on the wire).
+fn append_chunked_request_body(wire: &mut Vec<u8>, body_bytes: &[u8]) {
+    if body_bytes.ends_with(b"0\r\n\r\n") {
+        wire.extend_from_slice(body_bytes);
+        return;
+    }
+    if body_bytes.is_empty() {
+        wire.extend_from_slice(b"0\r\n\r\n");
+        return;
+    }
+    if body_bytes.len() > 8 {
+        let mid = body_bytes.len() / 2;
+        if let (Some(first), Some(second)) = (body_bytes.get(..mid), body_bytes.get(mid..)) {
+            wire.extend_from_slice(format!("{:x}\r\n", first.len()).as_bytes());
+            wire.extend_from_slice(first);
+            wire.extend_from_slice(b"\r\n");
+            wire.extend_from_slice(format!("{:x}\r\n", second.len()).as_bytes());
+            wire.extend_from_slice(second);
+            wire.extend_from_slice(b"\r\n0\r\n\r\n");
+            return;
+        }
+    }
+    wire.extend_from_slice(format!("{:x}\r\n", body_bytes.len()).as_bytes());
+    wire.extend_from_slice(body_bytes);
+    wire.extend_from_slice(b"\r\n0\r\n\r\n");
 }

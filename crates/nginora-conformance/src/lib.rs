@@ -36,8 +36,9 @@ pub use nginx_oracle::{
 };
 pub use runner::{
     DEFAULT_REQUEST_TIMEOUT, RunningNginoraProcess, SuiteRunReport, ensure_nginora_binary,
-    locate_nginora_binary, render_conf_template, run_conformance_suite,
-    run_suite_against_nginx_only, verify_case_expectations, verify_compile_error_cases,
+    is_binary_fresh, locate_nginora_binary, materialize_suite_filesystem, render_conf_template,
+    run_conformance_suite, run_suite_against_nginx_only, verify_case_expectations,
+    verify_compile_error_cases,
 };
 pub use schema::{
     CaseExpectation, CaseRequest, CompileErrorCase, ConformanceCase, ConformanceSuite,
@@ -96,9 +97,7 @@ mod tests {
             MockUpstreamSpec {
                 protocol: UpstreamProtocol::Http1,
                 mode: UpstreamMode::EchoJson,
-                status: None,
-                body: None,
-                delay_ms: None,
+                ..MockUpstreamSpec::default()
             },
         )
         .await?;
@@ -155,9 +154,7 @@ mod tests {
             MockUpstreamSpec {
                 protocol: UpstreamProtocol::Fastcgi,
                 mode: UpstreamMode::EchoFastcgi,
-                status: None,
-                body: None,
-                delay_ms: None,
+                ..MockUpstreamSpec::default()
             },
         )
         .await?;
@@ -256,10 +253,12 @@ mod tests {
 
         let ngn_bin = ensure_nginora_binary()?;
 
+        let mut totals = SuiteRunReport::default();
         let mut failures = Vec::new();
         for (path, suite) in &suites {
-            if let Err(err) = run_conformance_suite(suite, &ngn_bin, &allowlist).await {
-                failures.push(format!("{}: {err}", path.display()));
+            match run_conformance_suite(suite, &ngn_bin, &allowlist).await {
+                Ok(rep) => totals.merge(&rep),
+                Err(err) => failures.push(format!("{}: {err}", path.display())),
             }
         }
 
@@ -270,6 +269,13 @@ mod tests {
             });
         }
 
+        println!(
+            "[nginora-conformance] suites={} compile_cases={} runtime_cases={} differential_cases={}",
+            totals.suites_run,
+            totals.compile_cases_passed,
+            totals.runtime_cases_passed,
+            totals.differential_cases_passed,
+        );
         Ok(())
     }
 }

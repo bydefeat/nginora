@@ -232,6 +232,7 @@ async fn tier1_sighup_reload_zero_dropped_connections() -> Result<(), Conformanc
             status: Some(200),
             body: Some("backend-v1".to_owned()),
             delay_ms: None,
+            ..MockUpstreamSpec::default()
         },
     )
     .await?;
@@ -244,6 +245,7 @@ async fn tier1_sighup_reload_zero_dropped_connections() -> Result<(), Conformanc
             status: Some(200),
             body: Some("backend-v2".to_owned()),
             delay_ms: None,
+            ..MockUpstreamSpec::default()
         },
     )
     .await?;
@@ -256,6 +258,7 @@ async fn tier1_sighup_reload_zero_dropped_connections() -> Result<(), Conformanc
             status: Some(200),
             body: Some("slow-ok".to_owned()),
             delay_ms: Some(60),
+            ..MockUpstreamSpec::default()
         },
     )
     .await?;
@@ -268,6 +271,7 @@ async fn tier1_sighup_reload_zero_dropped_connections() -> Result<(), Conformanc
             status: None,
             body: None,
             delay_ms: None,
+            ..MockUpstreamSpec::default()
         },
     )
     .await?;
@@ -280,6 +284,7 @@ async fn tier1_sighup_reload_zero_dropped_connections() -> Result<(), Conformanc
             status: None,
             body: None,
             delay_ms: None,
+            ..MockUpstreamSpec::default()
         },
     )
     .await?;
@@ -683,6 +688,7 @@ async fn tier2_listener_upgrade_zero_dropped_connections() -> Result<(), Conform
             status: Some(200),
             body: Some("fast-ok".to_owned()),
             delay_ms: None,
+            ..MockUpstreamSpec::default()
         },
     )
     .await?;
@@ -695,6 +701,7 @@ async fn tier2_listener_upgrade_zero_dropped_connections() -> Result<(), Conform
             status: Some(200),
             body: Some("slow-drained-ok".to_owned()),
             delay_ms: Some(220),
+            ..MockUpstreamSpec::default()
         },
     )
     .await?;
@@ -702,6 +709,11 @@ async fn tier2_listener_upgrade_zero_dropped_connections() -> Result<(), Conform
     let addr_1 = allocate_ephemeral_loopback_addr()?;
     let addr_2 = allocate_ephemeral_loopback_addr()?;
     let sock_dir = tempfile::TempDir::new()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(sock_dir.path(), std::fs::Permissions::from_mode(0o700))?;
+    }
     let upgrade_sock = sock_dir.path().join("upgrade.sock");
 
     let conf_v1 = build_tier2_conf(addr_1, None, up_fast.addr, up_slow.addr, &upgrade_sock);

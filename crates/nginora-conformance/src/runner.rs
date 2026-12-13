@@ -2,9 +2,12 @@
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::time::{Duration, Instant};
+use std::sync::Mutex;
+use std::time::{Duration, Instant, SystemTime};
 
 use tempfile::TempDir;
 use tokio::net::TcpStream;
@@ -60,11 +63,49 @@ pub fn render_conf_template(
     tempdir: &Path,
     upstreams: &MockUpstreamCluster,
 ) -> String {
+    let canon = std::fs::canonicalize(tempdir).unwrap_or_else(|_| tempdir.to_path_buf());
     let mut conf = upstreams.substitute_placeholders(raw_conf.to_owned());
     conf = conf.replace("{{listener.http.addr}}", &listen_addr.to_string());
     conf = conf.replace("{{listener.http.port}}", &listen_addr.port().to_string());
-    conf = conf.replace("{{tempdir}}", &tempdir.display().to_string());
+    conf = conf.replace("{{tempdir}}", &canon.display().to_string());
     conf
+}
+
+/// Materializes `suite.static_files` and `suite.static_symlinks` inside `base_dir` (`{{tempdir}}`)
+/// with strict `0700` directory permissions before starting Nginora or the `nginx` oracle.
+///
+/// # Errors
+///
+/// Returns [`ConformanceError::Io`] if directory creation, file writing, or symlink creation fails.
+pub fn materialize_suite_filesystem(
+    suite: &ConformanceSuite,
+    base_dir: &Path,
+) -> Result<(), ConformanceError> {
+    #[cfg(unix)]
+    std::fs::set_permissions(base_dir, std::fs::Permissions::from_mode(0o700))?;
+    let canon_base = std::fs::canonicalize(base_dir).unwrap_or_else(|_| base_dir.to_path_buf());
+
+    for (rel_path, contents) in &suite.static_files {
+        let clean_rel = rel_path.trim_start_matches('/');
+        let full_path = canon_base.join(clean_rel);
+        if let Some(parent) = full_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(&full_path, contents.as_bytes())?;
+    }
+
+    #[cfg(unix)]
+    for (rel_link, raw_target) in &suite.static_symlinks {
+        let clean_rel = rel_link.trim_start_matches('/');
+        let link_path = canon_base.join(clean_rel);
+        if let Some(parent) = link_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let resolved_target = raw_target.replace("{{tempdir}}", &canon_base.display().to_string());
+        std::os::unix::fs::symlink(&resolved_target, &link_path)?;
+    }
+
+    Ok(())
 }
 
 /// Verifies a single [`ConformanceCase`]'s expectations against `resp` and `captured_upstreams`.
@@ -357,9 +398,15 @@ pub fn verify_compile_error_cases(
     suite_name: &str,
     cases: &[CompileErrorCase],
 ) -> Result<usize, ConformanceError> {
+    let compile_temp = TempDir::new()?;
+    #[cfg(unix)]
+    std::fs::set_permissions(compile_temp.path(), std::fs::Permissions::from_mode(0o700))?;
+    let temp_str = compile_temp.path().display().to_string();
+
     let mut verified = 0_usize;
     for case in cases {
-        match nginora_config::compile_from_str(&case.nginx_conf) {
+        let rendered_case_conf = case.nginx_conf.replace("{{tempdir}}", &temp_str);
+        match nginora_config::compile_from_str(&rendered_case_conf) {
             Ok(output) => {
                 let has_code = output
                     .diagnostics
@@ -390,7 +437,7 @@ pub fn verify_compile_error_cases(
         }
 
         if case.diff_nginx_also_fails && is_diff_nginx_enabled() {
-            let ngx_out = run_nginx_config_test(&case.nginx_conf)?;
+            let ngx_out = run_nginx_config_test(&rendered_case_conf)?;
             if ngx_out.success {
                 return Err(ConformanceError::DifferentialMismatch {
                     suite: suite_name.to_owned(),
@@ -426,6 +473,7 @@ pub async fn run_suite_against_nginx_only(
 
     let upstreams = MockUpstreamCluster::start(&suite.upstreams).await?;
     let tempdir = TempDir::new()?;
+    materialize_suite_filesystem(suite, tempdir.path())?;
     let nginx_addr = allocate_ephemeral_loopback_addr()?;
     let rendered = render_conf_template(&suite.nginx_conf, nginx_addr, tempdir.path(), &upstreams);
 
@@ -473,23 +521,112 @@ pub fn locate_nginora_binary() -> Option<PathBuf> {
     None
 }
 
-/// Ensures the `nginora` CLI binary is available, linking `nginora-cli` offline into the current
-/// Cargo target directory if `cargo test` was invoked for an individual package/test target before
-/// `cargo build --bin nginora`.
+/// Returns `true` iff `bin_path` exists and its modification timestamp is at least as recent as
+/// every workspace `Cargo.toml`, `Cargo.lock`, and `.rs` source file under `workspace_root/crates`
+/// (`NGN-SEC-074` stale-binary protection).
+#[must_use]
+pub fn is_binary_fresh(bin_path: &Path, workspace_root: &Path) -> bool {
+    let Ok(bin_meta) = std::fs::metadata(bin_path) else {
+        return false;
+    };
+    if !bin_meta.is_file() {
+        return false;
+    }
+    let Ok(bin_mtime) = bin_meta.modified() else {
+        return false;
+    };
+
+    let Some(newest_src) = newest_workspace_source_mtime(workspace_root) else {
+        return false;
+    };
+    bin_mtime >= newest_src
+}
+
+fn newest_workspace_source_mtime(workspace_root: &Path) -> Option<SystemTime> {
+    let mut newest: Option<SystemTime> = None;
+    for root_file in ["Cargo.toml", "Cargo.lock"] {
+        let p = workspace_root.join(root_file);
+        if let Ok(meta) = std::fs::metadata(&p)
+            && let Ok(mtime) = meta.modified()
+        {
+            newest = Some(newest.map_or(mtime, |cur| cur.max(mtime)));
+        }
+    }
+
+    let crates_dir = workspace_root.join("crates");
+    let mut stack = vec![crates_dir];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry_res in entries {
+            let Ok(entry) = entry_res else {
+                continue;
+            };
+            let path = entry.path();
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_dir() {
+                let name = entry.file_name();
+                if name != "target" && name != ".git" {
+                    stack.push(path);
+                }
+            } else if ft.is_file() {
+                let is_tracked_src = path.file_name().is_some_and(|n| n == "Cargo.toml")
+                    || path.extension().is_some_and(|ext| ext == "rs");
+                if is_tracked_src
+                    && let Ok(meta) = entry.metadata()
+                    && let Ok(mtime) = meta.modified()
+                {
+                    newest = Some(newest.map_or(mtime, |cur| cur.max(mtime)));
+                }
+            }
+        }
+    }
+    newest
+}
+
+/// Ensures the `nginora` CLI binary is available and up-to-date against all workspace crate
+/// sources (`NGN-SEC-074`), rebuilding `nginora-cli` offline into the active Cargo target
+/// directory whenever `nginora` is missing or older than any workspace `.rs`/`Cargo.toml` file.
 ///
 /// # Errors
 ///
 /// Returns [`ConformanceError::Process`] if `nginora` is neither pre-built nor buildable offline.
 pub fn ensure_nginora_binary() -> Result<PathBuf, ConformanceError> {
-    if let Some(found) = locate_nginora_binary() {
+    static VERIFIED_BIN: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+    if let Ok(explicit) = std::env::var("NGINORA_BIN") {
+        let path = PathBuf::from(explicit.trim());
+        if path.is_file() {
+            return Ok(path);
+        }
+    }
+
+    let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .unwrap_or_else(|| Path::new("."));
+
+    let mut guard = VERIFIED_BIN
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+    if let Some(ref cached) = *guard
+        && is_binary_fresh(cached, workspace_root)
+    {
+        return Ok(cached.clone());
+    }
+
+    if let Some(found) = locate_nginora_binary()
+        && is_binary_fresh(&found, workspace_root)
+    {
+        *guard = Some(found.clone());
         return Ok(found);
     }
 
-    let workspace_manifest = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(Path::parent)
-        .unwrap_or_else(|| Path::new("."))
-        .join("Cargo.toml");
+    let workspace_manifest = workspace_root.join("Cargo.toml");
 
     // Current test binary lives at `<target_dir>/<profile>/deps/<test_bin>`
     let maybe_target_dir = std::env::current_exe().ok().and_then(|exe| {
@@ -527,11 +664,13 @@ pub fn ensure_nginora_binary() -> Result<PathBuf, ConformanceError> {
         )));
     }
 
-    locate_nginora_binary().ok_or_else(|| {
+    let built = locate_nginora_binary().ok_or_else(|| {
         ConformanceError::Process(
             "built `nginora` binary, but could not locate it in target directory".to_owned(),
         )
-    })
+    })?;
+    *guard = Some(built.clone());
+    Ok(built)
 }
 
 /// Live `nginora` child process managed via RAII (`Drop` terminates and reaps the child).
@@ -562,6 +701,8 @@ impl RunningNginoraProcess {
         acme_http01_challenges: &BTreeMap<String, String>,
     ) -> Result<Self, ConformanceError> {
         let tempdir = TempDir::new()?;
+        #[cfg(unix)]
+        std::fs::set_permissions(tempdir.path(), std::fs::Permissions::from_mode(0o700))?;
         let conf_path = tempdir.path().join("nginora.conf");
         let pid_path = tempdir.path().join("nginora.pid");
         let acme_seed_path = tempdir.path().join("acme-http01-seed.json");
@@ -690,9 +831,10 @@ pub async fn run_conformance_suite(
     }
 
     let upstreams = MockUpstreamCluster::start(&suite.upstreams).await?;
-    let ngn_temp = TempDir::new()?;
+    let suite_temp = TempDir::new()?;
+    materialize_suite_filesystem(suite, suite_temp.path())?;
     let ngn_addr = allocate_ephemeral_loopback_addr()?;
-    let ngn_conf = render_conf_template(&suite.nginx_conf, ngn_addr, ngn_temp.path(), &upstreams);
+    let ngn_conf = render_conf_template(&suite.nginx_conf, ngn_addr, suite_temp.path(), &upstreams);
 
     let ngn_proc = RunningNginoraProcess::start(
         nginora_bin,
@@ -707,14 +849,10 @@ pub async fn run_conformance_suite(
         suite.diff_nginx && suite.allow_nginx_divergence.is_none() && is_diff_nginx_enabled();
 
     let maybe_nginx = if suite_wants_diff {
-        let ngx_temp = TempDir::new()?;
         let ngx_addr = allocate_ephemeral_loopback_addr()?;
         let ngx_conf =
-            render_conf_template(&suite.nginx_conf, ngx_addr, ngx_temp.path(), &upstreams);
-        Some((
-            ngx_temp,
-            RunningNginxOracle::start(&suite.suite, &ngx_conf, ngx_addr).await?,
-        ))
+            render_conf_template(&suite.nginx_conf, ngx_addr, suite_temp.path(), &upstreams);
+        Some(RunningNginxOracle::start(&suite.suite, &ngx_conf, ngx_addr).await?)
     } else {
         None
     };
@@ -743,7 +881,7 @@ pub async fn run_conformance_suite(
             case.diff_nginx.unwrap_or(true) && case.allow_nginx_divergence.is_none();
 
         if case_wants_diff {
-            if let Some((_, ngx_oracle)) = &maybe_nginx {
+            if let Some(ngx_oracle) = &maybe_nginx {
                 let ngx_resp =
                     send_raw_http1(ngx_oracle.listen_addr, &req, DEFAULT_REQUEST_TIMEOUT).await?;
                 let ngx_calls = upstreams.drain_all_captured().await;
@@ -764,6 +902,7 @@ pub async fn run_conformance_suite(
 
     drop(maybe_nginx);
     drop(ngn_proc);
+    drop(suite_temp);
     upstreams.shutdown().await;
     Ok(report)
 }
