@@ -209,55 +209,58 @@ All variables are resolved via a zero-allocation `VarId` enum compiled at config
 
 ## 6. Nginx Directive Compatibility Matrix
 
+> For the detailed code-verified `v0.1.0` audit (including all 32 `NGN-*` codes, 17 Prometheus metrics, and 25+ Admin API endpoints), see [COMPATIBILITY_REPORT.md](COMPATIBILITY_REPORT.md).
+
 - **Tier 1 (Full Parity)**: Parsed, validated, compiled, and verified by conformance + differential tests against `nginx:stable`.
 - **Tier 2 (Extended)**: Full Nginx behavior PLUS Nginora enhancements (backward compatible).
-- **Tier 3 (Compat No-Op)**: Accepted cleanly without breaking drop-in `nginx.conf` files; emits info diagnostic explaining Pingora handles it automatically.
+- **Tier 3 (Compat No-Op)**: Accepted cleanly without breaking drop-in `nginx.conf` files; emits info diagnostic (`NGN-I0301`) explaining Pingora handles it automatically.
 - **Unsupported**: Rejected cleanly with `NGN-E0199` + exact migration hint.
+- **`0.1.0` Status Badges**: `Supported` (implemented & tested), `Partial` (core implemented; listed sub-directives currently Tier-3 compat no-ops), `Compat No-Op` (`NGN-I0301`), `Unsupported` (`NGN-E0199`).
 
-| Context | Directive | Tier | Notes / Nginora Behavior |
-| :--- | :--- | :-: | :--- |
-| `main` | `worker_processes` | Tier 1 | Integer or `auto` → sets Pingora `threads` |
-| `main` | `user` | Tier 1 | Drops privileges after binding ports |
-| `main` | `pid` | Tier 1 | PID file path (default `/run/nginora/nginora.pid`) |
-| `main` | `error_log` | Tier 1 | File, `stderr`, syslog + level (`debug`..`emerg`) |
-| `main` | `include` | Tier 1 | Glob expansion, sorted, cycle-checked |
-| `main` | `daemon` | Tier 1 | `on` / `off` (default `off`; `daemon on;` executes strictly pre-runtime via Pingora `ServerConf::daemon` before Tokio initializes to guarantee POSIX fork-safety) |
-| `main` | `worker_rlimit_nofile`, `pcre_jit`, `timer_resolution` | Tier 3 | Accepted; Tokio/Rust runtime manages automatically |
-| `main` | `load_module` | Unsupported | `NGN-E0199`: C `.so` modules unsupported; use native Nginora modules |
-| `events` | `worker_connections` | Tier 1 | Maps to per-listener max concurrent connections budget |
-| `events` | `use`, `multi_accept`, `accept_mutex` | Tier 3 | Accepted; Tokio epoll/kqueue handles natively |
-| `http` | `default_type`, `types {}`, `charset` | Tier 1 | MIME table (plus embedded distro `mime.types` fallback) & response charset |
-| `http` | `log_format`, `access_log` | Tier 2 | Classic Nginx templates + `format=json` native structured logging |
-| `http` | `keepalive_timeout`, `keepalive_requests` | Tier 1 | Downstream HTTP keepalive control |
-| `http` | `client_max_body_size`, `client_header_timeout`, `client_body_timeout`, `large_client_header_buffers`, `client_header_buffer_size`, `client_body_buffer_size` | Tier 1 | Enforced strictly in Data Plane |
-| `http` | `gzip`, `gzip_types`, `gzip_min_length`, `gzip_comp_level`, `gzip_vary`, `gzip_proxied`, `gzip_http_version`, `gzip_buffers`, `gzip_disable`, `brotli`, `zstd` | Tier 2 | Streaming Gzip, Brotli, and Zstd content negotiation |
-| `http` | `merge_slashes`, `http2_max_concurrent_streams`, `absolute_redirect`, `port_in_redirect`, `server_name_in_redirect` | Tier 1 | Path slash collapsing, HTTP/2 stream cap, and redirect URL controls |
-| `http` | `map`, `geo`, `split_clients` | Tier 1 | Exact, wildcard, regex, CIDR, and MurmurHash3 percentage lookup tables |
-| `http` | `limit_req_zone`, `limit_req`, `limit_req_status`, `limit_req_dry_run` | Tier 2 | Shared cross-thread exact sharded GCRA + optional Redis backend |
-| `http` | `limit_conn_zone`, `limit_conn`, `limit_conn_status` | Tier 1 | Atomic cross-thread connection counters |
-| `http` | `resolver`, `resolver_timeout` | Tier 2 | Automatically powers dynamic TTL-aware upstream DNS! |
-| `http` | `set_real_ip_from`, `real_ip_header`, `real_ip_recursive` | Tier 1 | Trusted proxy CIDR real-IP extraction |
-| `http` | `proxy_cache_path`, `proxy_cache`, `proxy_cache_key`, `proxy_cache_valid`, `proxy_cache_lock`, `proxy_cache_use_stale`, `proxy_cache_bypass`, `proxy_no_cache` | Tier 2 | Backed by `pingora-cache` + `TinyUFO` |
-| `http` | `ssl_session_cache`, `ssl_session_timeout`, `ssl_session_tickets` | Tier 1 | TLS session resumption controls (shared across threads in Pingora) |
-| `http` | `sendfile`, `tcp_nopush`, `tcp_nodelay`, `types_hash_max_size`, `types_hash_bucket_size`, `server_names_hash_bucket_size`, `server_names_hash_max_size`, `variables_hash_max_size`, `variables_hash_bucket_size`, `proxy_buffers`, `proxy_buffer_size`, `proxy_busy_buffers_size`, `proxy_temp_file_write_size`, `proxy_max_temp_file_size`, `open_file_cache`, `open_file_cache_valid`, `open_file_cache_min_uses`, `open_file_cache_errors`, `reset_timedout_connection`, `keepalive_disable`, `msie_padding`, `lingering_close`, `lingering_time`, `lingering_timeout`, `aio`, `directio`, `output_buffers`, `postpone_output` | Tier 3 | Stock Ubuntu/Debian/Alpine `/etc/nginx/nginx.conf` tuning directives accepted cleanly as Pingora-managed no-ops (`NGN-I0301`) so distro configs pass `-t` with zero edits |
-| `upstream` | `server` (`weight`, `max_fails`, `fail_timeout`, `max_conns`, `backup`, `down`, `slow_start`, `resolve`) | Tier 2 | Dynamic DNS enabled automatically when `dns_resolver` is set |
-| `upstream` | `least_conn`, `ip_hash`, `hash ... [consistent]`, `random [two [least_conn]]` | Tier 1 | Implemented over `pingora-load-balancing` & `pingora-ketama` |
-| `upstream` | `keepalive`, `keepalive_timeout`, `keepalive_requests` | Tier 1 | Shared across ALL worker threads |
-| `server` | `listen` (`ssl`, `http2`, `default_server`, `proxy_protocol`, `reuseport`, `backlog`) | Tier 1 | Full IPv4/IPv6/UDS support |
-| `server` | `server_name` | Tier 1 | Full 5-tier precedence |
-| `server` | `http2 on\|off` | Tier 1 | Modern Nginx 1.25+ syntax AND legacy `listen ... http2` both supported |
-| `server` | `ssl_certificate`, `ssl_certificate_key`, `ssl_protocols`, `ssl_ciphers`, `ssl_prefer_server_ciphers`, `ssl_client_certificate`, `ssl_verify_client`, `ssl_verify_depth`, `ssl_stapling`, `ssl_reject_handshake` | Tier 1 | Dynamic SNI via `ArcSwap<CertStore>` |
-| `server` / `location` | `location` (`=`, `^~`, `~`, `~*`, prefix, `@named`, nested) | Tier 2 | Exact 5-tier precedence + opt-in `~matchit` parameterized routes |
-| `server` / `location` | `proxy_pass`, `proxy_http_version`, `proxy_set_header`, `proxy_hide_header`, `proxy_pass_header`, `proxy_redirect`, `proxy_buffering`, `proxy_intercept_errors`, `proxy_ignore_client_abort`, `proxy_pass_request_body`, `proxy_pass_request_headers`, `proxy_connect_timeout`, `proxy_read_timeout`, `proxy_send_timeout`, `proxy_next_upstream`, `proxy_next_upstream_tries`, `proxy_next_upstream_timeout` | Tier 2 | `proxy_http_version 2;` adds native upstream HTTP/2; full static & variable `proxy_pass` parity |
-| `server` / `location` | `proxy_ssl_verify`, `proxy_ssl_trusted_certificate`, `proxy_ssl_server_name`, `proxy_ssl_name`, `proxy_ssl_certificate`, `proxy_ssl_certificate_key` | Tier 1 | Upstream TLS & mTLS |
-| `server` / `location` | `grpc_pass`, `grpc_set_header`, `grpc_read_timeout`, `grpc_send_timeout` | Tier 1 | Native HTTP/2 gRPC with trailers |
-| `server` / `location` | `fastcgi_pass`, `fastcgi_param`, `fastcgi_index`, `fastcgi_split_path_info`, `fastcgi_read_timeout`, `fastcgi_send_timeout`, `fastcgi_keep_conn` | Tier 2 | Pure-Rust `nginora-fastcgi` over TCP/UDS with shared cross-thread keepalive pool (PHP-FPM / WordPress / Laravel drop-in) |
-| `server` / `location` | `auth_request`, `auth_request_set`, `mirror`, `mirror_request_body` | Tier 1 | Async auth subrequests (shared pool) & non-blocking fire-and-forget traffic shadowing |
-| `server` / `location` | `rewrite`, `return`, `set`, `if`, `error_page`, `try_files`, `internal`, `expires` | Tier 2 | Safe `if` execution; 10-hop internal redirect guard; `Cache-Control`/`Expires` helper |
-| `server` / `location` | `add_header` | Tier 2 | Compatible default + optional `inherit` keyword + `NGN-W0201` lint |
-| `server` / `location` | `root`, `alias`, `index`, `autoindex`, `etag`, `disable_symlinks` | Tier 1 | Path-traversal-hardened static file server |
-| `server` / `location` | `allow`, `deny`, `limit_except`, `server_tokens`, `auth_basic`, `auth_basic_user_file` | Tier 1 | Access control & basic auth |
-| `server` / `location` | `uwsgi_pass`, `scgi_pass` | Unsupported (v1) | `NGN-E0199`: Deferred post-v1.0 (use HTTP/1.1 or HTTP/2 `proxy_pass`) |
+| Context | Directive | Tier | `0.1.0` Status | Notes / Nginora Behavior |
+| :--- | :--- | :-: | :-: | :--- |
+| `main` | `worker_processes` | Tier 1 | **Supported** | Integer or `auto` → sets Pingora `threads` |
+| `main` | `user` | Tier 1 | **Supported** | Drops privileges after binding ports |
+| `main` | `pid` | Tier 1 | **Supported** | PID file path (default `/run/nginora/nginora.pid`) |
+| `main` | `error_log` | Tier 1 | **Supported** | File, `stderr`, syslog + level (`debug`..`emerg`) |
+| `main` | `include` | Tier 1 | **Supported** | Glob expansion, sorted, cycle-checked (`NGN-E0005`/`NGN-E0006`) |
+| `main` | `daemon` | Tier 1 | **Supported** | `on` / `off` (default `off`; `daemon on;` executes strictly pre-runtime via Pingora `ServerConf::daemon` before Tokio initializes to guarantee POSIX fork-safety) |
+| `main` | `worker_rlimit_nofile`, `pcre_jit`, `timer_resolution` | Tier 3 | **Compat No-Op** | Accepted (`NGN-I0301`); Tokio/Rust runtime manages automatically |
+| `main` | `load_module` | Unsupported | **Unsupported** | `NGN-E0199`: C `.so` modules unsupported; use native Nginora modules |
+| `events` | `worker_connections` | Tier 1 | **Supported** | Maps to per-listener max concurrent connections budget |
+| `events` | `use`, `multi_accept`, `accept_mutex` | Tier 3 | **Compat No-Op** | Accepted (`NGN-I0301`); Tokio epoll/kqueue handles natively |
+| `http` | `default_type`, `types {}`, `charset` | Tier 1 | **Supported** | MIME table (`text/plain` default + C Nginx `ngx_http_core_default_types` parity) & response charset |
+| `http` | `log_format`, `access_log` | Tier 2 | **Supported** | Classic Nginx templates + `format=json` native structured logging + `SIGUSR1` reopen |
+| `http` | `keepalive_timeout`, `keepalive_requests` | Tier 1 | **Supported** | Downstream HTTP keepalive control |
+| `http` | `client_max_body_size`, `client_header_timeout`, `client_body_timeout`, `large_client_header_buffers`, `client_header_buffer_size`, `client_body_buffer_size` | Tier 1 | **Partial** | `client_max_body_size` & timeouts enforced in Data Plane; buffer sizing directives accepted as Tier-3 `NGN-I0301` (Pingora-managed) |
+| `http` | `gzip`, `gzip_types`, `gzip_min_length`, `gzip_comp_level`, `gzip_vary`, `gzip_proxied`, `gzip_http_version`, `gzip_buffers`, `gzip_disable`, `brotli`, `zstd` | Tier 2 | **Partial** | Streaming Gzip, Brotli, and Zstd negotiation active; `gzip_proxied`/`gzip_http_version`/`gzip_buffers`/`gzip_disable` accepted as Tier-3 `NGN-I0301` |
+| `http` | `merge_slashes`, `http2_max_concurrent_streams`, `absolute_redirect`, `port_in_redirect`, `server_name_in_redirect` | Tier 1 | **Partial** | `merge_slashes` enforced in router; `http2_max_concurrent_streams` & redirect flags accepted as Tier-3 `NGN-I0301` |
+| `http` | `map`, `geo`, `split_clients` | Tier 1 | **Supported** | Exact, wildcard, regex, CIDR, and MurmurHash3 percentage lookup tables (`NGN-E0135` cycle check) |
+| `http` | `limit_req_zone`, `limit_req`, `limit_req_status`, `limit_req_dry_run` | Tier 2 | **Supported** | Shared cross-thread exact sharded GCRA + optional Redis Lua backend |
+| `http` | `limit_conn_zone`, `limit_conn`, `limit_conn_status` | Tier 1 | **Supported** | Atomic cross-thread connection counters (`ConnGuard`) |
+| `http` | `resolver`, `resolver_timeout` | Tier 2 | **Supported** | Automatically powers dynamic TTL-aware upstream DNS (`hickory-resolver`) |
+| `http` | `set_real_ip_from`, `real_ip_header`, `real_ip_recursive` | Tier 1 | **Supported** | Trusted proxy CIDR real-IP extraction with anti-spoofing |
+| `http` | `proxy_cache_path`, `proxy_cache`, `proxy_cache_key`, `proxy_cache_valid`, `proxy_cache_lock`, `proxy_cache_use_stale`, `proxy_cache_bypass`, `proxy_no_cache` | Tier 2 | **Partial** | `cache_zone {}`, `proxy_cache_path`, `proxy_cache`, `proxy_cache_key`, `proxy_cache_valid` active via `MemCache` + `CacheLock`; per-location `proxy_cache_lock`/`use_stale`/`bypass`/`no_cache` accepted as Tier-3 `NGN-I0301` |
+| `http` | `ssl_session_cache`, `ssl_session_timeout`, `ssl_session_tickets` | Tier 1 | **Compat No-Op** | Accepted as Tier-3 `NGN-I0301` in `0.1.0`; OpenSSL/Pingora manages TLS session resumption |
+| `http` | `sendfile`, `tcp_nopush`, `tcp_nodelay`, `types_hash_max_size`, `types_hash_bucket_size`, `server_names_hash_bucket_size`, `server_names_hash_max_size`, `variables_hash_max_size`, `variables_hash_bucket_size`, `proxy_buffers`, `proxy_buffer_size`, `proxy_busy_buffers_size`, `proxy_temp_file_write_size`, `proxy_max_temp_file_size`, `open_file_cache`, `open_file_cache_valid`, `open_file_cache_min_uses`, `open_file_cache_errors`, `reset_timedout_connection`, `keepalive_disable`, `msie_padding`, `lingering_close`, `lingering_time`, `lingering_timeout`, `aio`, `directio`, `output_buffers`, `postpone_output` | Tier 3 | **Compat No-Op** | Stock Ubuntu/Debian/Alpine `/etc/nginx/nginx.conf` tuning directives accepted cleanly as Pingora-managed no-ops (`NGN-I0301`) so distro configs pass `-t` with zero edits |
+| `upstream` | `server` (`weight`, `max_fails`, `fail_timeout`, `max_conns`, `backup`, `down`, `slow_start`, `resolve`) | Tier 2 | **Supported** | Dynamic DNS enabled automatically when `dns_resolver` is set |
+| `upstream` | `least_conn`, `ip_hash`, `hash ... [consistent]`, `random [two [least_conn]]` | Tier 1 | **Supported** | Implemented over `pingora-load-balancing` & `pingora-ketama` |
+| `upstream` | `keepalive`, `keepalive_timeout`, `keepalive_requests` | Tier 1 | **Supported** | Shared across ALL worker threads |
+| `server` | `listen` (`ssl`, `http2`, `default_server`, `proxy_protocol`, `reuseport`, `backlog`) | Tier 1 | **Supported** | Full IPv4/IPv6/UDS support |
+| `server` | `server_name` | Tier 1 | **Supported** | Full 5-tier precedence (verified differentially vs `nginx`) |
+| `server` | `http2 on\|off` | Tier 1 | **Supported** | Modern Nginx 1.25+ syntax AND legacy `listen ... http2` both supported |
+| `server` | `ssl_certificate`, `ssl_certificate_key`, `ssl_protocols`, `ssl_ciphers`, `ssl_prefer_server_ciphers`, `ssl_client_certificate`, `ssl_verify_client`, `ssl_verify_depth`, `ssl_stapling`, `ssl_reject_handshake` | Tier 1 | **Supported** | Dynamic SNI via `ArcSwap<CertStore>` |
+| `server` / `location` | `location` (`=`, `^~`, `~`, `~*`, prefix, `@named`, nested) | Tier 2 | **Supported** | Exact 5-tier precedence + opt-in `~matchit` parameterized routes |
+| `server` / `location` | `proxy_pass`, `proxy_http_version`, `proxy_set_header`, `proxy_hide_header`, `proxy_pass_header`, `proxy_redirect`, `proxy_buffering`, `proxy_intercept_errors`, `proxy_ignore_client_abort`, `proxy_pass_request_body`, `proxy_pass_request_headers`, `proxy_connect_timeout`, `proxy_read_timeout`, `proxy_send_timeout`, `proxy_next_upstream`, `proxy_next_upstream_tries`, `proxy_next_upstream_timeout` | Tier 2 | **Partial** | Full 16-case `proxy_pass`, HTTP/2 upstream, headers, timeouts, retries & `proxy_intercept_errors` verified differentially; `proxy_ignore_client_abort`/`pass_request_body`/`pass_request_headers` accepted as Tier-3 `NGN-I0301` |
+| `server` / `location` | `proxy_ssl_verify`, `proxy_ssl_trusted_certificate`, `proxy_ssl_server_name`, `proxy_ssl_name`, `proxy_ssl_certificate`, `proxy_ssl_certificate_key` | Tier 1 | **Supported** | Upstream TLS & mTLS |
+| `server` / `location` | `grpc_pass`, `grpc_set_header`, `grpc_read_timeout`, `grpc_send_timeout` | Tier 1 | **Supported** | Native HTTP/2 gRPC with trailers |
+| `server` / `location` | `fastcgi_pass`, `fastcgi_param`, `fastcgi_index`, `fastcgi_split_path_info`, `fastcgi_read_timeout`, `fastcgi_send_timeout`, `fastcgi_keep_conn` | Tier 2 | **Supported** | Pure-Rust `nginora-fastcgi` over TCP/UDS with shared cross-thread keepalive pool (PHP-FPM / WordPress / Laravel drop-in) |
+| `server` / `location` | `auth_request`, `auth_request_set`, `mirror`, `mirror_request_body` | Tier 1 | **Supported** | Async auth subrequests (shared pool) & non-blocking fire-and-forget traffic shadowing |
+| `server` / `location` | `rewrite`, `return`, `set`, `if`, `error_page`, `try_files`, `internal`, `expires` | Tier 2 | **Supported** | Safe `if` execution; 10-hop internal redirect guard; `Cache-Control`/`Expires` helper |
+| `server` / `location` | `add_header` | Tier 2 | **Supported** | Compatible default + optional `inherit` keyword + `NGN-W0201` lint |
+| `server` / `location` | `root`, `alias`, `index`, `autoindex`, `etag`, `disable_symlinks` | Tier 1 | **Partial** | Path-traversal-hardened static file server (`canonicalize` root check always on); `disable_symlinks` directive accepted as Tier-3 `NGN-I0301` |
+| `server` / `location` | `allow`, `deny`, `limit_except`, `server_tokens`, `auth_basic`, `auth_basic_user_file` | Tier 1 | **Partial** | `allow`/`deny` CIDR ACLs, `limit_except`, `server_tokens` supported; `auth_basic`/`auth_basic_user_file` accepted as Tier-3 `NGN-I0301` in `0.1.0` |
+| `server` / `location` | `uwsgi_pass`, `scgi_pass` | Unsupported (v1) | **Unsupported** | `NGN-E0199`: Deferred post-v1.0 (use HTTP/1.1 or HTTP/2 `proxy_pass`) |
 
 ---
 
@@ -377,4 +380,4 @@ All sensitive fields (`SecretString`) serialize as `"[REDACTED]"` in `dump` and 
 | `NGN-E0100` – `NGN-E0199` | Semantic / Context / Type | `NGN-E0101` Directive not allowed in context; `NGN-E0102` Invalid argument count; `NGN-E0103` Invalid duration/size/CIDR/regex; `NGN-E0104` Unknown directive; `NGN-E0110` Duplicate `default_server`; `NGN-E0120` `proxy_pass` URI in regex location; `NGN-E0121` `proxy_pass` URI in named location; `NGN-E0130` Unsupported directive inside `if`; `NGN-E0135` Circular `map`/`geo` variable dependency cycle; `NGN-E0140` Plaintext non-loopback `admin_api` forbidden; `NGN-E0145` ACME `challenge http-01` enabled without a plaintext port-80 listener; `NGN-E0199` Unsupported Nginx directive with migration guide |
 | `NGN-W0200` – `NGN-W0299` | Compatibility & Safety Lints (`audit` / `--strict`) | `NGN-W0201` Child `add_header` wipes inherited parent headers (suggest `inherit`); `NGN-W0202` Child `proxy_set_header` wipes inherited parent headers; `NGN-W0205` `proxy_pass` trailing-slash mismatch may corrupt paths; `NGN-W0210` `ssl_protocols` includes deprecated TLS < 1.2; `NGN-W0215` Unreachable shadowed regex `location` |
 | `NGN-I0300` – `NGN-I0399` | Informational Compat Notices | `NGN-I0301` Tier-3 Nginx directive accepted as Pingora-managed no-op |
-| `NGN-E0400` – `NGN-E0499` | Lifecycle & Reload Errors | `NGN-E0401` Listener or process binding changed during `SIGHUP` reload (requires Tier-2 upgrade); `NGN-E0402` Tier-2 `upgrade_sock` FD handoff failed (old process preserved) |
+| `NGN-E0400` – `NGN-E0500` | Lifecycle, Reload & Admin API Errors | `NGN-E0400` Malformed Admin API request; `NGN-E0401` Listener or process binding changed during `SIGHUP` reload (requires Tier-2 upgrade) / Admin API `401 Unauthorized`; `NGN-E0402` Tier-2 `upgrade_sock` FD handoff failed (old process preserved); `NGN-E0403` Admin API RBAC `403 Forbidden`; `NGN-E0404` Admin API resource `404 Not Found`; `NGN-E0409` `If-Match` epoch conflict (`409`); `NGN-E0422` Admin payload/audit validation error (`422`); `NGN-E0500` Internal Control Plane error (`500`) |
