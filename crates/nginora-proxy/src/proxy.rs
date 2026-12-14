@@ -1797,6 +1797,9 @@ impl NginoraProxy {
             let initial_bytes = req_body.freeze();
             let mut tracked_bytes_received = ctx.body_bytes_received;
             let feed_fut = async {
+                // Move `tx` into the future (while keeping `&mut session` borrowed) so `rx` closes
+                // immediately on EOF or any early-return path inside `tokio::join!`.
+                let tx = tx;
                 if !initial_bytes.is_empty() && tx.send(Ok(initial_bytes)).await.is_err() {
                     return Ok(());
                 }
@@ -1831,6 +1834,7 @@ impl NginoraProxy {
                         }
                     }
                 }
+                drop(tx);
                 Ok(())
             };
             let exec_fut = snap.fastcgi_client.execute_streaming_body_next_upstream(
