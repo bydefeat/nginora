@@ -2067,6 +2067,22 @@ async fn lifecycle_daemon_on_tier2_upgrade_and_rustls_parity() -> TestResult {
     );
 
     // Verify Cargo feature resolution for `nginora-proxy` & `nginora-cli` under `--features tls-rustls`
+    let host_target_triple = if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        "x86_64-unknown-linux-gnu"
+    } else if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
+        "aarch64-unknown-linux-gnu"
+    } else if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        "aarch64-apple-darwin"
+    } else if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
+        "x86_64-apple-darwin"
+    } else {
+        return Err(format!(
+            "unsupported host platform for cargo metadata --filter-platform: {}/{}",
+            std::env::consts::OS,
+            std::env::consts::ARCH
+        )
+        .into());
+    };
     let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"));
     for crate_manifest in [
         workspace_root.join("crates/nginora-proxy/Cargo.toml"),
@@ -2080,6 +2096,8 @@ async fn lifecycle_daemon_on_tier2_upgrade_and_rustls_parity() -> TestResult {
                 "--no-default-features",
                 "--features",
                 "tls-rustls,cache",
+                "--filter-platform",
+                host_target_triple,
                 "--format-version",
                 "1",
                 "--offline",
