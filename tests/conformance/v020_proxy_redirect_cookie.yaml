@@ -1,0 +1,166 @@
+# Declarative Nginx Behavioral Conformance Fixture
+# v0.2.0: `proxy_redirect` (`default`, `$var`, `~`, `~*`, `off`) and
+# `proxy_cookie_domain`, `proxy_cookie_path`, `proxy_cookie_flags`.
+
+suite: v020-proxy-redirect-and-cookie-rewrites
+description: >
+  Verifies `proxy_redirect` (default, variable template, case-sensitive `~` and
+  case-insensitive `~*` regex, and `off`), plus `proxy_cookie_domain`, `proxy_cookie_path`,
+  and `proxy_cookie_flags` transforming upstream `Set-Cookie` headers.
+requirements:
+  - FR-021
+  - FR-025
+diff_nginx: false
+
+upstreams:
+  redir_default_up:
+    protocol: http1
+    mode: static_status
+    status: 302
+    headers:
+      Location: "http://default_pool/v1/dashboard?next=1"
+  redir_exact_up:
+    protocol: http1
+    mode: static_status
+    status: 302
+    headers:
+      Location: "http://backend.internal/account/settings"
+  redir_regex_up:
+    protocol: http1
+    mode: static_status
+    status: 301
+    headers:
+      Location: "http://LEGACY.INTERNAL:9000/v1/users/42"
+      Set-Cookie: "session_id=tok123; Domain=backend.internal; Path=/internal/api"
+  cookie_flags_up:
+    protocol: http1
+    mode: static_status
+    status: 200
+    body: "cookie-ok"
+    headers:
+      Set-Cookie: "pref_theme=dark; Domain=sub.corp.internal; Path=/app/v1; Secure"
+
+nginx_conf: |
+  worker_processes 1;
+  events { worker_connections 1024; }
+
+  http {
+      upstream default_pool {
+          server {{upstream.redir_default_up.addr}};
+      }
+
+      server {
+          listen {{listener.http.addr}} default_server;
+          server_name edge.example.test;
+
+          location /portal/ {
+              proxy_redirect default;
+              port_in_redirect off;
+              proxy_pass http://default_pool/v1/;
+          }
+
+          location /exact/ {
+              proxy_redirect http://backend.internal/ $scheme://$host/public/;
+              proxy_pass http://{{upstream.redir_exact_up.addr}};
+          }
+
+          location /regex-cs/ {
+              proxy_redirect ~^http://LEGACY\.INTERNAL(?::\d+)?(/.*)$ https://$host/cs$1;
+              proxy_cookie_domain backend.internal $host;
+              proxy_cookie_path /internal/api /edge/api;
+              proxy_cookie_flags session_id secure httponly samesite=strict;
+              proxy_pass http://{{upstream.redir_regex_up.addr}};
+          }
+
+          location /regex-ci/ {
+              proxy_redirect ~*^http://legacy\.internal(?::\d+)?(/.*)$ https://$host/ci$1;
+              proxy_pass http://{{upstream.redir_regex_up.addr}};
+          }
+
+          location /redir-off/ {
+              proxy_redirect off;
+              proxy_pass http://{{upstream.redir_exact_up.addr}};
+          }
+
+          location /cookie-flags/ {
+              proxy_cookie_domain ~^.*\.corp\.internal$ $host;
+              proxy_cookie_path ~^/app/(.*)$ /v2/$1;
+              proxy_cookie_flags ~^pref_ nosecure httponly samesite=lax;
+              proxy_pass http://{{upstream.cookie_flags_up.addr}};
+          }
+      }
+  }
+
+cases:
+  - id: proxy-redirect-default-rewrites-pass-prefix-to-location-prefix
+    request:
+      method: GET
+      host: edge.example.test
+      raw_uri: /portal/login
+    expect:
+      status: 302
+      headers_exact:
+        location: "http://edge.example.test/portal/dashboard?next=1"
+
+  - id: proxy-redirect-exact-with-var-template
+    request:
+      method: GET
+      host: edge.example.test
+      raw_uri: /exact/go
+    expect:
+      status: 302
+      headers_exact:
+        location: "http://edge.example.test/public/account/settings"
+
+  - id: proxy-redirect-regex-and-cookie-domain-path-flags
+    request:
+      method: GET
+      host: edge.example.test
+      raw_uri: /regex-cs/item
+    expect:
+      status: 301
+      headers_exact:
+        location: "https://edge.example.test/cs/v1/users/42"
+      headers_contains:
+        set-cookie: "Domain=edge.example.test"
+
+  - id: proxy-redirect-regex-cookie-path-and-flags-present
+    request:
+      method: GET
+      host: edge.example.test
+      raw_uri: /regex-cs/item
+    expect:
+      status: 301
+      headers_contains:
+        set-cookie: "Path=/edge/api; Secure; HttpOnly; SameSite=Strict"
+
+  - id: proxy-redirect-case-insensitive-regex
+    request:
+      method: GET
+      host: edge.example.test
+      raw_uri: /regex-ci/item
+    expect:
+      status: 301
+      headers_exact:
+        location: "https://edge.example.test/ci/v1/users/42"
+
+  - id: proxy-redirect-off-preserves-upstream-location
+    request:
+      method: GET
+      host: edge.example.test
+      raw_uri: /redir-off/go
+    expect:
+      status: 302
+      headers_exact:
+        location: "http://backend.internal/account/settings"
+
+  - id: proxy-cookie-regex-domain-path-and-nosecure-samesite-lax
+    request:
+      method: GET
+      host: edge.example.test
+      raw_uri: /cookie-flags/prefs
+    expect:
+      status: 200
+      body_exact: "cookie-ok"
+      headers_contains:
+        set-cookie: "Domain=edge.example.test; Path=/v2/v1; HttpOnly; SameSite=Lax"
