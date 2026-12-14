@@ -60,6 +60,7 @@ pingora-openssl = { workspace = true, optional = true }
 pingora-proxy.workspace = true
 pingora-rustls = { workspace = true, optional = true }
 quinn.workspace = true
+regex.workspace = true
 reqwest.workspace = true
 rustls.workspace = true
 serde.workspace = true

@@ -2081,6 +2081,7 @@ dependencies = [
  "pingora-rustls",
  "quinn",
  "rcgen 0.13.2",
+ "regex",
  "reqwest",
  "rustls",
  "serde",
