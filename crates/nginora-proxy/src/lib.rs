@@ -28,6 +28,7 @@ pub use cache::{
     CacheManager, CacheStatus, CacheZoneRuntime, MAX_TRACKED_CACHE_KEYS,
     is_rfc9111_response_cacheable, resolve_cache_ttl,
 };
+pub use http3::{Http3CertStore, Http3Service, LoopbackHttp1Backend};
 pub use nginora_config::{ConfigDiff, NginoraConfig, ReloadTier, RuntimeOverlay};
 pub use nginora_router::{LocationId, ServerId};
 pub use proxy::{
@@ -44,9 +45,11 @@ pub use response::{
     contains_unescaped_var, expand_template_into, format_http_date, resolve_inherited_headers,
 };
 pub use snapshot::{
-    CompiledRetryPolicy, CompiledRouteExt, CompiledServerExt, RuntimeSnapshot,
-    SnapshotCompileError, SnapshotCompiler, UpstreamId, merge_config_with_overlay,
+    CompiledCookieFlag, CompiledCookieRewrite, CompiledFastCgiExt, CompiledHmacAuth,
+    CompiledProxyRedirect, CompiledRetryPolicy, CompiledRouteExt, CompiledServerExt,
+    RuntimeSnapshot, SnapshotCompileError, SnapshotCompiler, UpstreamId, merge_config_with_overlay,
 };
+pub use stream::{CompiledStreamSnapshot, StreamProxyService};
 #[cfg(feature = "tls-openssl")]
 pub use tls::configure_tls_acceptor_builder;
 pub use tls::{
