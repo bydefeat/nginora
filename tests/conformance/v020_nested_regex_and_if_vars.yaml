@@ -1,0 +1,164 @@
+# Declarative Nginx Behavioral Conformance Fixture
+# v0.2.0: Nested regex `location` blocks and `if ($a = $b)` / `if ($a != $b)` comparisons
+
+suite: v020-nested-regex-location-and-if-vars
+description: >
+  Verifies nested regex `location` matching inside parent prefix locations (with regex
+  capture groups and fallback) and safe `if ($a = $b)` / `if ($a != $b)` variable-to-variable
+  comparisons.
+requirements:
+  - FR-017
+  - FR-021
+diff_nginx: false
+
+upstreams:
+  api_echo:
+    protocol: http1
+    mode: echo_json
+
+nginx_conf: |
+  worker_processes 1;
+  events { worker_connections 1024; }
+
+  http {
+      server {
+          listen {{listener.http.addr}} default_server;
+          server_name nest.example.test;
+
+          location /app/ {
+              location ~ ^/app/users/([0-9]+)$ {
+                  add_header X-Nested-Match "user-id" always;
+                  return 200 "nested-user:$1";
+              }
+
+              location ~* \.json$ {
+                  add_header X-Nested-Match "json-ext" always;
+                  proxy_pass http://{{upstream.api_echo.addr}};
+              }
+
+              return 200 "parent-app";
+          }
+
+          location /outer-only/ {
+              return 200 "outer-prefix";
+          }
+
+          location ~ \.json$ {
+              return 200 "outer-json-regex";
+          }
+
+          location /if-vars/ {
+              if ($arg_a = $arg_b) {
+                  add_header X-Pair-Equal "yes" always;
+              }
+              if ($arg_a != $arg_b) {
+                  add_header X-Pair-Equal "no" always;
+              }
+              set $expected_key "alpha42";
+              if ($http_x_key = $expected_key) {
+                  add_header X-Key-Matched "1" always;
+              }
+              proxy_pass http://{{upstream.api_echo.addr}};
+          }
+
+          location /if-return/ {
+              if ($arg_mode = $http_x_mode) {
+                  return 200 "vars-matched";
+              }
+              return 403 "vars-mismatch";
+          }
+      }
+  }
+
+cases:
+  - id: nested-regex-location-matches-and-captures-group
+    request:
+      method: GET
+      host: nest.example.test
+      raw_uri: /app/users/987
+    expect:
+      status: 200
+      headers_exact:
+        x-nested-match: "user-id"
+      body_exact: "nested-user:987"
+
+  - id: nested-case-insensitive-regex-beats-outer-regex-and-proxies
+    request:
+      method: GET
+      host: nest.example.test
+      raw_uri: /app/config.JSON
+    expect:
+      status: 200
+      headers_exact:
+        x-nested-match: "json-ext"
+      upstream_received:
+        upstream: api_echo
+        raw_uri: /app/config.JSON
+
+  - id: parent-prefix-fallback-when-nested-regex-does-not-match
+    request:
+      method: GET
+      host: nest.example.test
+      raw_uri: /app/users/non-numeric
+    expect:
+      status: 200
+      body_exact: "parent-app"
+
+  - id: outer-regex-matches-outside-nested-parent
+    request:
+      method: GET
+      host: nest.example.test
+      raw_uri: /outer-only/data.json
+    expect:
+      status: 200
+      body_exact: "outer-json-regex"
+
+  - id: if-var-equals-var-and-set-var-match
+    request:
+      method: GET
+      host: nest.example.test
+      raw_uri: /if-vars/check?a=foo&b=foo
+      headers:
+        X-Key: "alpha42"
+    expect:
+      status: 200
+      headers_exact:
+        x-pair-equal: "yes"
+        x-key-matched: "1"
+      upstream_received:
+        upstream: api_echo
+        raw_uri: /if-vars/check?a=foo&b=foo
+
+  - id: if-var-not-equals-var
+    request:
+      method: GET
+      host: nest.example.test
+      raw_uri: /if-vars/check?a=foo&b=bar
+    expect:
+      status: 200
+      headers_exact:
+        x-pair-equal: "no"
+      headers_absent:
+        - x-key-matched
+
+  - id: if-var-equals-header-return-200
+    request:
+      method: GET
+      host: nest.example.test
+      raw_uri: /if-return/go?mode=canary
+      headers:
+        X-Mode: "canary"
+    expect:
+      status: 200
+      body_exact: "vars-matched"
+
+  - id: if-var-equals-header-return-403-on-mismatch
+    request:
+      method: GET
+      host: nest.example.test
+      raw_uri: /if-return/go?mode=canary
+      headers:
+        X-Mode: "prod"
+    expect:
+      status: 403
+      body_exact: "vars-mismatch"
