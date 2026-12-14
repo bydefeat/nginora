@@ -14,8 +14,8 @@ Nginx revolutionized web serving two decades ago, but its C multi-process archit
 - **Zero-Downtime, Zero-Spike Hot Reload**: Standard `nginx -s reload` forks an entire new fleet of worker processes, doubling RAM and leaving zombie workers alive for hours when WebSocket/gRPC/SSE clients stay connected. Nginora introduces a **Dual-Tier Reload Engine**:
   - **Tier 1 (Soft Reload via `ArcSwap`)**: Atomically swaps routing, upstreams, WAF rules, rate limits, headers, and TLS certificates in nanoseconds—zero worker respawns, zero memory spikes, zero dropped streams.
   - **Tier 2 (Graceful Upgrade via Pingora FD Handoff)**: Transfers listening sockets over a Unix Domain Socket when bind ports change or during live binary upgrades.
-- **Enterprise Features Without the Paywall**: Active HTTP/TCP/gRPC health checks, TTL-respecting dynamic upstream DNS re-resolution, live Dynamic Control Plane Admin API (Unix Socket / mTLS), built-in zero-copy Rust WAF & Anti-DDoS, automatic ACME/Let's Encrypt TLS, upstream HTTP/2, and native Prometheus/OpenTelemetry observability—all built in.
-- **True 1-to-1 Drop-in Nginx Replacement (`nginx` → `nginora`)**: Keep your battle-tested `/etc/nginx/nginx.conf`, `mime.types`, `sites-enabled/*`, `http {}`, `server {}`, `location {}`, `upstream {}`, `proxy_pass` (static & variable), `fastcgi_pass` (PHP-FPM), `auth_request`, `mirror`, `split_clients`, `rewrite`, `map`, and distro tuning directives with zero rewrites—validated continuously by an automated **Nginx Behavioral Conformance & Differential Testing Suite** against official `nginx:stable`.
+- **Enterprise Features Without the Paywall**: Active HTTP/TCP/gRPC health checks, TTL-respecting dynamic upstream DNS re-resolution, live Dynamic Control Plane Admin API & embedded SRE `/dashboard` (`cluster {}` multi-node sync), built-in zero-copy Rust WAF & Anti-DDoS (OWASP CRS, GeoIP `.mmdb`, Redis RESP2 GCRA, `950xxx` outbound leakage), automatic ACME/Let's Encrypt TLS (ECDSA + RSA-2048/4096, Route53 SigV4, EAB), HTTP/3 QUIC, L4 `stream {}` (`ssl_preread`), native JWT/API-Key/HMAC/Basic auth, sandboxed `wasm_filter`, L1+L2 disk caching, and Prometheus/OpenTelemetry (`:4317` gRPC & `:4318` HTTP)/`syslog:`/`nginora top` observability—all built in.
+- **True 1-to-1 Drop-in Nginx Replacement (`nginx` → `nginora`)**: Keep your battle-tested `/etc/nginx/nginx.conf`, `mime.types`, `sites-enabled/*`, `http {}`, `stream {}`, `server {}`, `location {}`, `upstream {}`, `proxy_pass` (static & variable), `fastcgi_pass` (PHP-FPM + caching), `auth_basic`, `auth_request`, `mirror`, `split_clients`, `sub_filter`, `proxy_cookie_*`, `stub_status`, `rewrite`, `map`, and distro tuning directives with zero rewrites—validated continuously by an automated **Nginx Behavioral Conformance & Differential Testing Suite** against official `nginx:stable`.
 
 ---
 
@@ -26,16 +26,17 @@ Nginx revolutionized web serving two decades ago, but its C multi-process archit
 | **Core Engine** | Rust / Pingora (`>= 0.9.1`) | C (multi-process) | C (multi-process) | Go (`net/http`) | Rust / Pingora |
 | **Memory Safety** | Rust (`forbid(unsafe_code)`) | Manual C | Manual C | Go GC | Rust |
 | **Config Format** | **Native Nginx `.conf`** + Nginora blocks + JSON API | Nginx `.conf` | Nginx `.conf` | Caddyfile / JSON | TOML |
-| **Drop-in Distro `nginx.conf` + PHP-FPM** | **Yes (stock Ubuntu/Debian/Alpine + native FastCGI)** | Native | Native | No (rewrite) | No (TOML) |
+| **Drop-in Distro `nginx.conf` + PHP-FPM** | **Yes (stock Ubuntu/Debian/Alpine + native FastCGI + `stream {}`)** | Native | Native | No (rewrite) | No (TOML) |
 | **Shared Upstream Conn Pool** | Yes (cross-thread) | No (per-worker) | No (per-worker) | Yes | Yes |
-| **Hot Reload Without Worker Respawn** | **Yes (Tier-1 `ArcSwap`)** + Tier-2 FD handoff | No (forks workers) | No (forks workers) | Yes (in-process) | Partial / restart |
-| **Active Health Checks** | **Native (TCP/HTTP/gRPC)** | Passive only | Commercial only | HTTP only | Basic |
+| **Hot Reload Without Worker Respawn** | **Yes (Tier-1 `ArcSwap`)** + Tier-2 FD handoff (incl. `daemon on;`) | No (forks workers) | No (forks workers) | Yes (in-process) | Partial / restart |
+| **Active Health Checks** | **Native (TCP/HTTP/HTTPS/gRPC)** | Passive only | Commercial only | HTTP only | Basic |
 | **Dynamic Upstream DNS TTL** | **Native** | Hacky (`set` + `resolver`) | Native | Native | Basic |
-| **Upstream HTTP/2 & gRPC** | **Native HTTP/2 + gRPC** | gRPC only (HTTP/1.1 proxy) | gRPC only | Native | Native |
-| **Built-in WAF & Anti-DDoS** | **Native Rust (CRS + Exact GCRA/CMS/Redis + PoW Challenge)** | ModSecurity C++ (external) | App Protect (paid) | External plugins | Plugins |
-| **Automatic ACME / Let's Encrypt** | **Native (`instant-acme`)** | External (Certbot) | External | Native | Native |
-| **Dynamic Admin API (UDS / mTLS)** | **Native REST/JSON** | None | Commercial API | Native JSON API | Web UI / API |
-| **Observability** | Prometheus + OTel + JSON logs | 7-counter `stub_status` | Commercial metrics | Prometheus | Prometheus |
+| **Protocols** | **H1 / H2 (downstream & upstream) / H3 QUIC / gRPC / WS / L4 `stream {}`** | H1 / H2 / H3 / gRPC / Stream | H1 / H2 / H3 / gRPC / Stream | H1 / H2 / H3 | H1 / H2 / gRPC |
+| **Built-in WAF & Anti-DDoS** | **Native Rust (CRS PL 1–4 + `950xxx` + GeoIP `.mmdb` + Exact GCRA/CMS/Redis RESP2 + PoW Challenge)** | ModSecurity C++ (external) | App Protect (paid) | External plugins | Plugins |
+| **Edge Auth & Extensibility** | **Native (`auth_basic`, `auth_jwt`, `auth_apikey`, `auth_hmac`, `auth_request`, `wasm_filter`)** | `auth_basic` / `auth_request` | + JWT | Plugins | Plugins |
+| **Automatic ACME / Let's Encrypt** | **Native (`instant-acme`: HTTP-01, TLS-ALPN-01, Route53/CF/Webhook DNS-01, EAB, RSA/ECDSA)** | External (Certbot) | External | Native | Native |
+| **Dynamic Admin API & UI** | **Native REST/JSON + `/dashboard` + `nginora top` + `cluster {}` sync** | None | Commercial API | Native JSON API | Web UI / API |
+| **Observability** | Prometheus + OTel (gRPC `:4317` & HTTP `:4318`) + `syslog:` + JSON logs + `stub_status` | 7-counter `stub_status` | Commercial metrics | Prometheus | Prometheus |
 
 ---
 
@@ -71,14 +72,14 @@ flowchart LR
 
 ## Installation
 
-Install prebuilt Linux binaries (`.deb`, `.rpm`, or portable static OpenSSL `.tar.gz` with automatic `SHA256SUMS` verification and Tier-2 zero-downtime upgrade if already running):
+Install prebuilt multi-arch Linux binaries (`x86_64`/`amd64` and `aarch64`/`arm64` `.deb`, `.rpm`, or portable `.tar.gz` with automatic `SHA256SUMS` verification and Tier-2 zero-downtime upgrade if already running):
 
 ```bash
 # Install latest release (auto-detects Linux x86_64/aarch64, glibc/musl, deb/rpm/tar)
 curl -fsSL https://nginora.com/install.sh | sudo sh
 
 # Pin a specific version or install binary-only without systemd
-curl -fsSL https://nginora.com/install.sh | sudo sh -s -- --version v0.1.0
+curl -fsSL https://nginora.com/install.sh | sudo sh -s -- --version v0.2.0
 curl -fsSL https://nginora.com/install.sh | sh -s -- --no-systemd
 ```
 
@@ -156,6 +157,9 @@ nginora -s reload
 
 # Tier-2 Graceful Binary / Listener Upgrade (Pingora UDS FD handoff)
 nginora -s upgrade
+
+# Live terminal metrics & health dashboard
+nginora top
 
 # Push an emergency IP ban live via Admin API without editing files
 curl --unix-socket /run/nginora/admin.sock -X POST http://localhost/v1/waf/bans \
