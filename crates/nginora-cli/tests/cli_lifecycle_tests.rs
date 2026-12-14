@@ -413,12 +413,21 @@ fn posix_signal_mapping_and_privilege_noop_check() -> TestResult {
 
     let mut cfg = NginoraConfig::default();
     cfg.main.user = Some("nonexistent_nginora_test_user".to_owned());
-    // When running unprivileged inside cargo test, verify_or_drop_privileges safely skips setuid.
-    let outcome = verify_or_drop_privileges(&cfg)?;
-    assert!(matches!(
-        outcome,
-        nginora_cli::PrivilegeOutcome::SkippedUnprivileged { .. }
-    ));
+    if nix::unistd::Uid::effective().is_root() || nix::unistd::Uid::current().is_root() {
+        // When running as root (e.g. root container CI), resolve_privilege_target rejects unknown
+        // users cleanly with PrivilegeDrop without mutating the test runner's real UID.
+        assert!(matches!(
+            verify_or_drop_privileges(&cfg),
+            Err(nginora_cli::LifecycleError::PrivilegeDrop(_))
+        ));
+    } else {
+        // When running unprivileged inside cargo test, verify_or_drop_privileges safely skips setuid.
+        let outcome = verify_or_drop_privileges(&cfg)?;
+        assert!(matches!(
+            outcome,
+            nginora_cli::PrivilegeOutcome::SkippedUnprivileged { .. }
+        ));
+    }
 
     Ok(())
 }
