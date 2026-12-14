@@ -1,0 +1,108 @@
+# Declarative Nginx Behavioral Conformance Fixture
+# v0.2.0: `sub_filter`, `sub_filter_once`, `sub_filter_types`, and `stub_status`
+
+suite: v020-sub-filter-and-stub-status
+description: >
+  Verifies `sub_filter` response body replacement (`sub_filter_once on|off`,
+  `sub_filter_types`, `$var` replacement) and `stub_status on` Nginx plain-text metrics.
+requirements:
+  - FR-021
+  - FR-028
+diff_nginx: false
+
+upstreams:
+  html_up:
+    protocol: http1
+    mode: static_status
+    status: 200
+    body: "<p>Visit __HOST__ or __HOST__ today</p>"
+    headers:
+      Content-Type: "text/html; charset=utf-8"
+  json_up:
+    protocol: http1
+    mode: static_status
+    status: 200
+    body: "{\"url\":\"http://__ORIGIN__/a\",\"alt\":\"http://__ORIGIN__/b\"}"
+    headers:
+      Content-Type: "application/json"
+  bin_up:
+    protocol: http1
+    mode: static_status
+    status: 200
+    body: "raw __ORIGIN__ binary"
+    headers:
+      Content-Type: "application/octet-stream"
+
+nginx_conf: |
+  worker_processes 1;
+  events { worker_connections 1024; }
+
+  http {
+      server {
+          listen {{listener.http.addr}} default_server;
+          server_name sf.example.test;
+
+          location /once/ {
+              sub_filter "__HOST__" "$host";
+              sub_filter_once on;
+              proxy_pass http://{{upstream.html_up.addr}};
+          }
+
+          location /all-json/ {
+              sub_filter "__ORIGIN__" "$host";
+              sub_filter_once off;
+              sub_filter_types application/json;
+              proxy_pass http://{{upstream.json_up.addr}};
+          }
+
+          location /unfiltered-bin/ {
+              sub_filter "__ORIGIN__" "$host";
+              sub_filter_once off;
+              sub_filter_types text/html application/json;
+              proxy_pass http://{{upstream.bin_up.addr}};
+          }
+
+          location /nginx_status {
+              stub_status on;
+          }
+      }
+  }
+
+cases:
+  - id: sub-filter-once-on-replaces-only-first-html-match
+    request:
+      method: GET
+      host: sf.example.test
+      raw_uri: /once/page
+    expect:
+      status: 200
+      body_exact: "<p>Visit sf.example.test or __HOST__ today</p>"
+
+  - id: sub-filter-once-off-replaces-all-json-matches
+    request:
+      method: GET
+      host: sf.example.test
+      raw_uri: /all-json/data
+    expect:
+      status: 200
+      body_exact: "{\"url\":\"http://sf.example.test/a\",\"alt\":\"http://sf.example.test/b\"}"
+
+  - id: sub-filter-types-skips-non-matching-content-type
+    request:
+      method: GET
+      host: sf.example.test
+      raw_uri: /unfiltered-bin/blob
+    expect:
+      status: 200
+      body_exact: "raw __ORIGIN__ binary"
+
+  - id: stub-status-emits-nginx-plain-text-counters
+    request:
+      method: GET
+      host: sf.example.test
+      raw_uri: /nginx_status
+    expect:
+      status: 200
+      headers_contains:
+        content-type: "text/plain"
+      body_contains: "server accepts handled requests"
