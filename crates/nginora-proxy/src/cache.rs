@@ -1840,6 +1840,78 @@ impl CacheZoneRuntime {
         }
     }
 
+    /// Looks up a fresh cached response and reads its buffered chunks (used by `fastcgi_cache`).
+    #[cfg(feature = "cache")]
+    pub async fn lookup_buffered(
+        &self,
+        raw_key: &str,
+    ) -> Option<(pingora_http::ResponseHeader, Vec<Bytes>)> {
+        if self.is_key_purged(raw_key) {
+            return None;
+        }
+        let ck = self.build_cache_key(raw_key);
+        let span = pingora_cache::trace::Span::inactive().handle();
+        let (meta, mut hit) = self.storage.lookup(&ck, &span).await.ok()??;
+        if meta.fresh_until() <= SystemTime::now() {
+            return None;
+        }
+        let resp = meta.response_header().clone();
+        let mut chunks = Vec::new();
+        loop {
+            match hit.read_body().await {
+                Ok(Some(c)) => chunks.push(c),
+                Ok(None) => break,
+                Err(_) => return None,
+            }
+        }
+        Some((resp, chunks))
+    }
+
+    /// Stores a buffered response in the cache zone and enforces bounded LRU eviction (`fastcgi_cache`).
+    #[cfg(feature = "cache")]
+    pub async fn store_buffered(
+        &self,
+        raw_key: &str,
+        resp: &pingora_http::ResponseHeader,
+        chunks: &[Bytes],
+        ttl: Duration,
+    ) {
+        let ck = self.build_cache_key(raw_key);
+        let now = SystemTime::now();
+        let meta = pingora_cache::CacheMeta::new(now + ttl, now, 0, 0, resp.clone());
+        let span = pingora_cache::trace::Span::inactive().handle();
+        let Ok(mut mh) = self.storage.get_miss_handler(&ck, &meta, &span).await else {
+            return;
+        };
+        for c in chunks {
+            if mh.write_body(c.clone(), false).await.is_err() {
+                return;
+            }
+        }
+        if mh.write_body(Bytes::new(), true).await.is_err() {
+            return;
+        }
+        let entry_id = mh.entry_id();
+        let Ok(finish) = mh.finish().await else {
+            return;
+        };
+        let weight = match finish {
+            MissFinishType::Created(w) | MissFinishType::Appended(w, _) => w,
+        };
+        let evicted = self.eviction.admit(
+            pingora_cache::eviction::CacheEntryKey::from_entry_id(ck.to_compact(), entry_id),
+            weight,
+            meta.fresh_until(),
+        );
+        for ev in evicted {
+            let _ = self
+                .storage
+                .purge(PurgeTarget::Exact(&ev), PurgeType::Eviction, &span)
+                .await;
+        }
+        self.record_admitted_cache_key(raw_key, &ck);
+    }
+
     /// Current cache generation counter.
     #[must_use]
     pub fn generation(&self) -> u64 {
