@@ -6,6 +6,7 @@
 //! `NGN-SEC-061`).
 
 use std::collections::{BTreeMap, HashMap};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -16,23 +17,25 @@ use async_trait::async_trait;
 use nginora_acme::{
     AcmeChallenge, AcmeError, AcmeManager, AcmeManagerBuilder, Alpn01ChallengeMap,
     Alpn01ValidationCert, BoxFuture, CertStoreUpdateSink, CloudflareDnsProvider, Dns01Provider,
-    DnsHttpRequest, DnsHttpResponse, DnsHttpTransport, FnCertUpdateSink, Http01ChallengeMap,
-    IssuedCertificate, RenewalConfig, RenewalHandle, RenewalScheduler, Route53DnsProvider,
-    WebhookDnsProvider, extract_acme_domain_groups,
+    Dns01ProviderConfig, DnsHttpRequest, DnsHttpResponse, DnsHttpTransport, FnCertUpdateSink,
+    Http01ChallengeMap, IssuedCertificate, RenewalConfig, RenewalHandle, RenewalScheduler,
+    Route53DnsProvider, WebhookDnsProvider, extract_acme_domain_groups,
 };
 use nginora_admin::{
-    AcmeRenewResponse, AdminApiConfig, AdminError, CachePurgeRequest,
-    CertSummary as AdminCertSummary, CertUploadRequest, ControlPlaneCoordinator, DiagnosticItem,
-    IsolatedAdminRuntime, RuntimeHooks, spawn_isolated_admin_runtime_with_upgrade,
+    AcmeRenewResponse, AdminApiConfig, AdminError, CachePurgeRequest, CacheZoneStats,
+    CertSummary as AdminCertSummary, CertUploadRequest, ClusterSyncClient, ControlPlaneCoordinator,
+    DiagnosticItem, IsolatedAdminRuntime, RuntimeHooks, RuntimeStatsSample,
+    spawn_isolated_admin_runtime_with_upgrade,
 };
-use nginora_config::{CompileOutput, NginoraConfig, ReloadTier, RuntimeOverlay};
+use nginora_config::{CompileOutput, ErrorLogConfig, NginoraConfig, ReloadTier, RuntimeOverlay};
 use nginora_proxy::{
-    CertSource, CompiledCert, ProxyRuntimeEngine, RuntimeSnapshot, SnapshotCompiler,
+    CertSource, CompiledCert, CompiledStreamSnapshot, Http3CertStore, Http3Service,
+    LoopbackHttp1Backend, ProxyRuntimeEngine, RuntimeSnapshot, SnapshotCompiler,
+    StreamProxyService,
 };
 use nginora_telemetry::{
-    MetricsServer, TelemetryError, TelemetryHandle, TelemetryRuntimeActivator,
+    ErrorLogHandle, MetricsServer, TelemetryError, TelemetryHandle, TelemetryRuntimeActivator,
 };
-use nginora_waf::WafEngine;
 use pingora_core::prelude::background_service;
 use pingora_core::server::{RunArgs, Server, ShutdownWatch};
 use pingora_core::services::{ServiceReadyNotifier, background::BackgroundService};
@@ -154,27 +157,48 @@ fn build_dns01_provider_from_env_and_config(
 
     match provider.to_ascii_lowercase().as_str() {
         "cloudflare" => {
-            if let Ok(zone_id) = std::env::var("NGINORA_ACME_CLOUDFLARE_ZONE_ID")
-                && !zone_id.trim().is_empty()
-            {
+            let zone_id = acme
+                .dns_zone_id
+                .clone()
+                .filter(|z| !z.trim().is_empty())
+                .or_else(|| {
+                    std::env::var("NGINORA_ACME_CLOUDFLARE_ZONE_ID")
+                        .ok()
+                        .filter(|z| !z.trim().is_empty())
+                });
+            if let Some(zone_id) = zone_id {
                 let p = CloudflareDnsProvider::try_new(zone_id, token, wait, transport)?;
                 return Ok(Some(Arc::new(p)));
             }
             Ok(None)
         }
         "route53" => {
-            if let Ok(zone_id) = std::env::var("NGINORA_ACME_ROUTE53_ZONE_ID")
-                && !zone_id.trim().is_empty()
-            {
+            let zone_id = acme
+                .dns_zone_id
+                .clone()
+                .filter(|z| !z.trim().is_empty())
+                .or_else(|| {
+                    std::env::var("NGINORA_ACME_ROUTE53_ZONE_ID")
+                        .ok()
+                        .filter(|z| !z.trim().is_empty())
+                });
+            if let Some(zone_id) = zone_id {
                 let p = Route53DnsProvider::try_new(zone_id, token, wait, transport)?;
                 return Ok(Some(Arc::new(p)));
             }
             Ok(None)
         }
         "webhook" => {
-            if let Ok(url) = std::env::var("NGINORA_ACME_WEBHOOK_URL")
-                && !url.trim().is_empty()
-            {
+            let url = acme
+                .dns_webhook_url
+                .clone()
+                .filter(|u| !u.trim().is_empty())
+                .or_else(|| {
+                    std::env::var("NGINORA_ACME_WEBHOOK_URL")
+                        .ok()
+                        .filter(|u| !u.trim().is_empty())
+                });
+            if let Some(url) = url {
                 let p = WebhookDnsProvider::try_new(url, Some(token), wait, transport)?;
                 return Ok(Some(Arc::new(p)));
             }
@@ -185,11 +209,13 @@ fn build_dns01_provider_from_env_and_config(
 }
 
 /// [`RuntimeHooks`] bridging `nginora-admin` Control Plane endpoints AND `SignalOrchestrator`
-/// (`SIGHUP` / `SIGUSR2`) to `ProxyRuntimeEngine`, `TelemetryHandle`, `AcmeManager`, and
-/// `WafEngine` (`NGN-SEC-015`, `037`, `042`, `054`, `061`).
+/// (`SIGHUP` / `SIGUSR2`) to `ProxyRuntimeEngine`, `TelemetryHandle`, `AcmeManager`,
+/// `StreamProxyService`, `Http3Service`, and `WafEngine` (`NGN-SEC-015`, `037`, `042`, `054`, `061`).
 pub struct ProxyAdminRuntimeHooks {
     compiler: SnapshotCompiler,
     snapshot: Arc<ArcSwap<RuntimeSnapshot>>,
+    stream_snapshot: Option<Arc<ArcSwap<CompiledStreamSnapshot>>>,
+    http3_cert_store: Option<Arc<ArcSwap<Http3CertStore>>>,
     telemetry: Arc<TelemetryHandle>,
     active_requests: Arc<AtomicU64>,
     prefix: PathBuf,
@@ -198,6 +224,7 @@ pub struct ProxyAdminRuntimeHooks {
     acme_manager: Arc<OnceLock<Arc<AcmeManager>>>,
     acme_renew_tx: mpsc::Sender<String>,
     acme_wake: Arc<OnceLock<Arc<tokio::sync::Notify>>>,
+    access_log_reload_tx: mpsc::Sender<NginoraConfig>,
 }
 
 /// Construction parameters for [`ProxyAdminRuntimeHooks`].
@@ -232,6 +259,8 @@ impl ProxyAdminRuntimeHooks {
         Self {
             compiler: init.compiler,
             snapshot: init.snapshot,
+            stream_snapshot: None,
+            http3_cert_store: None,
             telemetry: init.telemetry,
             active_requests: init.active_requests,
             prefix: init.prefix,
@@ -240,7 +269,36 @@ impl ProxyAdminRuntimeHooks {
             acme_manager: init.acme_manager,
             acme_renew_tx: init.acme_renew_tx,
             acme_wake: init.acme_wake,
+            access_log_reload_tx: mpsc::channel(1).0,
         }
+    }
+
+    /// Attaches the shared L4 `stream {}` snapshot (`ArcSwap`) for Tier-1 hot reloads.
+    #[must_use]
+    pub fn with_stream_snapshot(
+        mut self,
+        stream_snapshot: Arc<ArcSwap<CompiledStreamSnapshot>>,
+    ) -> Self {
+        self.stream_snapshot = Some(stream_snapshot);
+        self
+    }
+
+    /// Attaches the shared HTTP/3 QUIC certificate store (`ArcSwap`) for Tier-1 hot reloads.
+    #[must_use]
+    pub fn with_http3_cert_store(mut self, http3_cert_store: Arc<ArcSwap<Http3CertStore>>) -> Self {
+        self.http3_cert_store = Some(http3_cert_store);
+        self
+    }
+
+    /// Attaches a bounded channel notifying [`PostBootstrapLifecycleService`] to hot-reload
+    /// scoped `access_log` pipelines asynchronously on `SIGHUP`.
+    #[must_use]
+    pub fn with_access_log_reload_tx(
+        mut self,
+        access_log_reload_tx: mpsc::Sender<NginoraConfig>,
+    ) -> Self {
+        self.access_log_reload_tx = access_log_reload_tx;
+        self
     }
 }
 
@@ -310,9 +368,46 @@ impl RuntimeHooks for ProxyAdminRuntimeHooks {
                 }
             };
 
+        if let Some(ref stream_sw) = self.stream_snapshot {
+            let default_stream = nginora_config::StreamConfig::default();
+            let stream_cfg = effective_config.stream.as_ref().unwrap_or(&default_stream);
+            let next_stream = CompiledStreamSnapshot::compile_with_maps(
+                stream_cfg,
+                &effective_config.http.maps,
+                Some(overlay),
+                epoch,
+            );
+            stream_sw.store(Arc::new(next_stream));
+        }
+
+        if let Some(ref h3_store) = self.http3_cert_store {
+            match Http3CertStore::from_nginora_config(&effective_config) {
+                Ok(next_h3) => h3_store.store(Arc::new(next_h3)),
+                Err(err) => {
+                    tracing::warn!(error = %err, "failed to reload HTTP/3 QUIC cert store on Tier-1 reload");
+                }
+            }
+        }
+
+        if let Some(err_log) = self.telemetry.error_log()
+            && let Err(err) =
+                err_log.reconfigure(&effective_config.main.error_log, Some(&self.prefix))
+        {
+            tracing::warn!(error = %err, "failed to reconfigure error_log on Tier-1 reload");
+        }
+
+        let _ = self.access_log_reload_tx.try_send(effective_config.clone());
+
         if let Some(acme_mgr) = self.acme_manager.get() {
             let resolved_cfg = resolve_acme_storage_in_config(&effective_config, &self.prefix);
-            acme_mgr.reconfigure(&resolved_cfg);
+            let dns_cfg = resolved_cfg
+                .acme
+                .as_ref()
+                .map(Dns01ProviderConfig::from_acme_config)
+                .unwrap_or_default();
+            if let Err(err) = acme_mgr.reconfigure_with_options(&resolved_cfg, None, dns_cfg) {
+                tracing::warn!(error = %err, "ACME reconfigure reported an error on Tier-1 reload");
+            }
             if let Some(wake) = self.acme_wake.get() {
                 wake.notify_one();
             }
@@ -327,6 +422,57 @@ impl RuntimeHooks for ProxyAdminRuntimeHooks {
 
     fn active_connections(&self) -> u64 {
         self.active_requests.load(Ordering::Relaxed)
+    }
+
+    fn stats_sample(&self, snapshot: &RuntimeSnapshot) -> RuntimeStatsSample {
+        let stub = snapshot.stub_status_counters.snapshot();
+        let now_unix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let waf_report = snapshot.waf.status_report(now_unix);
+        let prom_text = self.metrics_text(snapshot);
+        let parsed = parse_stats_from_prometheus(&prom_text);
+
+        let mut cache_zones = Vec::with_capacity(snapshot.config.http.cache_zones.len());
+        for (name, zone_cfg) in &snapshot.config.http.cache_zones {
+            let (hits, misses, bypasses) = parsed
+                .cache_by_zone
+                .get(name.as_str())
+                .copied()
+                .unwrap_or((0, 0, 0));
+            let total = hits.saturating_add(misses).saturating_add(bypasses);
+            let hit_rate = if total == 0 {
+                0.0
+            } else {
+                hits as f64 / total as f64
+            };
+            cache_zones.push(CacheZoneStats {
+                name: name.clone(),
+                memory_bytes: zone_cfg.memory_size.as_u64(),
+                max_disk_bytes: zone_cfg.max_disk_size.map(|s| s.as_u64()),
+                hits,
+                misses,
+                bypasses,
+                total_requests: total,
+                hit_rate,
+            });
+        }
+
+        RuntimeStatsSample {
+            active_connections: self.active_connections(),
+            accepted_connections: stub.accepts,
+            total_requests: stub.requests.max(parsed.total_http_requests),
+            rps: None,
+            status_2xx: parsed.status_2xx,
+            status_3xx: parsed.status_3xx,
+            status_4xx: parsed.status_4xx,
+            status_5xx: parsed.status_5xx,
+            status_other: parsed.status_other,
+            waf_blocked_total: Some(waf_report.blocked_total),
+            waf_challenged_total: Some(waf_report.challenged_total),
+            waf_rate_limited_total: Some(waf_report.rate_limited_total),
+            cache_zones,
+        }
     }
 
     fn tls_backend(&self) -> &'static str {
@@ -380,7 +526,14 @@ impl RuntimeHooks for ProxyAdminRuntimeHooks {
             .compiler
             .cert_store
             .load()
-            .with_upserted_cert(Arc::new(compiled), false);
+            .upsert_pem_preserving_policy(
+                req.fullchain_pem.as_bytes(),
+                &key_zeroizing,
+                CertSource::Api,
+                &req.domains,
+                false,
+            )
+            .map_err(|err| AdminError::validation("NGN-E0103", err.to_string(), Vec::new()))?;
         self.compiler.cert_store.store(Arc::new(next_store));
         Ok(summary)
     }
@@ -436,9 +589,16 @@ impl RuntimeHooks for ProxyAdminRuntimeHooks {
             ));
         }
 
-        let _validated_waf =
-            WafEngine::compile(&snapshot.config, &snapshot.overlay, Some(&snapshot.waf))
-                .map_err(|err| AdminError::validation("NGN-E0103", err.to_string(), Vec::new()))?;
+        let rebuilt = self
+            .compiler
+            .compile_sync(
+                snapshot.epoch,
+                &snapshot.config,
+                &snapshot.overlay,
+                Some(snapshot),
+            )
+            .map_err(|err| AdminError::validation("NGN-E0103", err.to_string(), Vec::new()))?;
+        self.snapshot.store(Arc::new(rebuilt));
         Ok(())
     }
 
@@ -580,21 +740,19 @@ fn build_cert_store_update_sink(
     Arc::new(FnCertUpdateSink::new(
         move |cert: Arc<IssuedCertificate>| {
             let key_zeroizing = Zeroizing::new(cert.privkey_pem.expose().as_bytes().to_vec());
-            let compiled = CompiledCert::from_pem_bytes(
-                cert.fullchain_pem.as_bytes(),
-                &key_zeroizing,
-                CertSource::Acme,
-                &cert.domains,
-                None,
-            )
-            .map_err(|err| {
-                AcmeError::CertParse(format!("failed to compile issued ACME PEM: {err}"))
-            })?;
-
             let next_store = compiler
                 .cert_store
                 .load()
-                .with_upserted_cert(Arc::new(compiled), false);
+                .upsert_pem_preserving_policy(
+                    cert.fullchain_pem.as_bytes(),
+                    &key_zeroizing,
+                    CertSource::Acme,
+                    &cert.domains,
+                    false,
+                )
+                .map_err(|err| {
+                    AcmeError::CertParse(format!("failed to compile issued ACME PEM: {err}"))
+                })?;
             compiler.cert_store.store(Arc::new(next_store));
 
             for dom in &cert.domains {
@@ -676,6 +834,7 @@ fn spawn_alpn01_cert_store_bridge(
 struct PostBootstrapInitSlots {
     telemetry_activator: Option<TelemetryRuntimeActivator>,
     reopen_rx: Option<mpsc::Receiver<()>>,
+    access_log_reload_rx: Option<mpsc::Receiver<NginoraConfig>>,
     acme_renew_rx: Option<mpsc::Receiver<String>>,
 }
 
@@ -731,14 +890,22 @@ impl BackgroundService for PostBootstrapLifecycleService {
             .metrics
             .set_snapshot_epoch(self.orchestrator.active_snapshot().epoch);
 
-        let (maybe_activator, maybe_reopen_rx, maybe_acme_renew_rx) = match self.init_slots.lock() {
-            Ok(mut g) => (
-                g.telemetry_activator.take(),
-                g.reopen_rx.take(),
-                g.acme_renew_rx.take(),
-            ),
-            Err(_) => (None, None, None),
-        };
+        let (maybe_activator, maybe_reopen_rx, maybe_access_reload_rx, maybe_acme_renew_rx) =
+            match self.init_slots.lock() {
+                Ok(mut g) => (
+                    g.telemetry_activator.take(),
+                    g.reopen_rx.take(),
+                    g.access_log_reload_rx.take(),
+                    g.acme_renew_rx.take(),
+                ),
+                Err(_) => (None, None, None, None),
+            };
+
+        if let Some(err_log) = self.telemetry.error_log()
+            && let Err(err) = err_log.reconfigure(&self.config.main.error_log, Some(&self.prefix))
+        {
+            tracing::error!(error = %err, "failed to open configured error_log target");
+        }
 
         // 2. Activate deferred disk `access_log` (`O_NOFOLLOW` + `0640`) and OTLP/HTTP background
         // exporter now that privileges have been dropped (`NGN-SEC-061`).
@@ -869,6 +1036,14 @@ impl BackgroundService for PostBootstrapLifecycleService {
             None
         };
 
+        // 5b. Spawn cluster state synchronizer (`cluster {}`) when configured alongside Admin API.
+        let cluster_sync_handle = if self.config.cluster.is_some() && self.admin_enabled {
+            let sync_client = ClusterSyncClient::new(Arc::clone(&self.coordinator));
+            Some(sync_client.spawn(shutdown.clone()))
+        } else {
+            None
+        };
+
         // 6. Initialize Automated TLS (`AcmeManager` + `RenewalScheduler` + ALPN-01 bridge) when
         // `acme {}` or `acme on;` virtual hosts are configured (`NGN-SEC-061`).
         let mut acme_renewal_handle: Option<RenewalHandle> = None;
@@ -884,6 +1059,13 @@ impl BackgroundService for PostBootstrapLifecycleService {
                 .with_http01_map(self.acme_http01_map.clone())
                 .with_alpn01_map(alpn01_map.clone())
                 .with_update_sink(sink);
+            if let Ok(transport) = ReqwestDnsHttpTransport::try_new() {
+                builder = builder.with_dns_http_transport(Arc::new(transport));
+            }
+            if let Some(ref acme_cfg) = resolved_cfg.acme {
+                builder =
+                    builder.with_dns01_config(Dns01ProviderConfig::from_acme_config(acme_cfg));
+            }
 
             match build_dns01_provider_from_env_and_config(&resolved_cfg) {
                 Ok(Some(dns_provider)) => {
@@ -957,7 +1139,32 @@ impl BackgroundService for PostBootstrapLifecycleService {
 
         notifier.notify_ready();
 
-        // 8. Serve SIGUSR1 log-reopen events until Pingora broadcasts server shutdown
+        // 8. Serve SIGUSR1 log-reopen & SIGHUP scoped access_log reload events until shutdown.
+        let access_reload_task = maybe_access_reload_rx.map(|mut rx| {
+            let telem = Arc::clone(&self.telemetry);
+            let prefix = self.prefix.clone();
+            let mut sd = shutdown.clone();
+            tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        changed = sd.changed() => {
+                            if changed.is_err() || *sd.borrow() {
+                                break;
+                            }
+                        }
+                        maybe_cfg = rx.recv() => {
+                            let Some(next_cfg) = maybe_cfg else {
+                                break;
+                            };
+                            if let Err(err) = telem.reconfigure_access_logs(&next_cfg, Some(&prefix)).await {
+                                tracing::error!(error = %err, "failed to reconfigure scoped access_log pipelines");
+                            }
+                        }
+                    }
+                }
+            })
+        });
+
         if let Some(mut rx) = maybe_reopen_rx {
             loop {
                 tokio::select! {
@@ -972,6 +1179,11 @@ impl BackgroundService for PostBootstrapLifecycleService {
                                 if let Err(err) = self.telemetry.reopen_logs().await {
                                     tracing::error!(error = %err, "failed to reopen telemetry access_log files");
                                 }
+                                if let Some(err_log) = self.telemetry.error_log()
+                                    && let Err(err) = err_log.reopen()
+                                {
+                                    tracing::error!(error = %err, "failed to reopen error_log file");
+                                }
                             }
                             None => {
                                 let _ = shutdown.changed().await;
@@ -985,8 +1197,14 @@ impl BackgroundService for PostBootstrapLifecycleService {
             let _ = shutdown.changed().await;
         }
 
-        // 9. Cleanly stop ACME scheduler/workers, flush access logs & OTLP spans, stop isolated
+        // 9. Cleanly stop background tasks, flush access logs & OTLP spans, stop isolated
         // Admin API, and preserve PID file ownership on Tier-2 handoff.
+        if let Some(ct) = cluster_sync_handle {
+            ct.abort();
+        }
+        if let Some(at) = access_reload_task {
+            at.abort();
+        }
         if let Some(rh) = acme_renewal_handle {
             let _ = rh.shutdown().await;
         }
@@ -1014,8 +1232,23 @@ impl BackgroundService for PostBootstrapLifecycleService {
     }
 }
 
-/// Initializes structured `tracing` subscriber once per process.
+/// Initializes structured `tracing` subscriber once per process, returning an [`ErrorLogHandle`]
+/// for dynamic filter reload and `SIGUSR1` reopening.
 pub fn init_tracing(cfg: &NginoraConfig) {
+    let _ = init_tracing_with_error_log(cfg);
+}
+
+fn init_tracing_with_error_log(cfg: &NginoraConfig) -> Option<ErrorLogHandle> {
+    // Initialize with `stderr` pre-fork so zero root-owned log files are opened before Pingora
+    // drops privileges; `PostBootstrapLifecycleService` immediately reconfigures the target.
+    let pre_fork_cfg = ErrorLogConfig {
+        target: "stderr".to_owned(),
+        level: cfg.main.error_log.level.clone(),
+    };
+    if let Ok(handle) = ErrorLogHandle::init_global(&pre_fork_cfg, None, true) {
+        return Some(handle);
+    }
+
     let default_level = match cfg.main.error_log.level.as_str() {
         "debug" => "debug",
         "info" | "notice" => "info",
@@ -1032,6 +1265,127 @@ pub fn init_tracing(cfg: &NginoraConfig) {
         .with_target(false)
         .with_writer(std::io::stderr)
         .try_init();
+    None
+}
+
+#[derive(Default)]
+struct ParsedPromStats {
+    total_http_requests: u64,
+    status_2xx: u64,
+    status_3xx: u64,
+    status_4xx: u64,
+    status_5xx: u64,
+    status_other: u64,
+    cache_by_zone: HashMap<String, (u64, u64, u64)>,
+}
+
+fn extract_prom_label<'a>(line: &'a str, key: &str) -> Option<&'a str> {
+    let needle = format!("{key}=\"");
+    let start = line.find(&needle)?.checked_add(needle.len())?;
+    let rest = line.get(start..)?;
+    let end = rest.find('"')?;
+    rest.get(..end)
+}
+
+fn parse_stats_from_prometheus(text: &str) -> ParsedPromStats {
+    let mut out = ParsedPromStats::default();
+    for line in text.lines() {
+        if line.starts_with('#') || line.trim().is_empty() {
+            continue;
+        }
+        if line.starts_with("nginora_http_requests_total{") {
+            let Some(val_str) = line.rsplit_once(' ').map(|(_, v)| v.trim()) else {
+                continue;
+            };
+            let count = val_str
+                .parse::<f64>()
+                .ok()
+                .map_or(0, |f| if f.is_sign_positive() { f as u64 } else { 0 });
+            out.total_http_requests = out.total_http_requests.saturating_add(count);
+            match extract_prom_label(line, "status_class") {
+                Some("2xx") => out.status_2xx = out.status_2xx.saturating_add(count),
+                Some("3xx") => out.status_3xx = out.status_3xx.saturating_add(count),
+                Some("4xx") => out.status_4xx = out.status_4xx.saturating_add(count),
+                Some("5xx") => out.status_5xx = out.status_5xx.saturating_add(count),
+                _ => out.status_other = out.status_other.saturating_add(count),
+            }
+        } else if line.starts_with("nginora_cache_requests_total{") {
+            let Some(val_str) = line.rsplit_once(' ').map(|(_, v)| v.trim()) else {
+                continue;
+            };
+            let count = val_str
+                .parse::<f64>()
+                .ok()
+                .map_or(0, |f| if f.is_sign_positive() { f as u64 } else { 0 });
+            if let Some(zone) = extract_prom_label(line, "zone") {
+                let entry = out
+                    .cache_by_zone
+                    .entry(zone.to_owned())
+                    .or_insert((0, 0, 0));
+                match extract_prom_label(line, "status") {
+                    Some("HIT") | Some("REVALIDATED") => {
+                        entry.0 = entry.0.saturating_add(count);
+                    }
+                    Some("MISS") | Some("EXPIRED") => {
+                        entry.1 = entry.1.saturating_add(count);
+                    }
+                    _ => {
+                        entry.2 = entry.2.saturating_add(count);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn resolve_h3_loopback_addr(cfg: &NginoraConfig) -> SocketAddr {
+    let normalize_bind = |addr: SocketAddr| -> SocketAddr {
+        match addr {
+            SocketAddr::V4(v4) if v4.ip().is_unspecified() => {
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), v4.port())
+            }
+            SocketAddr::V6(v6) if v6.ip().is_unspecified() => {
+                SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), v6.port())
+            }
+            other => other,
+        }
+    };
+    let mut fallback: Option<SocketAddr> = None;
+    for srv in &cfg.http.servers {
+        for l in &srv.listens {
+            if l.quic || l.addr.starts_with("unix:") {
+                continue;
+            }
+            if let Ok(sock) = l.addr.parse::<SocketAddr>() {
+                let norm = normalize_bind(sock);
+                if !l.ssl {
+                    return norm;
+                }
+                if fallback.is_none() {
+                    fallback = Some(norm);
+                }
+            }
+        }
+    }
+    fallback.unwrap_or_else(|| SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 80))
+}
+
+fn collect_quic_listen_addrs(cfg: &NginoraConfig) -> Result<Vec<SocketAddr>, CliError> {
+    let mut addrs = Vec::new();
+    for srv in &cfg.http.servers {
+        for l in &srv.listens {
+            if l.quic {
+                let parsed: SocketAddr = l.addr.parse().map_err(|e| {
+                    CliError::Validation(format!("invalid QUIC listen address '{}': {e}", l.addr))
+                })?;
+                if !addrs.contains(&parsed) {
+                    addrs.push(parsed);
+                }
+            }
+        }
+    }
+    Ok(addrs)
 }
 
 /// Bootstraps and runs the Pingora Data Plane + Control Plane server process using
@@ -1053,7 +1407,7 @@ pub fn run_server_process(cli: &Cli) -> Result<(), CliError> {
         validated.config.main.daemon = true;
     }
 
-    init_tracing(&validated.config);
+    let error_log_handle = init_tracing_with_error_log(&validated.config);
 
     // 1. Load optional ACME HTTP-01 challenge seed map and hardened `0600` RuntimeOverlay
     let acme_http01_map = load_acme_http01_seed_from_env()?;
@@ -1076,6 +1430,9 @@ pub fn run_server_process(cli: &Cli) -> Result<(), CliError> {
     let (telemetry_raw, telemetry_activator) =
         TelemetryHandle::prepare_pre_runtime(&validated.config)
             .map_err(|e| CliError::Io(format!("failed to initialize telemetry pipeline: {e}")))?;
+    if let Some(el) = error_log_handle {
+        telemetry_raw.attach_error_log(el);
+    }
     let telemetry = Arc::new(telemetry_raw);
 
     let engine = ProxyRuntimeEngine::bootstrap(
@@ -1100,9 +1457,34 @@ pub fn run_server_process(cli: &Cli) -> Result<(), CliError> {
     let pid_handoff_flag = Arc::new(AtomicBool::new(false));
     let pid_guard_slot: Arc<Mutex<Option<PidFileGuard>>> = Arc::new(Mutex::new(None));
     let (reopen_tx, reopen_rx) = mpsc::channel(8);
+    let (access_reload_tx, access_reload_rx) = mpsc::channel(8);
     let (acme_renew_tx, acme_renew_rx) = mpsc::channel(32);
     let acme_manager_slot = Arc::new(OnceLock::new());
     let acme_wake_slot = Arc::new(OnceLock::new());
+
+    let stream_snapshot_sw = if let Some(ref stream_cfg) = validated.config.stream
+        && !stream_cfg.servers.is_empty()
+    {
+        Some(Arc::new(ArcSwap::from_pointee(
+            CompiledStreamSnapshot::compile_with_maps(
+                stream_cfg,
+                &validated.config.http.maps,
+                Some(&initial_overlay),
+                1,
+            ),
+        )))
+    } else {
+        None
+    };
+
+    let quic_addrs = collect_quic_listen_addrs(&validated.config)?;
+    let http3_cert_store_sw = if !quic_addrs.is_empty() {
+        let store = Http3CertStore::from_nginora_config(&validated.config)
+            .map_err(|e| CliError::Validation(format!("failed to load HTTP/3 certs: {e}")))?;
+        Some(Arc::new(ArcSwap::from_pointee(store)))
+    } else {
+        None
+    };
 
     let admin_enabled = validated.config.admin_api.is_some();
     let resolved_admin = validated
@@ -1113,7 +1495,7 @@ pub fn run_server_process(cli: &Cli) -> Result<(), CliError> {
             resolve_admin_config_paths(cfg, &cli.prefix)
         });
 
-    let hooks = Arc::new(ProxyAdminRuntimeHooks::from_init(ProxyAdminHooksInit {
+    let mut hooks_builder = ProxyAdminRuntimeHooks::from_init(ProxyAdminHooksInit {
         compiler: engine.compiler.clone(),
         snapshot: Arc::clone(&engine.snapshot),
         telemetry: Arc::clone(&telemetry),
@@ -1124,7 +1506,15 @@ pub fn run_server_process(cli: &Cli) -> Result<(), CliError> {
         acme_manager: Arc::clone(&acme_manager_slot),
         acme_renew_tx,
         acme_wake: Arc::clone(&acme_wake_slot),
-    }));
+    })
+    .with_access_log_reload_tx(access_reload_tx);
+    if let Some(ref ss) = stream_snapshot_sw {
+        hooks_builder = hooks_builder.with_stream_snapshot(Arc::clone(ss));
+    }
+    if let Some(ref h3_cs) = http3_cert_store_sw {
+        hooks_builder = hooks_builder.with_http3_cert_store(Arc::clone(h3_cs));
+    }
+    let hooks = Arc::new(hooks_builder);
 
     let coordinator = Arc::new(ControlPlaneCoordinator::with_hooks_and_overlay(
         Arc::clone(&engine.snapshot),
@@ -1146,9 +1536,20 @@ pub fn run_server_process(cli: &Cli) -> Result<(), CliError> {
         Arc::new(TelemetryLogReopenBridge { reopen_tx }),
     );
 
-    // 4. Construct Pingora Server, register Bootstrap + Proxy Listeners + Health/DNS + Lifecycle
+    // 4. Construct Pingora Server, register Bootstrap + HTTP + Stream + HTTP/3 + Health/DNS + Lifecycle
     let pingora_opt = build_pingora_opt(cli.upgrade_mode, cli.daemon_mode);
-    let pingora_conf = build_pingora_server_conf(&validated.config, &cli.prefix);
+    let mut pingora_conf = build_pingora_server_conf(&validated.config, &cli.prefix);
+    let keepalive_sum: usize = validated
+        .config
+        .http
+        .upstreams
+        .values()
+        .filter_map(|u| u.keepalive)
+        .sum();
+    if keepalive_sum > 0 {
+        pingora_conf.upstream_keepalive_pool_size =
+            pingora_conf.upstream_keepalive_pool_size.max(keepalive_sum);
+    }
     let pid_path = resolve_prefix_path(&cli.prefix, &validated.config.main.pid);
 
     let mut server = Server::new_with_opt_and_conf(Some(pingora_opt), pingora_conf);
@@ -1163,6 +1564,23 @@ pub fn run_server_process(cli: &Cli) -> Result<(), CliError> {
         .chain(attached_services.background_handles.iter())
     {
         handle.add_dependency(&bootstrap_handle);
+    }
+
+    let mut extra_listener_handles = Vec::new();
+    if let Some(ss) = stream_snapshot_sw {
+        let stream_svc = StreamProxyService::new(ss);
+        let stream_handle = server.add_service(stream_svc);
+        stream_handle.add_dependency(&bootstrap_handle);
+        extra_listener_handles.push(stream_handle);
+    }
+    if let Some(h3_cs) = http3_cert_store_sw {
+        let h3_backend = Arc::new(LoopbackHttp1Backend::new(resolve_h3_loopback_addr(
+            &validated.config,
+        )));
+        let h3_svc = Http3Service::new(quic_addrs, h3_cs, h3_backend);
+        let h3_handle = server.add_service(h3_svc);
+        h3_handle.add_dependency(&bootstrap_handle);
+        extra_listener_handles.push(h3_handle);
     }
 
     let lifecycle_svc = background_service(
@@ -1184,6 +1602,7 @@ pub fn run_server_process(cli: &Cli) -> Result<(), CliError> {
             init_slots: Mutex::new(PostBootstrapInitSlots {
                 telemetry_activator: Some(telemetry_activator),
                 reopen_rx: Some(reopen_rx),
+                access_log_reload_rx: Some(access_reload_rx),
                 acme_renew_rx: Some(acme_renew_rx),
             }),
             pid_guard_slot: Arc::clone(&pid_guard_slot),
@@ -1193,6 +1612,7 @@ pub fn run_server_process(cli: &Cli) -> Result<(), CliError> {
     let lifecycle_handle = server.add_service(lifecycle_svc);
     lifecycle_handle.add_dependency(&bootstrap_handle);
     lifecycle_handle.add_dependencies(&attached_services.listener_handles);
+    lifecycle_handle.add_dependencies(&extra_listener_handles);
 
     let signal_watch = NginoraSignalWatch::new(orchestrator);
     let run_args = RunArgs {
@@ -1209,4 +1629,87 @@ pub fn run_server_process(cli: &Cli) -> Result<(), CliError> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nginora_config::compile_from_str;
+
+    type TestResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
+
+    #[test]
+    fn collect_quic_listen_addrs_deduplicates_quic_listeners() -> TestResult {
+        let conf = r#"
+            http {
+                server {
+                    listen 0.0.0.0:443 quic reuseport;
+                    listen 0.0.0.0:443 ssl;
+                    server_name a.example.com;
+                    location / { return 200 "a"; }
+                }
+                server {
+                    listen 0.0.0.0:443 quic;
+                    server_name b.example.com;
+                    location / { return 200 "b"; }
+                }
+            }
+        "#;
+        let compiled = compile_from_str(conf).map_err(|d| format!("compile failed: {d:?}"))?;
+        let quic_addrs = collect_quic_listen_addrs(&compiled.config)?;
+        assert_eq!(quic_addrs.len(), 1);
+        assert_eq!(quic_addrs.first().map(SocketAddr::port), Some(443));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn runtime_hooks_stats_sample_and_waf_reload_work() -> TestResult {
+        let conf = r#"
+            http {
+                proxy_cache_path /tmp/nginora_cli_runtime_test_cache keys_zone=mycache:2m max_size=16m;
+                server {
+                    listen 127.0.0.1:18200;
+                    server_name runtime.example.com;
+                    location / {
+                        return 200 "ok";
+                    }
+                }
+            }
+        "#;
+        let compiled = compile_from_str(conf).map_err(|d| format!("compile failed: {d:?}"))?;
+        let telemetry = Arc::new(TelemetryHandle::minimal()?);
+        let engine = ProxyRuntimeEngine::bootstrap(
+            1,
+            &compiled.config,
+            &RuntimeOverlay::default(),
+            Arc::clone(&telemetry),
+            Http01ChallengeMap::new(),
+        )?;
+
+        let (_acme_tx, _acme_rx) = mpsc::channel(4);
+        let hooks = ProxyAdminRuntimeHooks::from_init(ProxyAdminHooksInit {
+            compiler: engine.compiler.clone(),
+            snapshot: Arc::clone(&engine.snapshot),
+            telemetry,
+            active_requests: Arc::clone(&engine.active_requests),
+            prefix: PathBuf::from("."),
+            global_directives: None,
+            strict: false,
+            acme_manager: Arc::new(OnceLock::new()),
+            acme_renew_tx: _acme_tx,
+            acme_wake: Arc::new(OnceLock::new()),
+        });
+
+        let snap = engine.snapshot.load_full();
+        let sample = hooks.stats_sample(&snap);
+        assert_eq!(sample.active_connections, 0);
+        assert_eq!(sample.cache_zones.len(), 1);
+
+        let waf_reload_res = hooks.reload_waf_rules(&snap);
+        assert!(
+            waf_reload_res.is_ok(),
+            "unexpected error: {waf_reload_res:?}"
+        );
+        Ok(())
+    }
 }
