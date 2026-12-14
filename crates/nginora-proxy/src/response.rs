@@ -3917,6 +3917,40 @@ impl SubFilterStream<'_> {
     }
 }
 
+/// Owned streaming chunk-boundary-safe `sub_filter` processor holding an `Arc<SubFilterRuntime>`
+/// for `'static` contexts such as Pingora [`crate::proxy::NginoraCtx`].
+#[derive(Debug, Clone)]
+pub struct OwnedSubFilterStream {
+    runtime: Arc<SubFilterRuntime>,
+    tail: Vec<u8>,
+    passthrough: bool,
+}
+
+impl OwnedSubFilterStream {
+    /// Creates an owned streaming processor backed by `runtime`.
+    #[must_use]
+    pub const fn new(runtime: Arc<SubFilterRuntime>) -> Self {
+        Self {
+            runtime,
+            tail: Vec::new(),
+            passthrough: false,
+        }
+    }
+
+    /// Feeds one body chunk (`end_of_stream = true` on final chunk) and returns transformed bytes.
+    pub fn feed_chunk(&mut self, chunk: &[u8], end_of_stream: bool) -> Bytes {
+        let mut inner = SubFilterStream {
+            runtime: &self.runtime,
+            tail: std::mem::take(&mut self.tail),
+            passthrough: self.passthrough,
+        };
+        let out = inner.feed_chunk(chunk, end_of_stream);
+        self.tail = inner.tail;
+        self.passthrough = inner.passthrough;
+        out
+    }
+}
+
 // ============================================================================
 // `stub_status` Atomic Counters & Exact Nginx Plain-Text Renderer
 // ============================================================================
