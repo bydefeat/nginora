@@ -1486,7 +1486,7 @@ mod tests {
 
         let mut opts = OrchestratorOptions::new(conf_path, dir.path().to_path_buf());
         opts.binary_path = Some(script_path);
-        opts.upgrade_child_check_delay = Duration::from_millis(500);
+        opts.upgrade_child_check_delay = Duration::from_secs(3);
 
         let pid_handoff = Arc::new(AtomicBool::new(false));
         let orch = SignalOrchestrator::bootstrap(
