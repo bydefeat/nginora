@@ -26,12 +26,13 @@ use nginora_config::{
     UpstreamServerConfig, WafConfig, WafMode, WafRuleset, compile_from_str,
 };
 use nginora_proxy::{
-    AsyncDnsResolver, CacheManager, CertSource, CertStore, CompiledCert, CompiledHeaderTemplate,
-    CompiledResponsePolicy, ContentEncoding, NginoraProxy, PeerRuntime, PeerSelectInput,
-    ProxyRuntimeEngine, RuntimeSnapshot, SnapshotCompiler, UpstreamPool, check_ssrf_cidrs,
-    compress_full_body, compute_nginx_ip_hash, expand_template_into, probe_peer_once,
-    resolve_inherited_headers,
+    AsyncDnsResolver, CacheManager, CompiledHeaderTemplate, CompiledResponsePolicy,
+    ContentEncoding, NginoraProxy, PeerRuntime, PeerSelectInput, ProxyRuntimeEngine,
+    RuntimeSnapshot, SnapshotCompiler, UpstreamPool, check_ssrf_cidrs, compress_full_body,
+    compute_nginx_ip_hash, expand_template_into, probe_peer_once, resolve_inherited_headers,
 };
+#[cfg(feature = "tls-openssl")]
+use nginora_proxy::{CertSource, CertStore, CompiledCert};
 use nginora_telemetry::TelemetryHandle;
 use nginora_waf::{BodyGateDecision, CHALLENGE_VERIFY_PATH, solve_pow};
 use pingora_core::protocols::Stream;
@@ -42,6 +43,7 @@ use tokio::net::TcpListener;
 
 type TestResult = Result<(), Box<dyn StdError + Send + Sync>>;
 
+#[cfg(feature = "tls-openssl")]
 fn generate_self_signed_pem(
     domains: &[&str],
 ) -> Result<(Vec<u8>, Vec<u8>), Box<dyn StdError + Send + Sync>> {
@@ -111,6 +113,7 @@ async fn read_raw_response(
 // 1. TLS SNI `CertStore` & RFC 9525 Single-Label Wildcard Tests
 // ============================================================================
 
+#[cfg(feature = "tls-openssl")]
 #[tokio::test]
 async fn tls_cert_store_rfc9525_wildcard_exact_and_alpn_challenge() -> TestResult {
     let (exact_pem, exact_key) = generate_self_signed_pem(&["api.example.com"])?;

@@ -11,13 +11,18 @@
 //! `NGN-SEC-002`, `003`, `004`, `005`, `007`, `008`, `009`, `011`, `019`, `020`, `021`, `022`,
 //! `023`, `024`, `030`, `034`, `035`, `036`, `037`, `044`, `047`, `054`, `055`, `056`, `061`, `067`.
 
+#[cfg(feature = "tls-openssl")]
+use std::collections::BTreeMap;
+#[cfg(all(not(feature = "tls-openssl"), feature = "cache"))]
 use std::collections::BTreeMap;
 use std::error::Error as StdError;
 use std::io::Write as StdWrite;
-use std::net::{IpAddr, SocketAddr as InetSocketAddr};
-#[cfg(unix)]
+use std::net::IpAddr;
+#[cfg(feature = "tls-openssl")]
+use std::net::SocketAddr as InetSocketAddr;
+#[cfg(all(unix, feature = "tls-openssl"))]
 use std::os::unix::fs::PermissionsExt;
-#[cfg(unix)]
+#[cfg(all(unix, feature = "tls-openssl"))]
 use std::os::unix::net::UnixStream as StdUnixStream;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -27,32 +32,60 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use flate2::Compression;
 use flate2::write::ZlibEncoder;
+#[cfg(not(feature = "tls-openssl"))]
+use http::header;
+#[cfg(feature = "tls-openssl")]
 use http::header::{self, HeaderName, HeaderValue};
 use ipnet::IpNet;
 use nginora_acme::Http01ChallengeMap;
+#[cfg(all(not(feature = "tls-openssl"), feature = "cache"))]
+use nginora_config::CacheZoneConfig;
+#[cfg(feature = "tls-openssl")]
 use nginora_config::{
-    AccessLogConfig, AccessRule, AuthRequestConfig, CacheZoneConfig, DisableSymlinks, DurationSpec,
-    FastCgiConfig, HeaderDirective, IpBanEntry, LargeClientHeaderBuffers, LimitExceptConfig,
-    LimitReqDirective, LimitReqZoneConfig, ListenConfig, LocationConfig, LocationModifier,
-    MirrorConfig, NginoraConfig, OnBodyLimit, ProxySslConfig, RateSpec, ReturnDirective,
-    RuntimeOverlay, SecretString, ServerConfig, SizeBytes, SslConfig, StaticFileConfig, WafConfig,
-    WafMode, WafRuleset, compile_from_str,
+    AccessLogConfig, AccessRule, CacheZoneConfig, DurationSpec, IpBanEntry,
+    LargeClientHeaderBuffers, LimitExceptConfig, LimitReqDirective, LimitReqZoneConfig,
+    ProxySslConfig, RateSpec, SecretString, SslConfig,
 };
+use nginora_config::{
+    AuthRequestConfig, DisableSymlinks, FastCgiConfig, HeaderDirective, ListenConfig,
+    LocationConfig, LocationModifier, MirrorConfig, NginoraConfig, OnBodyLimit, ReturnDirective,
+    RuntimeOverlay, ServerConfig, SizeBytes, StaticFileConfig, WafConfig, WafMode, WafRuleset,
+    compile_from_str,
+};
+#[cfg(feature = "cache")]
+use nginora_proxy::compute_vary_hash;
 use nginora_proxy::{
-    AsyncDnsResolver, CacheManager, CacheStatus, CertSource, CertStore, CompiledCert,
-    CompiledDownstreamSslPolicy, MAX_DNS_CACHE_ENTRIES, NginoraTlsAccept, ProxyProtocolClientMeta,
-    ProxyRuntimeEngine, TlsCertError, TlsConnectionMeta, check_ssrf_cidrs, compute_vary_hash,
+    AsyncDnsResolver, MAX_DNS_CACHE_ENTRIES, ProxyRuntimeEngine, check_ssrf_cidrs,
+};
+#[cfg(feature = "tls-openssl")]
+use nginora_proxy::{
+    CacheManager, CacheStatus, CertSource, CertStore, CompiledCert, CompiledDownstreamSslPolicy,
+    NginoraTlsAccept, ProxyProtocolClientMeta, TlsCertError, TlsConnectionMeta,
     configure_tls_acceptor_builder, is_rfc9111_response_cacheable,
 };
+#[cfg(all(not(feature = "tls-openssl"), feature = "cache"))]
+use nginora_proxy::{CacheManager, CacheStatus, is_rfc9111_response_cacheable};
 use nginora_telemetry::TelemetryHandle;
+#[cfg(feature = "tls-openssl")]
 use nginora_waf::{AsnAcl, AsnRangeEntry, CHALLENGE_VERIFY_PATH};
+#[cfg(feature = "tls-openssl")]
 use openssl::ssl::{SslAcceptor, SslConnector, SslMethod, SslVerifyMode};
+#[cfg(not(feature = "tls-openssl"))]
+use pingora_core::protocols::Stream;
+#[cfg(feature = "tls-openssl")]
 use pingora_core::protocols::raw_connect::ProxyDigest;
+#[cfg(feature = "tls-openssl")]
 use pingora_core::protocols::tls::server::handshake_with_callback;
+#[cfg(feature = "tls-openssl")]
 use pingora_core::protocols::{Digest, Ssl, Stream};
-use pingora_http::{RequestHeader, ResponseHeader};
+use pingora_http::RequestHeader;
+#[cfg(any(feature = "tls-openssl", feature = "cache"))]
+use pingora_http::ResponseHeader;
 use pingora_proxy::{ProxyHttp, Session};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
+#[cfg(not(feature = "tls-openssl"))]
+use tokio::net::{TcpListener, UnixListener};
+#[cfg(feature = "tls-openssl")]
 use tokio::net::{TcpListener, UnixListener, UnixStream as TokioUnixStream};
 
 type TestResult<T = ()> = Result<T, Box<dyn StdError + Send + Sync>>;
@@ -65,6 +98,7 @@ fn temp_test_dir(tag: &str) -> PathBuf {
     ))
 }
 
+#[cfg(feature = "tls-openssl")]
 fn generate_ca_and_leaf_pem(
     ca_cn: &str,
     leaf_cn: &str,
@@ -170,6 +204,7 @@ async fn create_loopback_session(raw_request: &[u8]) -> TestResult<(Session, Dup
     Ok((session, client_sock))
 }
 
+#[cfg(feature = "tls-openssl")]
 async fn create_loopback_session_with_digest(
     raw_request: &[u8],
     digest: Digest,
@@ -192,6 +227,7 @@ async fn read_raw_response(client: &mut DuplexStream) -> TestResult<String> {
 // 1. NGN-SEC-002, 008, 036, 037, 054, 061: TLS mTLS, ALPN-01 Gating, Coalescing & Key Security
 // ============================================================================
 
+#[cfg(feature = "tls-openssl")]
 #[tokio::test]
 async fn sec_002_008_036_037_054_tls_mtls_alpn01_coalescing_keymatch_and_permissions() -> TestResult
 {
@@ -741,6 +777,7 @@ async fn sec_002_008_036_037_054_tls_mtls_alpn01_coalescing_keymatch_and_permiss
 // 2. NGN-SEC-003: RFC 9111 Shared-Cache Safety, Vary, Port Key & Epoch Purge
 // ============================================================================
 
+#[cfg(feature = "cache")]
 #[tokio::test]
 async fn sec_003_cache_rfc9111_vary_bypass_port_key_and_epoch_purge() -> TestResult {
     // 2a. RFC 9111 cacheability filter
@@ -1685,6 +1722,7 @@ async fn sec_009_022_044_047_chunked_compressed_waf_fastcgi_cookies_and_undersco
 //    Unified `try_files` Redirects, Upstream mTLS, CRLF Header Fail-Closed & Lifecycle
 // ============================================================================
 
+#[cfg(feature = "tls-openssl")]
 #[tokio::test]
 async fn sec_011_019_020_021_023_024_030_034_056_061_067_routing_headers_and_lifecycle()
 -> TestResult {
@@ -2202,6 +2240,7 @@ async fn sec_011_019_020_021_023_024_030_034_056_061_067_routing_headers_and_lif
     Ok(())
 }
 
+#[cfg(feature = "tls-openssl")]
 #[tokio::test]
 async fn ssl_reject_handshake_without_static_cert_rejects_unknown_sni_on_acme_listener()
 -> TestResult {
