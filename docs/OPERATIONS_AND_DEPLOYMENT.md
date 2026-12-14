@@ -36,7 +36,13 @@ Apply with `sysctl --system`. Ensure the `nginora` service unit sets `LimitNOFIL
 
 ## 2. Packaging & Deployment
 
-### 2.1 Filesystem Standard Layout (Linux / FHS)
+### 2.1 Multi-Arch Packages & Filesystem Standard Layout (Linux / FHS)
+
+Prebuilt release artifacts (`scripts/release.sh`, `.github/workflows/release.yml`, and `scripts/install.sh`) ship for **both `x86_64` (`amd64`) and `aarch64` (`arm64`)** Linux targets:
+- **Debian / Ubuntu (`.deb`)**: `nginora_<ver>-1_amd64.deb`, `nginora_<ver>-1_arm64.deb`
+- **RHEL / Rocky / Fedora (`.rpm`)**: `nginora-<ver>-1.x86_64.rpm`, `nginora-<ver>-1.aarch64.rpm`
+- **Portable Archives (`.tar.gz`)**: `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`
+- **Multi-Arch OCI Image**: `linux/amd64` and `linux/arm64` distroless images built from [Dockerfile](../Dockerfile) + `packaging/docker/nginora.conf`
 
 | Path | Ownership & Mode | Purpose |
 | :--- | :--- | :--- |
@@ -56,19 +62,29 @@ Use the hardened unit file at [examples/deploy/nginora.service](../examples/depl
 - Runs as unprivileged user `nginora` with `SupplementaryGroups=nginora-admin` (allowing `0660` group ownership on `/run/nginora/admin.sock` without `EPERM`), `AmbientCapabilities=CAP_NET_BIND_SERVICE`, and strict sandboxing (`ProtectSystem=strict`, `NoNewPrivileges=true`, `PrivateTmp=true`).
 - `ExecStartPre=/usr/bin/nginora -t -q -c /etc/nginora/nginora.conf` prevents broken configs from restarting the daemon.
 - `ExecReload=/usr/bin/nginora -s reload` triggers Tier-1 zero-downtime `ArcSwap` reload (with pre-validation).
+- **Classic `daemon on;` Tier-2 Upgrades (`nginora -s upgrade` / `SIGUSR2`)**: When running with `daemon on;`, Pingora's pre-Tokio `daemonize()` performs a POSIX double-fork where the intermediate child exits `0` and the grandchild daemon writes the new PID file and binds `upgrade_sock` (on Linux). `SignalOrchestrator` detects `daemon on;`, treats the intermediate `0` exit as expected, verifies grandchild PID transition (`new_pid != old_pid`), and waits for `upgrade_sock` readiness before draining active connections in the old master.
 
 ### 2.3 Hardened Multi-Stage Container (`Dockerfile`)
-Builds with `--features openssl-vendored` (statically linking OpenSSL so the runtime binary has zero external `libssl.so.3` dependency inside `distroless/cc-debian12:nonroot`; alternatively use `--features tls-rustls`):
+Builds multi-arch (`linux/amd64`, `linux/arm64`) with `--features openssl-vendored` (statically linking OpenSSL so the runtime binary has zero external `libssl.so.3` dependency inside `distroless/cc-debian12:nonroot`; alternatively use `--features tls-rustls`):
 ```dockerfile
 # Stage 1: Build (statically vendored OpenSSL for distroless compatibility)
 FROM rust:1.85-bookworm AS builder
 WORKDIR /src
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    pkg-config perl cmake clang \
+    && rm -rf /var/lib/apt/lists/*
 COPY . .
-RUN cargo build --release --locked --bin nginora --features openssl-vendored
+RUN cargo build --release --locked --bin nginora --features openssl-vendored \
+    && install -d -m 0750 /etc/nginora /etc/nginora/conf.d /tmp/nginora \
+    && install -m 0640 /src/packaging/docker/nginora.conf /etc/nginora/nginora.conf \
+    && /src/target/release/nginora -V \
+    && /src/target/release/nginora -t -c /etc/nginora/nginora.conf
 
 # Stage 2: Minimal Runtime (Distroless Debian nonroot — includes ca-certificates)
 FROM gcr.io/distroless/cc-debian12:nonroot
 COPY --from=builder /src/target/release/nginora /usr/bin/nginora
+COPY --from=builder --chown=65532:65532 /etc/nginora /etc/nginora
+COPY --from=builder --chown=65532:65532 /tmp/nginora /tmp/nginora
 USER 65532:65532
 EXPOSE 8080 8443 9100
 ENTRYPOINT ["/usr/bin/nginora"]
@@ -114,7 +130,7 @@ CMD ["-c", "/etc/nginora/nginora.conf", "-g", "daemon off; shutdown_on_sigterm g
 - **Reload Validation Failure**: `increase(nginora_config_reload_total{result="err"}[5m]) > 0`.
 - **Access Log Backpressure**: `increase(nginora_access_log_dropped_total[5m]) > 0`.
 
-### 3.3 Structured JSON Access Log Schema
+### 3.3 Structured JSON Access Log, `syslog:`, Reopenable `error_log` & OTLP Tracing
 Enabled with `access_log /var/log/nginora/access.jsonl format=json buffer=64k flush=5s;`:
 ```json
 {
@@ -142,6 +158,20 @@ Enabled with `access_log /var/log/nginora/access.jsonl format=json buffer=64k fl
   "ja4": "t13d1516h2_8daaf6152771_e5627efa2ab1"
 }
 ```
+
+### 3.4 Live Monitoring: `nginora top`, `/dashboard`, `syslog:` & OTLP Tracing
+- **Terminal Live Dashboard (`nginora top`)**: Polls `GET /v1/stats` (with automatic `GET /v1/status` fallback) over Unix socket or HTTPS Admin API:
+  ```bash
+  nginora top                                        # Live ANSI dashboard via /run/nginora/admin.sock
+  nginora top --interval 500                         # 500ms refresh (min 100ms)
+  nginora top --admin-url https://127.0.0.1:9443 --token "$NGINORA_ADMIN_TOKEN"
+  nginora top --once                                 # Single frame & exit 0
+  nginora top --json                                 # Raw JSON telemetry snapshot & exit 0
+  ```
+- **Embedded SRE Web Dashboard (`GET /dashboard`)**: Served directly by `nginora-admin` (dark-mode UI visualizing RPS, status buckets, upstream health/latencies, WAF counters, cache hit rates, certificate expiry countdowns, and `cluster {}` peer sync).
+- **Syslog Transport & Atomic Log Reopen**: Both `access_log` (scoped per `http`/`server`/`location`) and `error_log` support `syslog:server=<host|unix:/path>` RFC 3164 datagrams and `SIGUSR1` (`nginora -s reopen`) atomic FD rotation via `ArcSwap` without dropping entries.
+- **OpenTelemetry Tracing (`tracing {}`)**: Supports both **OTLP/gRPC (`:4317`)** (`/opentelemetry.proto.collector.trace.v1.TraceService/Export`) and **OTLP/HTTP (`:4318`)** JSON batch export with W3C `traceparent`/`tracestate` propagation.
+- **Nginx `stub_status`**: Enable `stub_status;` inside a `server` or `location` block for classic plain-text active connection and request counters.
 
 ---
 
