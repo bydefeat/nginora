@@ -715,58 +715,23 @@ impl FastCgiResponseStream {
         }
 
         loop {
-            let record = match if let Some(handle) =
-                self.stdin_task.as_mut().and_then(StdinTaskGuard::join_mut)
-            {
-                tokio::select! {
-                    rec_res = read_next_record_timeout(
-                        self.split_read.as_mut(),
-                        self.conn.as_mut(),
-                        self.read_timeout,
-                    ) => Some(rec_res),
-                    join_res = handle => {
-                        if let Some(mut guard) = self.stdin_task.take() {
-                            guard.disarm();
-                        }
-                        match join_res {
-                            Ok(outcome) => {
-                                if let Some(err) = outcome.error {
-                                    if outcome.broken_pipe_after_head {
-                                        self.stdin_broken_pipe = true;
-                                    } else {
-                                        self.discard_conn().await;
-                                        return Err(err);
-                                    }
-                                } else {
-                                    self.write_half = outcome.write_half;
-                                }
-                            }
-                            Err(join_err) => {
-                                self.discard_conn().await;
-                                return Err(FastCgiError::Protocol(format!(
-                                    "FastCGI stdin streaming task failed: {join_err}"
-                                )));
-                            }
-                        }
-                        None
-                    }
-                }
-            } else {
-                Some(
-                    read_next_record_timeout(
-                        self.split_read.as_mut(),
-                        self.conn.as_mut(),
-                        self.read_timeout,
-                    )
-                    .await,
-                )
-            } {
-                Some(Ok(rec)) => rec,
-                Some(Err(err)) => {
+            let rec_res = read_record_with_stdin(
+                read_next_record_timeout(
+                    self.split_read.as_mut(),
+                    self.conn.as_mut(),
+                    self.read_timeout,
+                ),
+                &mut self.stdin_task,
+                &mut self.write_half,
+                &mut self.stdin_broken_pipe,
+            )
+            .await;
+            let record = match rec_res {
+                Ok(rec) => rec,
+                Err(err) => {
                     self.discard_conn().await;
                     return Err(err);
                 }
-                None => continue,
             };
 
             if record.header.request_id != self.request_id {
@@ -894,6 +859,52 @@ impl FastCgiResponseStream {
 impl StdinTaskGuard {
     fn disarm(&mut self) {
         self.0 = None;
+    }
+}
+
+/// Polls an in-flight FastCGI record read alongside the background `stdin_task` without ever
+/// cancelling or dropping `read_fut` mid-record when `stdin_task` finishes.
+async fn read_record_with_stdin<F>(
+    read_fut: F,
+    stdin_task: &mut Option<StdinTaskGuard>,
+    write_half_opt: &mut Option<FastCgiWriteHalf>,
+    stdin_broken_pipe: &mut bool,
+) -> Result<crate::protocol::Record, FastCgiError>
+where
+    F: std::future::Future<Output = Result<crate::protocol::Record, FastCgiError>>,
+{
+    tokio::pin!(read_fut);
+    loop {
+        if let Some(handle) = stdin_task.as_mut().and_then(StdinTaskGuard::join_mut) {
+            tokio::select! {
+                rec_res = &mut read_fut => return rec_res,
+                join_res = handle => {
+                    if let Some(mut guard) = stdin_task.take() {
+                        guard.disarm();
+                    }
+                    match join_res {
+                        Ok(outcome) => {
+                            if let Some(err) = outcome.error {
+                                if outcome.broken_pipe_after_head {
+                                    *stdin_broken_pipe = true;
+                                } else {
+                                    return Err(err);
+                                }
+                            } else {
+                                *write_half_opt = outcome.write_half;
+                            }
+                        }
+                        Err(join_err) => {
+                            return Err(FastCgiError::Protocol(format!(
+                                "FastCGI stdin streaming task failed: {join_err}"
+                            )));
+                        }
+                    }
+                }
+            }
+        } else {
+            return read_fut.await;
+        }
     }
 }
 
@@ -1055,63 +1066,27 @@ where
     let mut stderr = BytesMut::new();
 
     loop {
-        let record = match if let Some(handle) =
-            stdin_task.as_mut().and_then(StdinTaskGuard::join_mut)
-        {
-            tokio::select! {
-                rec_res = tokio::time::timeout(options.read_timeout, read_record(&mut read_half)) => {
-                    Some(
-                        rec_res
-                            .map_err(|_| FastCgiError::ReadTimeout(options.read_timeout))
-                            .and_then(|inner| inner),
-                    )
-                }
-                join_res = handle => {
-                    if let Some(mut guard) = stdin_task.take() {
-                        guard.disarm();
-                    }
-                    match join_res {
-                        Ok(outcome) => {
-                            if let Some(err) = outcome.error {
-                                if outcome.broken_pipe_after_head {
-                                    stdin_broken_pipe = true;
-                                } else {
-                                    drop(read_half);
-                                    conn.release(false).await;
-                                    return Err(err);
-                                }
-                            } else {
-                                write_half_opt = outcome.write_half;
-                            }
-                        }
-                        Err(join_err) => {
-                            drop(read_half);
-                            conn.release(false).await;
-                            return Err(FastCgiError::Protocol(format!(
-                                "FastCGI stdin streaming task failed: {join_err}"
-                            )));
-                        }
-                    }
-                    None
-                }
-            }
-        } else {
-            Some(
+        let rec_res = read_record_with_stdin(
+            async {
                 tokio::time::timeout(options.read_timeout, read_record(&mut read_half))
                     .await
                     .map_err(|_| FastCgiError::ReadTimeout(options.read_timeout))
-                    .and_then(|inner| inner),
-            )
-        } {
-            Some(Ok(rec)) => rec,
-            Some(Err(err)) => {
+                    .and_then(|inner| inner)
+            },
+            &mut stdin_task,
+            &mut write_half_opt,
+            &mut stdin_broken_pipe,
+        )
+        .await;
+        let record = match rec_res {
+            Ok(rec) => rec,
+            Err(err) => {
                 drop(stdin_task);
                 drop(read_half);
                 drop(write_half_opt);
                 conn.release(false).await;
                 return Err(err);
             }
-            None => continue,
         };
 
         if record.header.request_id != request_id {
