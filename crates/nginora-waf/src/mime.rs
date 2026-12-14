@@ -666,7 +666,7 @@ fn extract_disposition_param(header_val: &str, key: &str) -> Option<String> {
 fn is_binary_part(part_ct: Option<&str>, has_filename: bool, part_body: &[u8]) -> bool {
     if let Some(ct) = part_ct {
         let base = ct.split(';').next().unwrap_or(ct).trim();
-        if base.eq_ignore_ascii_case("application/octet-stream")
+        return base.eq_ignore_ascii_case("application/octet-stream")
             || starts_with_ignore_ascii_case(base, "image/")
             || starts_with_ignore_ascii_case(base, "video/")
             || starts_with_ignore_ascii_case(base, "audio/")
@@ -674,17 +674,10 @@ fn is_binary_part(part_ct: Option<&str>, has_filename: bool, part_body: &[u8]) -
             || base.eq_ignore_ascii_case("application/pdf")
             || base.eq_ignore_ascii_case("application/zip")
             || base.eq_ignore_ascii_case("application/gzip")
-            || base.eq_ignore_ascii_case("application/wasm")
-        {
-            return true;
-        }
-        return false;
+            || base.eq_ignore_ascii_case("application/wasm");
     }
 
-    if has_filename && looks_binary_bytes(part_body) {
-        return true;
-    }
-    false
+    has_filename && looks_binary_bytes(part_body)
 }
 
 fn looks_binary_bytes(bytes: &[u8]) -> bool {
