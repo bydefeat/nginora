@@ -919,13 +919,14 @@ pub fn parse_xml_tokens(input: &str, max_depth: usize) -> ParsedBodyTokens {
 
         // Preserve dangerous embedded HTML/XHTML tags (e.g. `<script>`, `<svg>`, `<iframe ...>`)
         // verbatim so XSS rules catch active HTML injection inside XML payloads.
-        if is_dangerous_html_tag(tag_name) && tokens.len() < MAX_EXTRACTED_TOKENS {
-            if let Some(raw_tag) = input.get(lt_pos..tag_end) {
-                tokens.push(BodyToken {
-                    kind: BodyTokenKind::XmlText,
-                    text: raw_tag.to_owned(),
-                });
-            }
+        if is_dangerous_html_tag(tag_name)
+            && tokens.len() < MAX_EXTRACTED_TOKENS
+            && let Some(raw_tag) = input.get(lt_pos..tag_end)
+        {
+            tokens.push(BodyToken {
+                kind: BodyTokenKind::XmlText,
+                text: raw_tag.to_owned(),
+            });
         }
 
         extract_xml_attributes(attr_slice, &mut tokens);
