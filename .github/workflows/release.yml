@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       version_tag:
-        description: "Version tag for dry-run verification (e.g. v0.2.0)"
+        description: "Version tag for dry-run verification (e.g. v1.1.2)"
         required: false
-        default: "v0.2.0"
+        default: "v1.1.2"
         type: string
 
 permissions:
@@ -41,7 +41,7 @@ jobs:
             VERSION_TAG="${GITHUB_REF_NAME}"
             IS_TAG_PUSH="true"
           else
-            VERSION_TAG="${{ inputs.version_tag || 'v0.2.0' }}"
+            VERSION_TAG="${{ inputs.version_tag || 'v1.1.2' }}"
             IS_TAG_PUSH="false"
           fi
           SEMVER="${VERSION_TAG#v}"
