@@ -347,7 +347,7 @@ async fn tier1_sighup_reload_zero_dropped_connections() -> Result<(), Conformanc
             let mut iter: usize = 0;
             while !stop.load(Ordering::Relaxed) {
                 iter = iter.saturating_add(1);
-                let uri = if (worker_id + iter) % 5 == 0 {
+                let uri = if (worker_id + iter).is_multiple_of(5) {
                     "/slow/op"
                 } else {
                     "/api/ping"
@@ -775,11 +775,11 @@ async fn tier2_listener_upgrade_zero_dropped_connections() -> Result<(), Conform
             body: None,
             tls_sni: None,
         };
-        if let Ok(resp) = send_raw_http1(addr_2, &probe, Duration::from_millis(500)).await {
-            if resp.status == 200 {
-                addr2_ready = true;
-                break;
-            }
+        if let Ok(resp) = send_raw_http1(addr_2, &probe, Duration::from_millis(500)).await
+            && resp.status == 200
+        {
+            addr2_ready = true;
+            break;
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
@@ -837,12 +837,11 @@ async fn tier2_listener_upgrade_zero_dropped_connections() -> Result<(), Conform
     }
 
     // Clean up any upgraded daemon PID written to `pid_path`
-    if let Ok(pid_txt) = tokio::fs::read_to_string(&proc.pid_path).await {
-        if let Ok(new_pid) = pid_txt.trim().parse::<u32>() {
-            if new_pid != proc.pid() {
-                let _ = send_posix_signal(new_pid, "TERM").await;
-            }
-        }
+    if let Ok(pid_txt) = tokio::fs::read_to_string(&proc.pid_path).await
+        && let Ok(new_pid) = pid_txt.trim().parse::<u32>()
+        && new_pid != proc.pid()
+    {
+        let _ = send_posix_signal(new_pid, "TERM").await;
     }
 
     drop(proc);
