@@ -67,12 +67,12 @@ pub fn canonical_net(net: IpNet) -> IpNet {
     match net {
         IpNet::V4(_) => net.trunc(),
         IpNet::V6(v6net) => {
-            if v6net.prefix_len() >= 96 {
-                if let Some(v4) = v6net.addr().to_ipv4_mapped() {
-                    let v4_prefix = v6net.prefix_len().saturating_sub(96);
-                    if let Ok(mapped) = Ipv4Net::new(v4, v4_prefix) {
-                        return IpNet::V4(mapped.trunc());
-                    }
+            if v6net.prefix_len() >= 96
+                && let Some(v4) = v6net.addr().to_ipv4_mapped()
+            {
+                let v4_prefix = v6net.prefix_len().saturating_sub(96);
+                if let Ok(mapped) = Ipv4Net::new(v4, v4_prefix) {
+                    return IpNet::V4(mapped.trunc());
                 }
             }
             IpNet::V6(v6net.trunc())
@@ -166,10 +166,10 @@ impl<V> BitTrie<V> {
             } else {
                 let new_idx = self.nodes.len();
                 self.nodes.push(BitTrieNode::default());
-                if let Some(node) = self.nodes.get_mut(curr_idx) {
-                    if let Some(slot) = node.children.get_mut(bit) {
-                        *slot = u32::try_from(new_idx).ok();
-                    }
+                if let Some(node) = self.nodes.get_mut(curr_idx)
+                    && let Some(slot) = node.children.get_mut(bit)
+                {
+                    *slot = u32::try_from(new_idx).ok();
                 }
                 new_idx
             };
@@ -539,10 +539,10 @@ fn parse_forwarded_addr_token(token: &str) -> Option<IpAddr> {
     if let Ok(sock) = trimmed.parse::<SocketAddr>() {
         return Some(sock.ip());
     }
-    if let Some(bracketed) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-        if let Ok(v6) = bracketed.parse::<Ipv6Addr>() {
-            return Some(IpAddr::V6(v6));
-        }
+    if let Some(bracketed) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']'))
+        && let Ok(v6) = bracketed.parse::<Ipv6Addr>()
+    {
+        return Some(IpAddr::V6(v6));
     }
     None
 }
@@ -634,15 +634,15 @@ struct CompiledBan {
 impl CompiledBan {
     #[inline]
     fn is_active(&self, now_instant: Instant, now_unix: u64) -> bool {
-        if let Some(exp_inst) = self.expires_at_instant {
-            if now_instant >= exp_inst {
-                return false;
-            }
+        if let Some(exp_inst) = self.expires_at_instant
+            && now_instant >= exp_inst
+        {
+            return false;
         }
-        if let Some(exp_unix) = self.expires_at_unix {
-            if now_unix >= exp_unix {
-                return false;
-            }
+        if let Some(exp_unix) = self.expires_at_unix
+            && now_unix >= exp_unix
+        {
+            return false;
         }
         true
     }
@@ -706,10 +706,10 @@ impl IpBanTable {
         let mut all_entries = Vec::new();
 
         for entry in entries {
-            if let Some(exp_unix) = entry.expires_at_unix {
-                if exp_unix <= compile_unix {
-                    continue;
-                }
+            if let Some(exp_unix) = entry.expires_at_unix
+                && exp_unix <= compile_unix
+            {
+                continue;
             }
             let expires_at_instant = entry.expires_at_unix.and_then(|exp_unix| {
                 let delta_secs = exp_unix.saturating_sub(compile_unix);
