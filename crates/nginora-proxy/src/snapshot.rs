@@ -11,11 +11,12 @@ use arc_swap::ArcSwap;
 use http::HeaderName;
 use ipnet::IpNet;
 use nginora_config::{
-    AccessLogConfig, AuthRequestConfig, AutoindexOptions, CompressionExtConfig, DisableSymlinks,
-    DurationSpec, ErrorPageDirective, GrpcConfig, HeaderDirective, LimitReqDirective,
-    LocationConfig, LocationModifier, MirrorConfig, NginoraConfig, ProxyCookieFlagRule,
-    ProxyCookieRewriteRule, ProxyRedirectRule, ProxySslConfig, RuntimeOverlay, ServerConfig,
-    StaticFileConfig, SubFilterRule, WafLocationConfig, WasmFilterConfig,
+    AccessLogConfig, AddTrailerDirective, AuthRequestConfig, AutoindexOptions,
+    CompressionExtConfig, DavConfig, DisableSymlinks, DurationSpec, ErrorPageDirective, GrpcConfig,
+    HeaderDirective, HtaccessConfig, LimitReqDirective, LocationConfig, LocationModifier,
+    MirrorConfig, NginoraConfig, ProxyCookieFlagRule, ProxyCookieRewriteRule, ProxyRedirectRule,
+    ProxySslConfig, RuntimeOverlay, SatisfyMode, ServerConfig, SsiConfig, StaticFileConfig,
+    SubFilterRule, ValidReferersConfig, WafLocationConfig, WasmFilterConfig,
 };
 use nginora_fastcgi::{
     CompiledFastCgiConfig, FastCgiClient, FastCgiEndpoint, FastCgiError, FastCgiNextUpstreamPolicy,
@@ -39,6 +40,7 @@ use crate::auth::{
     ApiKeyAuthenticator, AuthError, HmacAuthenticator, HtpasswdVerifier, JwtAuthenticator,
 };
 use crate::cache::{CacheManager, CacheZoneRuntime, CompiledCachePolicy};
+use crate::htaccess::HtaccessCache;
 use crate::response::{
     CompiledExpires, CompiledHeaderTemplate, CompiledResponsePolicy, StaticFileCache,
     StubStatusCounters, SubFilterRuntime, resolve_inherited_headers,
@@ -330,6 +332,140 @@ pub struct CompiledFastCgiExt {
     pub intercept_errors: bool,
 }
 
+/// Pre-compiled `valid_referers` policy (`none`, `blocked`, `server_names`, domains, wildcards,
+/// URL prefixes, and linear-time regexes).
+#[derive(Debug, Clone)]
+pub struct CompiledValidReferers {
+    allow_none: bool,
+    allow_blocked: bool,
+    exact_hosts: Vec<String>,
+    leading_wildcards: Vec<String>,
+    trailing_wildcards: Vec<String>,
+    url_prefixes: Vec<String>,
+    regexes: Vec<Regex>,
+}
+
+impl CompiledValidReferers {
+    /// Compiles [`ValidReferersConfig`] merged with enclosing `server_names`.
+    pub fn compile(
+        cfg: &ValidReferersConfig,
+        server_names: &[String],
+    ) -> Result<Self, SnapshotCompileError> {
+        let mut exact_hosts = Vec::new();
+        let mut leading_wildcards = Vec::new();
+        let mut trailing_wildcards = Vec::new();
+        let mut url_prefixes = Vec::new();
+        let mut regexes = Vec::with_capacity(cfg.regexes.len());
+
+        let mut push_domain_pattern = |raw: &str| {
+            let clean = raw
+                .trim()
+                .strip_prefix("http://")
+                .or_else(|| raw.trim().strip_prefix("https://"))
+                .unwrap_or(raw.trim())
+                .to_ascii_lowercase();
+            if clean.is_empty() {
+                return;
+            }
+            if clean.contains('/') {
+                url_prefixes.push(clean);
+            } else if let Some(rest) = clean.strip_prefix("*.") {
+                leading_wildcards.push(format!(".{rest}"));
+            } else if let Some(rest) = clean.strip_prefix('.') {
+                exact_hosts.push(rest.to_owned());
+                leading_wildcards.push(format!(".{rest}"));
+            } else if let Some(prefix) = clean.strip_suffix(".*") {
+                trailing_wildcards.push(format!("{prefix}."));
+            } else {
+                exact_hosts.push(clean);
+            }
+        };
+
+        if cfg.allow_server_names {
+            for sn in server_names {
+                if let Some(pat) = sn.strip_prefix("~*") {
+                    if let Ok(re) = RegexBuilder::new(pat).case_insensitive(true).build() {
+                        regexes.push(re);
+                    }
+                } else if let Some(pat) = sn.strip_prefix('~') {
+                    if let Ok(re) = Regex::new(pat) {
+                        regexes.push(re);
+                    }
+                } else if sn != "_" {
+                    push_domain_pattern(sn);
+                }
+            }
+        }
+        for d in &cfg.domains {
+            push_domain_pattern(d);
+        }
+        for r in &cfg.regexes {
+            let re = RegexBuilder::new(&r.pattern)
+                .case_insensitive(r.case_insensitive)
+                .build()?;
+            regexes.push(re);
+        }
+
+        Ok(Self {
+            allow_none: cfg.allow_none,
+            allow_blocked: cfg.allow_blocked,
+            exact_hosts,
+            leading_wildcards,
+            trailing_wildcards,
+            url_prefixes,
+            regexes,
+        })
+    }
+
+    /// Returns `true` when `referer` matches one of the configured `valid_referers` rules.
+    #[must_use]
+    pub fn is_valid(&self, referer: Option<&str>) -> bool {
+        let raw = referer.map(str::trim).unwrap_or("");
+        if raw.is_empty() {
+            return self.allow_none;
+        }
+        let after_scheme = if raw.len() >= 7
+            && raw
+                .get(..7)
+                .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+        {
+            raw.get(7..).unwrap_or("")
+        } else if raw.len() >= 8
+            && raw
+                .get(..8)
+                .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+        {
+            raw.get(8..).unwrap_or("")
+        } else {
+            return self.allow_blocked;
+        };
+
+        let after_lower = after_scheme.to_ascii_lowercase();
+        let authority = after_lower.split(['/', '?', '#']).next().unwrap_or("");
+        let host = if authority.starts_with('[') {
+            authority
+                .find(']')
+                .and_then(|end| authority.get(..=end))
+                .unwrap_or(authority)
+        } else {
+            authority.split(':').next().unwrap_or(authority)
+        };
+
+        if self.exact_hosts.iter().any(|h| h == host)
+            || self.leading_wildcards.iter().any(|suf| host.ends_with(suf))
+            || self
+                .trailing_wildcards
+                .iter()
+                .any(|pfx| host.starts_with(pfx))
+            || self.url_prefixes.iter().any(|p| after_lower.starts_with(p))
+            || self.regexes.iter().any(|re| re.is_match(raw))
+        {
+            return true;
+        }
+        false
+    }
+}
+
 /// Pre-compiled per-location execution metadata indexed by `LocationId(u32)`.
 #[derive(Clone)]
 pub struct CompiledRouteExt {
@@ -467,6 +603,16 @@ pub struct CompiledRouteExt {
     pub sets_host_header: bool,
     /// Lock-free cached Prometheus handle for `(server_label, location_pattern)`.
     pub metrics: Arc<RouteMetricsHandle>,
+    /// Access/auth combination mode (`satisfy all | any;`).
+    pub satisfy: SatisfyMode,
+    /// Pre-compiled `valid_referers` policy for `$invalid_referer`.
+    pub valid_referers: Option<CompiledValidReferers>,
+    /// Effective Server-Side Includes configuration (`ssi`, `ssi_types`, `ssi_silent_errors`).
+    pub ssi: SsiConfig,
+    /// Opt-in Apache `.htaccess` configuration (`htaccess`, `allow_override`).
+    pub htaccess: HtaccessConfig,
+    /// WebDAV configuration (`dav_methods`, `create_full_put_path`, `dav_access`).
+    pub dav: DavConfig,
 }
 
 impl std::fmt::Debug for CompiledRouteExt {
@@ -538,6 +684,16 @@ pub struct CompiledServerExt {
     pub limit_reqs: Box<[LimitReqDirective]>,
     /// Dense location metadata slice indexed by `LocationId(u32)`.
     pub locations: Box<[CompiledRouteExt]>,
+    /// Access/auth combination mode (`satisfy all | any;`).
+    pub satisfy: SatisfyMode,
+    /// Pre-compiled `valid_referers` policy for `$invalid_referer`.
+    pub valid_referers: Option<CompiledValidReferers>,
+    /// Effective Server-Side Includes configuration (`ssi`, `ssi_types`, `ssi_silent_errors`).
+    pub ssi: SsiConfig,
+    /// Opt-in Apache `.htaccess` configuration (`htaccess`, `allow_override`).
+    pub htaccess: HtaccessConfig,
+    /// WebDAV configuration (`dav_methods`, `create_full_put_path`, `dav_access`).
+    pub dav: DavConfig,
 }
 
 impl CompiledServerExt {
@@ -589,6 +745,8 @@ pub struct RuntimeSnapshot {
     pub upstream_deny_cidrs: Arc<[IpNet]>,
     /// Lock-free bounded L1 micro-cache for verified small static assets (`<= 256 KiB`).
     pub static_cache: Arc<StaticFileCache>,
+    /// Bounded mtime-validated cache for opt-in `.htaccess` & `AuthUserFile` rules.
+    pub htaccess_cache: Arc<HtaccessCache>,
     /// Lock-free atomic `stub_status` connection and request counters shared across reloads.
     pub stub_status_counters: Arc<StubStatusCounters>,
     /// Non-blocking `events { worker_connections }` concurrency semaphore (`None` = unlimited).
@@ -647,6 +805,7 @@ impl RuntimeSnapshot {
                     dns_resolver: Arc::new(AsyncDnsResolver::from_config(None)),
                     upstream_deny_cidrs: default_deny,
                     static_cache: Arc::new(StaticFileCache::new()),
+                    htaccess_cache: Arc::new(HtaccessCache::new()),
                     stub_status_counters: Arc::new(StubStatusCounters::new()),
                     worker_conn_semaphore: None,
                     worker_connections_limit: 0,
@@ -1105,12 +1264,16 @@ impl SnapshotCompiler {
         let active_caches = self.cache_manager.reconcile(&effective.http.cache_zones);
 
         let global_add_compiled = compile_header_list(&effective.http.add_headers);
+        let global_trailers_compiled = compile_header_list(&effective.http.add_trailers);
         let global_response_policy = CompiledResponsePolicy {
             add_headers: global_add_compiled,
+            add_trailers: global_trailers_compiled,
             expires: None,
             charset: effective.http.charset.clone(),
             server_tokens: effective.http.server_tokens,
             compression: effective.http.compression.clone(),
+            limit_rate: effective.http.limit_rate.map_or(0, |s| s.as_u64()),
+            limit_rate_after: effective.http.limit_rate_after.map_or(0, |s| s.as_u64()),
         };
 
         let mut servers_ext = Vec::with_capacity(effective.http.servers.len());
@@ -1173,6 +1336,11 @@ impl SnapshotCompiler {
         let client_body_timeout = effective.http.client_body_timeout.as_duration();
         let keepalive_requests = effective.http.keepalive_requests;
 
+        let htaccess_cache = prev.map_or_else(
+            || Arc::new(HtaccessCache::new()),
+            |p| Arc::clone(&p.htaccess_cache),
+        );
+
         Ok(RuntimeSnapshot {
             epoch,
             config: Arc::new(effective),
@@ -1191,6 +1359,7 @@ impl SnapshotCompiler {
             dns_resolver: dns_arc,
             upstream_deny_cidrs: deny_cidrs,
             static_cache: Arc::new(StaticFileCache::new()),
+            htaccess_cache,
             stub_status_counters,
             worker_conn_semaphore,
             worker_connections_limit,
@@ -1282,6 +1451,7 @@ fn compile_server_ext(
         .max(1);
 
     let srv_add_dirs = resolve_inherited_headers(&http.add_headers, &srv_cfg.add_headers);
+    let srv_add_trailers = resolve_inherited_headers(&http.add_trailers, &srv_cfg.add_trailers);
     let srv_proxy_dirs =
         resolve_inherited_headers(&http.proxy_set_headers, &srv_cfg.proxy_set_headers);
 
@@ -1289,14 +1459,32 @@ fn compile_server_ext(
         .client_max_body_size
         .unwrap_or(http.client_max_body_size)
         .as_u64();
+    let srv_limit_rate = srv_cfg
+        .limit_rate
+        .or(http.limit_rate)
+        .map_or(0, |s| s.as_u64());
+    let srv_limit_rate_after = srv_cfg
+        .limit_rate_after
+        .or(http.limit_rate_after)
+        .map_or(0, |s| s.as_u64());
 
     let srv_response_policy = CompiledResponsePolicy {
         add_headers: compile_header_list(&srv_add_dirs),
+        add_trailers: compile_header_list(&srv_add_trailers),
         expires: None,
         charset: http.charset.clone(),
         server_tokens: eff_server_tokens,
         compression: http.compression.clone(),
+        limit_rate: srv_limit_rate,
+        limit_rate_after: srv_limit_rate_after,
     };
+
+    let srv_valid_referers = srv_cfg
+        .valid_referers
+        .as_ref()
+        .or(http.valid_referers.as_ref())
+        .map(|vr| CompiledValidReferers::compile(vr, &srv_cfg.server_names))
+        .transpose()?;
 
     let http3_alt_svc = compile_http3_alt_svc(srv_cfg.http3 || http.http3, &srv_cfg.listens);
 
@@ -1339,15 +1527,23 @@ fn compile_server_ext(
     let mut flat_routes = Vec::new();
     let root_parent = ParentLocationContext {
         server_metrics_label: Arc::clone(&metrics_label),
+        server_names: &srv_cfg.server_names,
         add_headers: &srv_add_dirs,
+        add_trailers: &srv_add_trailers,
         proxy_headers: &srv_proxy_dirs,
         body_limit: srv_body_limit,
+        limit_rate: srv_limit_rate,
+        limit_rate_after: srv_limit_rate_after,
         server_tokens: eff_server_tokens,
         static_files: &srv_cfg.static_files,
         error_pages: &srv_cfg.error_pages,
         access_log_enabled: srv_access_log_enabled,
         waf: &eff_srv_waf,
         http_waf_location: &http.waf_location,
+        valid_referers: srv_cfg
+            .valid_referers
+            .as_ref()
+            .or(http.valid_referers.as_ref()),
     };
     let loc_env = LocationCompileEnv {
         effective,
@@ -1392,6 +1588,11 @@ fn compile_server_ext(
         waf_geo_acl,
         limit_reqs: srv_cfg.limit_reqs.clone().into_boxed_slice(),
         locations: flat_routes.into_boxed_slice(),
+        satisfy: srv_cfg.satisfy,
+        valid_referers: srv_valid_referers,
+        ssi: srv_cfg.ssi.clone(),
+        htaccess: srv_cfg.htaccess.clone(),
+        dav: srv_cfg.dav.clone(),
     })
 }
 
@@ -1405,15 +1606,20 @@ fn resolve_access_log_enabled(parent_enabled: bool, scope_logs: &[AccessLogConfi
 
 struct ParentLocationContext<'a> {
     server_metrics_label: Arc<str>,
+    server_names: &'a [String],
     add_headers: &'a [HeaderDirective],
+    add_trailers: &'a [AddTrailerDirective],
     proxy_headers: &'a [HeaderDirective],
     body_limit: u64,
+    limit_rate: u64,
+    limit_rate_after: u64,
     server_tokens: bool,
     static_files: &'a StaticFileConfig,
     error_pages: &'a [ErrorPageDirective],
     access_log_enabled: bool,
     waf: &'a nginora_config::WafConfig,
     http_waf_location: &'a WafLocationConfig,
+    valid_referers: Option<&'a ValidReferersConfig>,
 }
 
 #[derive(Clone, Copy)]
@@ -1441,10 +1647,19 @@ fn compile_locations_ext_with_ctx(
     for loc in locations {
         let loc_idx = out.len();
         let eff_add = resolve_inherited_headers(parent.add_headers, &loc.add_headers);
+        let eff_add_trailers = resolve_inherited_headers(parent.add_trailers, &loc.add_trailers);
         let eff_proxy = resolve_inherited_headers(parent.proxy_headers, &loc.proxy_set_headers);
         let eff_body_limit = loc
             .client_max_body_size
             .map_or(parent.body_limit, |s| s.as_u64());
+        let eff_limit_rate = loc.limit_rate.map_or(parent.limit_rate, |s| s.as_u64());
+        let eff_limit_rate_after = loc
+            .limit_rate_after
+            .map_or(parent.limit_rate_after, |s| s.as_u64());
+        let eff_vr_cfg = loc.valid_referers.as_ref().or(parent.valid_referers);
+        let valid_referers = eff_vr_cfg
+            .map(|vr| CompiledValidReferers::compile(vr, parent.server_names))
+            .transpose()?;
 
         let eff_static = merge_static_config(parent.static_files, &loc.static_files);
         let eff_access_log =
@@ -1558,10 +1773,13 @@ fn compile_locations_ext_with_ctx(
 
         let response_policy = CompiledResponsePolicy {
             add_headers: compile_header_list(&eff_add),
+            add_trailers: compile_header_list(&eff_add_trailers),
             expires: loc.expires.as_deref().map(CompiledExpires::parse),
             charset: http.charset.clone(),
             server_tokens: parent.server_tokens,
             compression: http.compression.clone(),
+            limit_rate: eff_limit_rate,
+            limit_rate_after: eff_limit_rate_after,
         };
 
         let eff_proxy_ssl = effective_upstream_ssl(loc);
@@ -1785,20 +2003,30 @@ fn compile_locations_ext_with_ctx(
             cache_templates_need_req_headers,
             sets_host_header,
             metrics,
+            satisfy: loc.satisfy,
+            valid_referers,
+            ssi: loc.ssi.clone(),
+            htaccess: loc.htaccess.clone(),
+            dav: loc.dav.clone(),
         });
 
         if !loc.nested_locations.is_empty() {
             let child_ctx = ParentLocationContext {
                 server_metrics_label: Arc::clone(&parent.server_metrics_label),
+                server_names: parent.server_names,
                 add_headers: &eff_add,
+                add_trailers: &eff_add_trailers,
                 proxy_headers: &eff_proxy,
                 body_limit: eff_body_limit,
+                limit_rate: eff_limit_rate,
+                limit_rate_after: eff_limit_rate_after,
                 server_tokens: parent.server_tokens,
                 static_files: &eff_static,
                 error_pages: &eff_errors,
                 access_log_enabled: eff_access_log,
                 waf: &eff_loc_waf,
                 http_waf_location: parent.http_waf_location,
+                valid_referers: eff_vr_cfg,
             };
             compile_locations_ext_with_ctx(
                 &loc.nested_locations,
