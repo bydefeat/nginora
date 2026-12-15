@@ -18,6 +18,7 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr as InetSocketAddr};
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime};
@@ -27,7 +28,9 @@ use async_trait::async_trait;
 use bytes::{Bytes, BytesMut};
 use http::header::{self, HeaderName, HeaderValue};
 use nginora_acme::Http01ChallengeMap;
-use nginora_config::{CompressionExtConfig, ErrorPageDirective, OnBodyLimit, WafMode};
+use nginora_config::{
+    CompressionExtConfig, ErrorPageDirective, OnBodyLimit, SatisfyMode, StaticFileConfig, WafMode,
+};
 use nginora_fastcgi::{FastCgiEndpoint, FastCgiRequestMeta};
 use nginora_router::{
     HeaderTemplate, LazyVarBag, LocationId, MAX_INTERNAL_REDIRECTS, ProxyPassRewriter,
@@ -40,8 +43,8 @@ use nginora_telemetry::{
     TRACESTATE_HEADER, TelemetryHandle, TraceParentHeader, TraceSpanHandle,
 };
 use nginora_waf::{
-    AsnGeoMetadata, BodyGateDecision, CHALLENGE_VERIFY_PATH, ConnGuard, FloodGuard, GcraDecision,
-    RequestInspectionInput, ResponseInspectionInput, Stage1Reject, Stage2Input,
+    AccessDecision, AsnGeoMetadata, BodyGateDecision, CHALLENGE_VERIFY_PATH, ConnGuard, FloodGuard,
+    GcraDecision, RequestInspectionInput, ResponseInspectionInput, Stage1Reject, Stage2Input,
     VerifyChallengeOutcome, WafAction, decompress_bounded_stream, join_cookie_headers,
 };
 use pingora_core::apps::HttpServerOptions;
@@ -422,6 +425,7 @@ macro_rules! make_var_ctx {
             time_local: $ctx.time_local_str.as_str(),
             waf_action: waf_action_str,
             waf_score: $ctx.waf_score_str.as_str(),
+            invalid_referer: $ctx.invalid_referer,
             request_headers: $req_headers,
             upstream_headers: $ctx.upstream_resp_headers.as_slice(),
             sent_headers: $ctx.sent_resp_headers.as_slice(),
@@ -645,6 +649,14 @@ pub struct NginoraCtx {
     pub outbound_pp_dst: Option<InetSocketAddr>,
     /// Decrements listener active connection gauge once in `logging`.
     conn_counted: bool,
+    /// Evaluated `$invalid_referer` (`""` = valid or unconfigured, `"1"` = invalid).
+    pub invalid_referer: &'static str,
+    /// Monotonic start timestamp of the first proxied body chunk for `limit_rate` pacing.
+    pub response_rate_start: Option<Instant>,
+    /// Merged `.htaccess` `Header` response mutations accumulated in `request_filter`.
+    pub htaccess_response_headers: Vec<crate::htaccess::HtaccessHeaderOp>,
+    /// Buffered uncompressed upstream response bytes when `ssi on;` is active for proxied traffic.
+    pub ssi_response_buffer: Option<BytesMut>,
 }
 
 /// Pure-Rust `#![forbid(unsafe_code)]` Pingora `L4Connect` hook that establishes the upstream L4
@@ -2287,6 +2299,10 @@ impl ProxyHttp for NginoraProxy {
             outbound_pp_src: None,
             outbound_pp_dst: None,
             conn_counted: true,
+            invalid_referer: "",
+            response_rate_start: None,
+            htaccess_response_headers: Vec::new(),
+            ssi_response_buffer: None,
         }
     }
 
@@ -2813,6 +2829,16 @@ impl ProxyHttp for NginoraProxy {
         let mut named_target: Option<String> = None;
         let mut internal_redirects = 0_u8;
 
+        if let Some(ref vr) = srv_ext.valid_referers {
+            let ref_hdr = session
+                .req_header()
+                .headers
+                .get(header::REFERER)
+                .and_then(|v| v.to_str().ok());
+            ctx.invalid_referer = if vr.is_valid(ref_hdr) { "" } else { "1" };
+            ctx.vars.invalidate_memo();
+        }
+
         // Server-level `set` / `if` / `rewrite` / `return`
         if !compiled_srv.rewrite_phase.is_empty() {
             if let Some(ret) = compiled_srv.rewrite_phase.simple_static_return() {
@@ -2881,6 +2907,7 @@ impl ProxyHttp for NginoraProxy {
                 else {
                     // Server-level fallback (`stub_status`, `auth_*`, `wasm_filter`, `root`/`try_files`)
                     // when no `location {}` matches.
+                    let srv_waf_pol = snap.waf.policy_for(matched_server_id.0 as usize, None);
                     if let Some(ref geo_acl) = srv_ext.waf_geo_acl
                         && let Some(ip) = ctx.client_ip
                         && !matches!(geo_acl.check(ip), nginora_waf::AsnDecision::Allow(_))
@@ -2888,19 +2915,42 @@ impl ProxyHttp for NginoraProxy {
                         ctx.waf_action = WafAction::Block;
                         return self.emit_local_error(session, ctx, &snap, 403).await;
                     }
-                    if let Some(auth_err_status) = self
-                        .enforce_auth_plugins(
-                            session,
-                            ctx,
-                            &AuthPlugins {
-                                basic: srv_ext.auth_basic.as_deref(),
-                                jwt: srv_ext.auth_jwt.as_ref().map(|(a, b)| (a.as_ref(), *b)),
-                                apikey: srv_ext.auth_apikey.as_deref(),
-                                hmac: srv_ext.auth_hmac.as_ref().map(|h| h.authenticator.as_ref()),
-                            },
-                            buffered_inspect_body.as_deref(),
-                        )
-                        .await
+                    let srv_client_ip = ctx.client_ip.unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
+                    let srv_has_auth = srv_ext.auth_basic.is_some()
+                        || srv_ext.auth_jwt.is_some()
+                        || srv_ext.auth_apikey.is_some()
+                        || srv_ext.auth_hmac.is_some();
+                    let srv_acl_allowed =
+                        srv_waf_pol.acl.check(srv_client_ip) == AccessDecision::Allow;
+                    let srv_skip_auth = if srv_ext.satisfy == SatisfyMode::Any
+                        && srv_has_auth
+                        && !srv_waf_pol.acl.is_empty()
+                    {
+                        srv_acl_allowed
+                    } else {
+                        if !srv_acl_allowed {
+                            ctx.waf_action = WafAction::Block;
+                            return self.emit_local_error(session, ctx, &snap, 403).await;
+                        }
+                        false
+                    };
+                    if !srv_skip_auth
+                        && let Some(auth_err_status) = self
+                            .enforce_auth_plugins(
+                                session,
+                                ctx,
+                                &AuthPlugins {
+                                    basic: srv_ext.auth_basic.as_deref(),
+                                    jwt: srv_ext.auth_jwt.as_ref().map(|(a, b)| (a.as_ref(), *b)),
+                                    apikey: srv_ext.auth_apikey.as_deref(),
+                                    hmac: srv_ext
+                                        .auth_hmac
+                                        .as_ref()
+                                        .map(|h| h.authenticator.as_ref()),
+                                },
+                                buffered_inspect_body.as_deref(),
+                            )
+                            .await
                     {
                         return self
                             .emit_local_error(session, ctx, &snap, auth_err_status)
@@ -2943,9 +2993,159 @@ impl ProxyHttp for NginoraProxy {
                         ctx.response_bytes_sent = sent as u64;
                         return Ok(true);
                     }
-                    if srv_ext.static_files.root.is_some()
-                        || !srv_ext.static_files.try_files.is_empty()
+                    let mut eff_srv_static = srv_ext.static_files.clone();
+                    if srv_ext.htaccess.enabled {
+                        if crate::htaccess::is_hidden_ht_path(&ctx.normalized_uri) {
+                            return self.emit_local_error(session, ctx, &snap, 403).await;
+                        }
+                        if let Some(doc_root_str) = eff_srv_static
+                            .alias
+                            .as_deref()
+                            .or(eff_srv_static.root.as_deref())
+                        {
+                            let eff_ht = snap
+                                .htaccess_cache
+                                .resolve_for_uri(
+                                    Path::new(doc_root_str),
+                                    &ctx.normalized_uri,
+                                    &srv_ext.htaccess,
+                                )
+                                .await;
+                            let auth_hdr = session
+                                .req_header()
+                                .headers
+                                .get(header::AUTHORIZATION)
+                                .and_then(|v| v.to_str().ok());
+                            let ua_hdr = session
+                                .req_header()
+                                .headers
+                                .get(header::USER_AGENT)
+                                .and_then(|v| v.to_str().ok())
+                                .unwrap_or("");
+                            let ref_hdr = session
+                                .req_header()
+                                .headers
+                                .get(header::REFERER)
+                                .and_then(|v| v.to_str().ok())
+                                .unwrap_or("");
+                            match eff_ht
+                                .evaluate(&crate::htaccess::HtaccessRequest {
+                                    client_ip: srv_client_ip,
+                                    uri: &ctx.normalized_uri,
+                                    query: &ctx.query_args,
+                                    host: &ctx.normalized_host,
+                                    user_agent: ua_hdr,
+                                    referer: ref_hdr,
+                                    is_https: self.is_tls || ctx.tls_meta.is_some(),
+                                    authorization: auth_hdr,
+                                })
+                                .await
+                            {
+                                crate::htaccess::HtaccessOutcome::Reject {
+                                    status,
+                                    www_authenticate,
+                                } => {
+                                    if let Some(www) = www_authenticate
+                                        && let Ok(hv) = HeaderValue::from_str(&www)
+                                    {
+                                        ctx.extra_error_headers
+                                            .push((header::WWW_AUTHENTICATE, hv));
+                                    }
+                                    return self
+                                        .emit_local_error(session, ctx, &snap, status)
+                                        .await;
+                                }
+                                crate::htaccess::HtaccessOutcome::Redirect { status, location } => {
+                                    let mut extra = Vec::with_capacity(1);
+                                    if let Ok(hv) = HeaderValue::from_str(&location) {
+                                        extra.push((header::LOCATION, hv));
+                                    }
+                                    let sent = LocalResponseWriter::write_buffered_with_htaccess(
+                                        session,
+                                        status,
+                                        Some("text/html"),
+                                        &extra,
+                                        Bytes::new(),
+                                        (
+                                            &srv_ext.response_policy,
+                                            &srv_ext.compression_ext,
+                                            &eff_ht.headers,
+                                        ),
+                                        &|_| None,
+                                    )
+                                    .await?;
+                                    ctx.local_status = Some(status);
+                                    ctx.response_bytes_sent = sent as u64;
+                                    return Ok(true);
+                                }
+                                crate::htaccess::HtaccessOutcome::Proceed {
+                                    rewritten_uri,
+                                    rewritten_query,
+                                } => {
+                                    if let Some(new_u) = rewritten_uri
+                                        && let Ok(norm_u) =
+                                            normalize_path(&new_u, srv_ext.merge_slashes)
+                                    {
+                                        ctx.normalized_uri = norm_u;
+                                        ctx.vars.set_uri(ctx.normalized_uri.clone());
+                                        ctx.vars.invalidate_memo();
+                                    }
+                                    if let Some(new_q) = rewritten_query {
+                                        ctx.query_args = new_q;
+                                        ctx.vars.set_args(ctx.query_args.clone());
+                                        ctx.vars.invalidate_memo();
+                                    }
+                                    ctx.htaccess_response_headers = eff_ht.headers;
+                                    if let Some(di) = eff_ht.directory_index {
+                                        eff_srv_static.index = di;
+                                    }
+                                    if let Some(oi) = eff_ht.options_indexes {
+                                        eff_srv_static.autoindex = oi;
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if let Some(dav_m) =
+                        crate::dav::method_allowed(&session.req_header().method, &srv_ext.dav)
+                        && (eff_srv_static.root.is_some() || eff_srv_static.alias.is_some())
                     {
+                        let req_id_str = ctx
+                            .ensure_request_id(&self.telemetry, session)
+                            .as_str()
+                            .to_owned();
+                        let uri_ref = ctx.normalized_uri.as_str();
+                        let args_ref = ctx.query_args.as_str();
+                        let is_args = if args_ref.is_empty() { "" } else { "?" };
+                        let (st, sent) = crate::dav::handle_dav_request(
+                            session,
+                            dav_m,
+                            &crate::dav::DavServeParams {
+                                normalized_uri: uri_ref,
+                                location_prefix: "/",
+                                static_cfg: &eff_srv_static,
+                                dav_cfg: &srv_ext.dav,
+                                htaccess_enabled: srv_ext.htaccess.enabled,
+                                max_body_size: srv_ext.client_max_body_size,
+                                policy: &srv_ext.response_policy,
+                                comp_ext: &srv_ext.compression_ext,
+                            },
+                            &|var| match var {
+                                "uri" => Some(Cow::Borrowed(uri_ref)),
+                                "args" | "query_string" => Some(Cow::Borrowed(args_ref)),
+                                "is_args" => Some(Cow::Borrowed(is_args)),
+                                "request_id" => Some(Cow::Borrowed(req_id_str.as_str())),
+                                _ => None,
+                            },
+                        )
+                        .await?;
+                        ctx.local_status = Some(st);
+                        ctx.response_bytes_sent = sent as u64;
+                        return Ok(true);
+                    }
+
+                    if eff_srv_static.root.is_some() || !eff_srv_static.try_files.is_empty() {
                         let req_id_str = ctx
                             .ensure_request_id(&self.telemetry, session)
                             .as_str()
@@ -2969,12 +3169,17 @@ impl ProxyHttp for NginoraProxy {
                             srv_ext.server_name_in_redirect,
                             srv_ext.metrics_label.as_ref(),
                         );
+                        let scheme_ref = if self.is_tls || ctx.tls_meta.is_some() {
+                            "https"
+                        } else {
+                            "http"
+                        };
                         let outcome = StaticFileHandler::serve_with_ext(
                             session,
                             &StaticServeParams {
                                 normalized_uri: uri_ref,
                                 location_prefix: "/",
-                                cfg: &srv_ext.static_files,
+                                cfg: &eff_srv_static,
                                 mime_types: &snap.config.http.mime_types,
                                 default_type: &snap.config.http.default_type,
                                 policy: &srv_ext.response_policy,
@@ -2985,12 +3190,21 @@ impl ProxyHttp for NginoraProxy {
                                 autoindex_options: srv_ext.autoindex_options,
                                 redirect: redirect_opts,
                                 query_args: (!args_ref.is_empty()).then_some(args_ref),
+                                ssi: Some(&srv_ext.ssi),
+                                htaccess_headers: &ctx.htaccess_response_headers,
                             },
                             &|var| match var {
                                 "uri" => Some(Cow::Borrowed(uri_ref)),
                                 "args" | "query_string" => Some(Cow::Borrowed(args_ref)),
                                 "is_args" => Some(Cow::Borrowed(is_args)),
                                 "request_id" => Some(Cow::Borrowed(req_id_str.as_str())),
+                                "host" => Some(Cow::Borrowed(ctx.normalized_host.as_str())),
+                                "scheme" => Some(Cow::Borrowed(scheme_ref)),
+                                "request_uri" => Some(Cow::Borrowed(ctx.raw_request_uri.as_str())),
+                                "remote_addr" => Some(Cow::Borrowed(ctx.client_ip_str.as_str())),
+                                "server_name" => {
+                                    Some(Cow::Borrowed(ctx.matched_server_name.as_str()))
+                                }
                                 _ => None,
                             },
                         )
@@ -3072,6 +3286,16 @@ impl ProxyHttp for NginoraProxy {
             // Enforce `internal;` directive: external clients cannot hit an internal location directly!
             if compiled_loc.internal && internal_redirects == 0 {
                 return self.emit_local_error(session, ctx, &snap, 404).await;
+            }
+
+            if let Some(ref vr) = route_ext.valid_referers {
+                let ref_hdr = session
+                    .req_header()
+                    .headers
+                    .get(header::REFERER)
+                    .and_then(|v| v.to_str().ok());
+                ctx.invalid_referer = if vr.is_valid(ref_hdr) { "" } else { "1" };
+                ctx.vars.invalidate_memo();
             }
 
             let loc_phase = if compiled_loc.rewrite_phase.is_empty() {
@@ -3496,14 +3720,27 @@ impl ProxyHttp for NginoraProxy {
                         body_truncated: ctx.waf_body_truncated,
                     };
 
-                    let mut out = snap.waf.evaluate_stage2(
-                        waf_policy,
-                        &Stage2Input {
-                            client_ip: ctx.client_ip.unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST)),
-                            custom_zone_keys: &custom_zone_refs,
-                            request: req_insp.clone(),
-                        },
-                    );
+                    let loc_has_auth = route_ext.auth_basic.is_some()
+                        || route_ext.auth_jwt.is_some()
+                        || route_ext.auth_apikey.is_some()
+                        || route_ext.auth_hmac.is_some()
+                        || route_ext
+                            .auth_request
+                            .as_ref()
+                            .is_some_and(|a| a.uri.is_some());
+                    let satisfy_any_mode = route_ext.satisfy == SatisfyMode::Any
+                        && loc_has_auth
+                        && !waf_policy.acl.is_empty();
+                    let stage2_in = Stage2Input {
+                        client_ip: ctx.client_ip.unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+                        custom_zone_keys: &custom_zone_refs,
+                        request: req_insp.clone(),
+                    };
+                    let mut out = if satisfy_any_mode {
+                        snap.waf.evaluate_stage2_skip_acl(waf_policy, &stage2_in)
+                    } else {
+                        snap.waf.evaluate_stage2(waf_policy, &stage2_in)
+                    };
 
                     // Evaluate per-location/server `paranoia_level` or custom ruleset override if configured.
                     if let Some(override_crs) = route_ext
@@ -3626,6 +3863,64 @@ impl ProxyHttp for NginoraProxy {
                 }
             }
 
+            let loc_has_auth = route_ext.auth_basic.is_some()
+                || route_ext.auth_jwt.is_some()
+                || route_ext.auth_apikey.is_some()
+                || route_ext.auth_hmac.is_some()
+                || route_ext
+                    .auth_request
+                    .as_ref()
+                    .is_some_and(|a| a.uri.is_some());
+            let satisfy_any_active =
+                route_ext.satisfy == SatisfyMode::Any && loc_has_auth && !waf_policy.acl.is_empty();
+            let mut satisfy_skip_auth = false;
+            if satisfy_any_active {
+                let eff_ip = ctx.client_ip.unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
+                if waf_policy.acl.check(eff_ip) == AccessDecision::Allow {
+                    satisfy_skip_auth = true;
+                } else {
+                    if let Some(auth_err_status) = self
+                        .enforce_auth_plugins(
+                            session,
+                            ctx,
+                            &AuthPlugins {
+                                basic: route_ext.auth_basic.as_deref(),
+                                jwt: route_ext.auth_jwt.as_ref().map(|(a, b)| (a.as_ref(), *b)),
+                                apikey: route_ext.auth_apikey.as_deref(),
+                                hmac: route_ext
+                                    .auth_hmac
+                                    .as_ref()
+                                    .map(|h| h.authenticator.as_ref()),
+                            },
+                            buffered_inspect_body.as_deref(),
+                        )
+                        .await
+                    {
+                        return self
+                            .emit_local_error(session, ctx, &snap, auth_err_status)
+                            .await;
+                    }
+                    if let Some(ref auth_cfg) = route_ext.auth_request
+                        && let Some(ref auth_uri) = auth_cfg.uri
+                        && let Some(deny_status) = self
+                            .execute_auth_subrequest(
+                                session,
+                                ctx,
+                                &snap,
+                                matched_server_id,
+                                auth_uri,
+                                &auth_cfg.set_vars,
+                            )
+                            .await?
+                    {
+                        return self
+                            .emit_local_error(session, ctx, &snap, deny_status)
+                            .await;
+                    }
+                    satisfy_skip_auth = true;
+                }
+            }
+
             // 2d.0 Local `return` action (`docs/ARCHITECTURE.md` §4.2 Sub-phase 2d — evaluated
             // AFTER Stage-2 ACL / `limit_except` / `limit_req` / `limit_conn` / URI+header CRS
             // so `return` never bypasses location security policies!).
@@ -3688,22 +3983,23 @@ impl ProxyHttp for NginoraProxy {
             }
 
             // 2c.2 Authentication plugins (`auth_basic`, `auth_jwt`, `auth_apikey`, `auth_hmac`)
-            if let Some(auth_err_status) = self
-                .enforce_auth_plugins(
-                    session,
-                    ctx,
-                    &AuthPlugins {
-                        basic: route_ext.auth_basic.as_deref(),
-                        jwt: route_ext.auth_jwt.as_ref().map(|(a, b)| (a.as_ref(), *b)),
-                        apikey: route_ext.auth_apikey.as_deref(),
-                        hmac: route_ext
-                            .auth_hmac
-                            .as_ref()
-                            .map(|h| h.authenticator.as_ref()),
-                    },
-                    buffered_inspect_body.as_deref(),
-                )
-                .await
+            if !satisfy_skip_auth
+                && let Some(auth_err_status) = self
+                    .enforce_auth_plugins(
+                        session,
+                        ctx,
+                        &AuthPlugins {
+                            basic: route_ext.auth_basic.as_deref(),
+                            jwt: route_ext.auth_jwt.as_ref().map(|(a, b)| (a.as_ref(), *b)),
+                            apikey: route_ext.auth_apikey.as_deref(),
+                            hmac: route_ext
+                                .auth_hmac
+                                .as_ref()
+                                .map(|h| h.authenticator.as_ref()),
+                        },
+                        buffered_inspect_body.as_deref(),
+                    )
+                    .await
             {
                 return self
                     .emit_local_error(session, ctx, &snap, auth_err_status)
@@ -3727,7 +4023,8 @@ impl ProxyHttp for NginoraProxy {
             }
 
             // 2c.3 Optional `auth_request` async subrequest (`NGN-SEC-007`)
-            if let Some(ref auth_cfg) = route_ext.auth_request
+            if !satisfy_skip_auth
+                && let Some(ref auth_cfg) = route_ext.auth_request
                 && let Some(ref auth_uri) = auth_cfg.uri
                 && let Some(deny_status) = self
                     .execute_auth_subrequest(
@@ -3763,8 +4060,119 @@ impl ProxyHttp for NginoraProxy {
             }
 
             // ================================================================
-            // Sub-phase 2d: `stub_status`, FastCGI, Static Files (`try_files`), or Upstream Proxy
+            // Sub-phase 2d: Opt-in `.htaccess`, `stub_status`, FastCGI, WebDAV, Static, or Upstream
             // ================================================================
+
+            let mut eff_loc_static: StaticFileConfig = route_ext.static_files.clone();
+            if route_ext.htaccess.enabled {
+                if crate::htaccess::is_hidden_ht_path(&ctx.normalized_uri) {
+                    return self.emit_local_error(session, ctx, &snap, 403).await;
+                }
+                if let Some(doc_root_str) = eff_loc_static
+                    .alias
+                    .as_deref()
+                    .or(eff_loc_static.root.as_deref())
+                {
+                    let eff_ht = snap
+                        .htaccess_cache
+                        .resolve_for_uri(
+                            Path::new(doc_root_str),
+                            &ctx.normalized_uri,
+                            &route_ext.htaccess,
+                        )
+                        .await;
+                    let auth_hdr = session
+                        .req_header()
+                        .headers
+                        .get(header::AUTHORIZATION)
+                        .and_then(|v| v.to_str().ok());
+                    let ua_hdr = session
+                        .req_header()
+                        .headers
+                        .get(header::USER_AGENT)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    let ref_hdr = session
+                        .req_header()
+                        .headers
+                        .get(header::REFERER)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    let eff_ip = ctx.client_ip.unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
+                    match eff_ht
+                        .evaluate(&crate::htaccess::HtaccessRequest {
+                            client_ip: eff_ip,
+                            uri: &ctx.normalized_uri,
+                            query: &ctx.query_args,
+                            host: &ctx.normalized_host,
+                            user_agent: ua_hdr,
+                            referer: ref_hdr,
+                            is_https: self.is_tls || ctx.tls_meta.is_some(),
+                            authorization: auth_hdr,
+                        })
+                        .await
+                    {
+                        crate::htaccess::HtaccessOutcome::Reject {
+                            status,
+                            www_authenticate,
+                        } => {
+                            if let Some(www) = www_authenticate
+                                && let Ok(hv) = HeaderValue::from_str(&www)
+                            {
+                                ctx.extra_error_headers.push((header::WWW_AUTHENTICATE, hv));
+                            }
+                            return self.emit_local_error(session, ctx, &snap, status).await;
+                        }
+                        crate::htaccess::HtaccessOutcome::Redirect { status, location } => {
+                            let mut extra = Vec::with_capacity(1);
+                            if let Ok(hv) = HeaderValue::from_str(&location) {
+                                extra.push((header::LOCATION, hv));
+                            }
+                            let sent = LocalResponseWriter::write_buffered_with_htaccess(
+                                session,
+                                status,
+                                Some("text/html"),
+                                &extra,
+                                Bytes::new(),
+                                (
+                                    &route_ext.response_policy,
+                                    &route_ext.compression_ext,
+                                    &eff_ht.headers,
+                                ),
+                                &|_| None,
+                            )
+                            .await?;
+                            ctx.local_status = Some(status);
+                            ctx.response_bytes_sent = sent as u64;
+                            return Ok(true);
+                        }
+                        crate::htaccess::HtaccessOutcome::Proceed {
+                            rewritten_uri,
+                            rewritten_query,
+                        } => {
+                            if let Some(new_u) = rewritten_uri
+                                && let Ok(norm_u) = normalize_path(&new_u, srv_ext.merge_slashes)
+                            {
+                                ctx.normalized_uri = norm_u;
+                                ctx.vars.set_uri(ctx.normalized_uri.clone());
+                                ctx.vars.invalidate_memo();
+                            }
+                            if let Some(new_q) = rewritten_query {
+                                ctx.query_args = new_q;
+                                ctx.vars.set_args(ctx.query_args.clone());
+                                ctx.vars.invalidate_memo();
+                            }
+                            ctx.htaccess_response_headers = eff_ht.headers;
+                            if let Some(di) = eff_ht.directory_index {
+                                eff_loc_static.index = di;
+                            }
+                            if let Some(oi) = eff_ht.options_indexes {
+                                eff_loc_static.autoindex = oi;
+                            }
+                        }
+                    }
+                }
+            }
 
             // 2d.0 `stub_status` metrics endpoint
             if route_ext.stub_status {
@@ -3851,8 +4259,46 @@ impl ProxyHttp for NginoraProxy {
                     )
                 };
 
-            // 2d.2 Static file serving (`root` / `alias` / `try_files`) when no upstream proxy is configured
+            // 2d.2 WebDAV (`dav_methods`) or Static file serving (`root` / `alias` / `try_files`)
             if active_proxy_pass.is_none() {
+                if let Some(dav_m) =
+                    crate::dav::method_allowed(&session.req_header().method, &route_ext.dav)
+                    && (eff_loc_static.root.is_some() || eff_loc_static.alias.is_some())
+                {
+                    let req_id_str = ctx
+                        .ensure_request_id(&self.telemetry, session)
+                        .as_str()
+                        .to_owned();
+                    let uri_ref = ctx.normalized_uri.as_str();
+                    let args_ref = ctx.query_args.as_str();
+                    let is_args = if args_ref.is_empty() { "" } else { "?" };
+                    let (st, sent) = crate::dav::handle_dav_request(
+                        session,
+                        dav_m,
+                        &crate::dav::DavServeParams {
+                            normalized_uri: uri_ref,
+                            location_prefix: &compiled_loc.pattern,
+                            static_cfg: &eff_loc_static,
+                            dav_cfg: &route_ext.dav,
+                            htaccess_enabled: route_ext.htaccess.enabled,
+                            max_body_size: route_ext.client_max_body_size,
+                            policy: &route_ext.response_policy,
+                            comp_ext: &route_ext.compression_ext,
+                        },
+                        &|var| match var {
+                            "uri" => Some(Cow::Borrowed(uri_ref)),
+                            "args" | "query_string" => Some(Cow::Borrowed(args_ref)),
+                            "is_args" => Some(Cow::Borrowed(is_args)),
+                            "request_id" => Some(Cow::Borrowed(req_id_str.as_str())),
+                            _ => None,
+                        },
+                    )
+                    .await?;
+                    ctx.local_status = Some(st);
+                    ctx.response_bytes_sent = sent as u64;
+                    return Ok(true);
+                }
+
                 let outcome = {
                     let needs_req_id_var = route_ext.response_policy.has_dynamic_headers();
                     let req_id_opt =
@@ -3878,12 +4324,18 @@ impl ProxyHttp for NginoraProxy {
                         srv_ext.metrics_label.as_ref(),
                     );
 
+                    let scheme_ref = if self.is_tls || ctx.tls_meta.is_some() {
+                        "https"
+                    } else {
+                        "http"
+                    };
+
                     StaticFileHandler::serve_with_ext(
                         session,
                         &StaticServeParams {
                             normalized_uri: uri_ref,
                             location_prefix: &compiled_loc.pattern,
-                            cfg: &route_ext.static_files,
+                            cfg: &eff_loc_static,
                             mime_types: &snap.config.http.mime_types,
                             default_type: &snap.config.http.default_type,
                             policy: &route_ext.response_policy,
@@ -3894,12 +4346,19 @@ impl ProxyHttp for NginoraProxy {
                             autoindex_options: route_ext.autoindex_options,
                             redirect: redirect_opts,
                             query_args: (!args_ref.is_empty()).then_some(args_ref),
+                            ssi: Some(&route_ext.ssi),
+                            htaccess_headers: &ctx.htaccess_response_headers,
                         },
                         &|var| match var {
                             "uri" => Some(Cow::Borrowed(uri_ref)),
                             "args" | "query_string" => Some(Cow::Borrowed(args_ref)),
                             "is_args" => Some(Cow::Borrowed(is_args)),
                             "request_id" => Some(Cow::Borrowed(req_id_str)),
+                            "host" => Some(Cow::Borrowed(ctx.normalized_host.as_str())),
+                            "scheme" => Some(Cow::Borrowed(scheme_ref)),
+                            "request_uri" => Some(Cow::Borrowed(ctx.raw_request_uri.as_str())),
+                            "remote_addr" => Some(Cow::Borrowed(ctx.client_ip_str.as_str())),
+                            "server_name" => Some(Cow::Borrowed(ctx.matched_server_name.as_str())),
                             _ => None,
                         },
                     )
@@ -5202,6 +5661,37 @@ impl ProxyHttp for NginoraProxy {
             apply_mutated_response_headers(upstream_response, &hdrs);
         }
 
+        if !ctx.htaccess_response_headers.is_empty() {
+            crate::htaccess::apply_htaccess_header_ops(
+                upstream_response,
+                upstream_response.status.as_u16(),
+                &ctx.htaccess_response_headers,
+            );
+        }
+
+        let resp_status_pre = upstream_response.status.as_u16();
+        let is_head_req = session.req_header().method == http::Method::HEAD;
+        if !policy.add_trailers.is_empty()
+            && !is_head_req
+            && resp_status_pre >= 200
+            && resp_status_pre != 204
+            && resp_status_pre != 304
+            && resp_status_pre != 101
+        {
+            let dyn_tr_vars = if policy.has_dynamic_headers() {
+                self.resolve_dynamic_policy_vars(session, ctx, &snap, policy)
+            } else {
+                SmallVec::new()
+            };
+            let tr_pairs = policy.applicable_trailers(resp_status_pre, &|var| {
+                dyn_tr_vars
+                    .iter()
+                    .find(|(k, _)| k == var)
+                    .map(|(_, v)| Cow::Borrowed(v.as_str()))
+            });
+            CompiledResponsePolicy::insert_trailer_declaration_header(upstream_response, &tr_pairs);
+        }
+
         // Capture sent response headers so `$sent_http_*` and outbound WAF see final headers.
         ctx.sent_resp_headers = collect_response_headers(upstream_response);
 
@@ -5211,6 +5701,28 @@ impl ProxyHttp for NginoraProxy {
             .get(header::CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
             .map(str::to_owned);
+
+        let eff_ssi = route_ext_opt
+            .map(|r| &r.ssi)
+            .or_else(|| srv_ext_opt.map(|s| &s.ssi));
+        if !ctx.intercepted_error_active
+            && resp_status != 101
+            && !is_head_req
+            && upstream_response
+                .headers
+                .get(header::CONTENT_ENCODING)
+                .is_none()
+            && let Some(ssi_cfg) = eff_ssi
+            && ssi_cfg.enabled
+            && resp_ct
+                .as_deref()
+                .is_some_and(|ct| crate::ssi::ssi_matches_content_type(ct, &ssi_cfg.types))
+        {
+            upstream_response.remove_header(&header::CONTENT_LENGTH);
+            upstream_response.remove_header(&header::ETAG);
+            upstream_response.remove_header(&header::ACCEPT_RANGES);
+            ctx.ssi_response_buffer = Some(BytesMut::new());
+        }
 
         // Initialize streaming `sub_filter` when Content-Type matches.
         if !ctx.intercepted_error_active
@@ -5393,6 +5905,62 @@ impl ProxyHttp for NginoraProxy {
             }
         }
 
+        // Evaluate in-memory SSI (`ssi on;`) on eligible uncompressed proxied responses.
+        if let Some(ref mut ssi_buf) = ctx.ssi_response_buffer {
+            if let Some(ref chunk) = *body {
+                let avail = crate::ssi::MAX_SSI_OUTPUT_BYTES.saturating_sub(ssi_buf.len());
+                if avail > 0 {
+                    let take = chunk.len().min(avail);
+                    if let Some(slice) = chunk.get(..take) {
+                        ssi_buf.extend_from_slice(slice);
+                    }
+                }
+            }
+            if !end_of_stream {
+                *body = None;
+                return Ok(None);
+            }
+            if let Some(raw_bytes) = ctx.ssi_response_buffer.take() {
+                let silent_errors = ctx
+                    .snapshot
+                    .as_ref()
+                    .and_then(|snap| {
+                        ctx.matched_server
+                            .and_then(|sid| snap.server_ext(sid))
+                            .map(|s| {
+                                ctx.matched_location
+                                    .and_then(|lid| s.route(lid))
+                                    .map_or(s.ssi.silent_errors, |r| r.ssi.silent_errors)
+                            })
+                    })
+                    .unwrap_or(false);
+                let host_owned = ctx.normalized_host.clone();
+                let uri_owned = ctx.normalized_uri.clone();
+                let args_owned = ctx.query_args.clone();
+                let req_uri_owned = ctx.raw_request_uri.clone();
+                let remote_owned = ctx.client_ip_str.as_str().to_owned();
+                let srv_name_owned = ctx.matched_server_name.clone();
+                let scheme_owned = if self.is_tls || ctx.tls_meta.is_some() {
+                    "https"
+                } else {
+                    "http"
+                };
+                let raw_text = String::from_utf8_lossy(&raw_bytes);
+                let rendered =
+                    crate::ssi::process_ssi_memory(&raw_text, silent_errors, &|k| match k {
+                        "host" => Some(host_owned.clone()),
+                        "uri" => Some(uri_owned.clone()),
+                        "args" | "query_string" => Some(args_owned.clone()),
+                        "request_uri" => Some(req_uri_owned.clone()),
+                        "remote_addr" => Some(remote_owned.clone()),
+                        "server_name" => Some(srv_name_owned.clone()),
+                        "scheme" => Some(scheme_owned.to_owned()),
+                        _ => None,
+                    });
+                *body = Some(Bytes::from(rendered));
+            }
+        }
+
         // Streaming chunk-boundary-safe `sub_filter` BEFORE compression.
         if let Some(ref mut sf) = ctx.response_sub_filter {
             let raw = body.as_deref().unwrap_or(&[]);
@@ -5407,6 +5975,54 @@ impl ProxyHttp for NginoraProxy {
             *body = (!encoded.is_empty() || end_of_stream).then_some(encoded);
         } else if let Some(ref chunk) = *body {
             ctx.response_bytes_sent = ctx.response_bytes_sent.saturating_add(chunk.len() as u64);
+        }
+
+        if let Some(ref snap) = ctx.snapshot {
+            let policy = Self::active_response_policy(snap, ctx);
+            if policy.limit_rate > 0 {
+                let start = *ctx.response_rate_start.get_or_insert_with(Instant::now);
+                if let Some(delay) = crate::response::compute_rate_limit_delay(
+                    ctx.response_bytes_sent,
+                    policy.limit_rate,
+                    policy.limit_rate_after,
+                    start.elapsed(),
+                ) {
+                    return Ok(Some(delay));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    async fn response_trailer_filter(
+        &self,
+        session: &mut Session,
+        upstream_trailers: &mut http::HeaderMap,
+        ctx: &mut Self::CTX,
+    ) -> PingoraResult<Option<Bytes>> {
+        let Some(snap) = ctx.snapshot.clone() else {
+            return Ok(None);
+        };
+        let policy = Self::active_response_policy(&snap, ctx);
+        if policy.add_trailers.is_empty() {
+            return Ok(None);
+        }
+        let status = session
+            .response_written()
+            .map_or(200, |r| r.status.as_u16());
+        let dyn_vars = if policy.has_dynamic_headers() {
+            self.resolve_dynamic_policy_vars(session, ctx, &snap, policy)
+        } else {
+            SmallVec::new()
+        };
+        let trailers = policy.applicable_trailers(status, &|var| {
+            dyn_vars
+                .iter()
+                .find(|(k, _)| k == var)
+                .map(|(_, v)| Cow::Borrowed(v.as_str()))
+        });
+        for (k, v) in trailers {
+            upstream_trailers.append(k, v);
         }
         Ok(None)
     }
