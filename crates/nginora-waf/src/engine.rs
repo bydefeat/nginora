@@ -14,8 +14,8 @@ use ahash::AHashSet;
 use crossbeam_utils::CachePadded;
 use nginora_config::{
     AccessRule, JsChallengeConfig, LimitConnDirective, LimitExceptConfig, LimitReqDirective,
-    LocationConfig, NginoraConfig, RuntimeOverlay, SecretString, ServerConfig, WafConfig, WafMode,
-    WafRuleset,
+    LocationConfig, NginoraConfig, RuntimeOverlay, SatisfyMode, SecretString, ServerConfig,
+    WafConfig, WafMode, WafRuleset,
 };
 use serde::{Deserialize, Serialize};
 
@@ -552,7 +552,21 @@ impl WafEngine {
             http.real_ip_recursive,
         )?;
         let ip_bans = IpBanTable::compile(overlay.ip_bans.values());
-        let global_acl = AccessControlList::compile(&http.access_rules)?;
+        let defer_global_acl = !http.access_rules.is_empty()
+            && (http.satisfy == SatisfyMode::Any
+                || http.servers.iter().any(|s| {
+                    s.satisfy == SatisfyMode::Any || any_location_satisfy_any(&s.locations)
+                }));
+        let global_acl = if defer_global_acl {
+            AccessControlList::compile(&[])?
+        } else {
+            AccessControlList::compile(&http.access_rules)?
+        };
+        let deferred_http_acl: &[AccessRule] = if defer_global_acl {
+            &http.access_rules
+        } else {
+            &[]
+        };
 
         let flood_detector = match (prev, flood_cfg) {
             (Some(p), cfg) if p.flood_detector.config() == cfg => Arc::clone(&p.flood_detector),
@@ -628,6 +642,7 @@ impl WafEngine {
                 srv,
                 &base_http_waf,
                 http_overlay_mode.is_some(),
+                deferred_http_acl,
                 &scope_builder,
                 &mut build_state,
             )?;
@@ -924,11 +939,31 @@ impl WafEngine {
         policy: &ScopedWafPolicy,
         input: &Stage2Input<'_>,
     ) -> Stage2Outcome {
+        self.evaluate_stage2_inner(policy, input, false)
+    }
+
+    /// Executes Stage 2 while deferring scoped `allow`/`deny` ACL rejection to the caller
+    /// (used for `satisfy any;` when authentication may still satisfy access requirements).
+    #[must_use]
+    pub fn evaluate_stage2_skip_acl(
+        &self,
+        policy: &ScopedWafPolicy,
+        input: &Stage2Input<'_>,
+    ) -> Stage2Outcome {
+        self.evaluate_stage2_inner(policy, input, true)
+    }
+
+    fn evaluate_stage2_inner(
+        &self,
+        policy: &ScopedWafPolicy,
+        input: &Stage2Input<'_>,
+        skip_scoped_acl: bool,
+    ) -> Stage2Outcome {
         self.stats.inspected_total.fetch_add(1, Ordering::Relaxed);
         let client_ip = canonical_ip(input.client_ip);
 
         // 1. Scoped `server` / `location` `allow`/`deny`
-        if policy.acl.check(client_ip) == AccessDecision::Deny {
+        if !skip_scoped_acl && policy.acl.check(client_ip) == AccessDecision::Deny {
             self.stats.blocked_total.fetch_add(1, Ordering::Relaxed);
             return Stage2Outcome {
                 action: WafAction::Block,
@@ -1431,11 +1466,18 @@ fn lookup_location_overlay_mode(
         .copied()
 }
 
+fn any_location_satisfy_any(locations: &[LocationConfig]) -> bool {
+    locations
+        .iter()
+        .any(|l| l.satisfy == SatisfyMode::Any || any_location_satisfy_any(&l.nested_locations))
+}
+
 fn compile_server_waf(
     srv_idx: usize,
     srv: &ServerConfig,
     http_waf: &WafConfig,
     http_has_overlay_mode: bool,
+    deferred_http_acl: &[AccessRule],
     env: &PolicyBuildEnv<'_>,
     build_state: &mut PolicyBuildState<'_>,
 ) -> Result<CompiledServerWaf, WafError> {
@@ -1448,10 +1490,15 @@ fn compile_server_waf(
     );
     let srv_has_overlay_mode =
         srv_mode_ov.is_some() || (http_has_overlay_mode && !srv_waf_cfg.mode_explicit);
+    let effective_srv_acl = if srv.access_rules.is_empty() {
+        deferred_http_acl
+    } else {
+        &srv.access_rules
+    };
 
     let server_policy = Arc::new(ScopedWafPolicy::compile_with_extra(
         srv_waf_cfg.clone(),
-        &srv.access_rules,
+        effective_srv_acl,
         srv.limit_reqs.clone(),
         srv.limit_conns.clone(),
         ScopedCompileExtra {
@@ -1468,7 +1515,7 @@ fn compile_server_waf(
     let parent_state = InheritedScopeState {
         waf_cfg: srv_waf_cfg,
         has_overlay_mode: srv_has_overlay_mode,
-        access_rules: &srv.access_rules,
+        access_rules: effective_srv_acl,
         limit_reqs: &srv.limit_reqs,
         limit_conns: &srv.limit_conns,
     };
