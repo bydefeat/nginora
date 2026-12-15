@@ -1,5 +1,5 @@
 Name:           nginora
-Version:        0.1.1
+Version:        1.1.2
 Release:        1%{?dist}
 Summary:        High-performance Pingora reverse proxy, API gateway, and WAF
 
@@ -7,8 +7,8 @@ License:        Apache-2.0
 URL:            https://github.com/dev2k6/nginora
 Source0:        %{name}-%{version}.tar.gz
 
-BuildRequires:  cargo >= 1.85
-BuildRequires:  rustc >= 1.85
+BuildRequires:  cargo >= 1.88
+BuildRequires:  rustc >= 1.88
 BuildRequires:  pkgconf-pkg-config
 BuildRequires:  openssl-devel
 BuildRequires:  cmake
@@ -106,6 +106,10 @@ fi
 %dir %attr(0750,nginora,adm) %{_localstatedir}/log/nginora
 
 %changelog
+* Tue Dec 15 2026 Nginora Maintainers <maintainers@nginora.io> - 1.1.2-1
+- Add classic Nginx/Apache HTTP compatibility directives: satisfy (any/all), limit_rate & limit_rate_after, valid_referers & $invalid_referer, ssi/ssi_types/ssi_silent_errors, opt-in .htaccess parsing with .ht* 403 hardening, WebDAV core (dav_methods/create_full_put_path/dav_access), and add_trailer
+- Bump workspace MSRV to Rust 1.88 (Edition 2024)
+
 * Mon Dec 14 2026 Nginora Maintainers <maintainers@nginora.io> - 0.1.1-1
 - Add passive JA3/JA4 TLS client fingerprinting ($ssl_ja3, $ssl_ja4, $ssl_ja3_string, $ssl_ja4_r)
 - Fix Tier-2 SCM_RIGHTS upgrade BootstrapService dependency race on non-reuseport listeners and harden admin UDS/metrics handoff
