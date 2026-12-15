@@ -380,10 +380,11 @@ impl HtaccessCache {
 
             if let Ok(mut guard) = self.dirs.lock() {
                 for (dir, tagged_base, exists, mtime, len, parsed) in loaded {
-                    if guard.len() >= MAX_HTACCESS_CACHE_ENTRIES && !guard.contains_key(&dir) {
-                        if let Some(first_k) = guard.keys().next().cloned() {
-                            guard.remove(&first_k);
-                        }
+                    if guard.len() >= MAX_HTACCESS_CACHE_ENTRIES
+                        && !guard.contains_key(&dir)
+                        && let Some(first_k) = guard.keys().next().cloned()
+                    {
+                        guard.remove(&first_k);
                     }
                     guard.insert(
                         dir,
@@ -481,10 +482,11 @@ impl HtaccessCache {
         .map(Arc::new)?;
 
         if let Ok(mut guard) = self.htpasswd.lock() {
-            if guard.len() >= MAX_HTACCESS_CACHE_ENTRIES && !guard.contains_key(path) {
-                if let Some(first_k) = guard.keys().next().cloned() {
-                    guard.remove(&first_k);
-                }
+            if guard.len() >= MAX_HTACCESS_CACHE_ENTRIES
+                && !guard.contains_key(path)
+                && let Some(first_k) = guard.keys().next().cloned()
+            {
+                guard.remove(&first_k);
             }
             guard.insert(
                 path.to_path_buf(),
