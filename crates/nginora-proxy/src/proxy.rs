@@ -52,13 +52,14 @@ use pingora_core::protocols::l4::socket::SocketAddr as PingoraSocketAddr;
 use pingora_core::upstreams::peer::{ALPN, HttpPeer};
 use pingora_error::{Error, ErrorSource, ErrorType, OrErr, Result as PingoraResult};
 use pingora_http::{RequestHeader, ResponseHeader};
-use pingora_proxy::{FailToProxy, ProxyHttp, Session, http_proxy_service};
+use pingora_proxy::{FailToProxy, ProxyHttp, Session};
 use smallvec::SmallVec;
 use tokio::sync::{Semaphore, mpsc};
 
 use crate::cache::CacheStatus;
 #[cfg(feature = "cache")]
 use crate::cache::{compute_vary_hash, is_rfc9111_response_cacheable, resolve_cache_ttl};
+use crate::proxy_protocol::ProxyProtocolApp;
 use crate::response::{
     CompiledResponsePolicy, LocalResponseWriter, StaticFileHandler, StaticOutcome,
     StaticServeParams, StreamCompressor,
@@ -4061,29 +4062,37 @@ struct TcpServiceGroupKey {
     max_header_bytes: u32,
 }
 
-fn configure_http_proxy_options(
-    svc: &mut pingora_core::services::listening::Service<
-        pingora_proxy::HttpProxy<NginoraProxy, ()>,
-    >,
+/// Builds a listener `Service`: the Pingora HTTP proxy with `NGN-SEC-019` limits, wrapped in
+/// [`ProxyProtocolApp`] (which consumes the PROXY header first when `plaintext_proxy_protocol`).
+fn listener_service(
+    conf: &Arc<pingora_core::server::configuration::ServerConf>,
+    app: NginoraProxy,
+    plaintext_proxy_protocol: bool,
     keepalive_idle: Duration,
     max_h2_streams: u32,
     max_header_bytes: u32,
-) {
+) -> pingora_core::services::listening::Service<
+    ProxyProtocolApp<pingora_proxy::HttpProxy<NginoraProxy, ()>>,
+> {
+    let mut http_proxy = pingora_proxy::http_proxy(conf, app);
     // NGN-SEC-019: Configure bounded keep-alive request limit, H2 idle timeout,
     // `http2_max_concurrent_streams`, and `max_header_list_size`!
-    if let Some(http_proxy) = svc.app_logic_mut() {
-        let mut srv_opts = HttpServerOptions::default();
-        srv_opts.keepalive_request_limit = Some(DEFAULT_KEEPALIVE_REQUEST_LIMIT);
-        if !keepalive_idle.is_zero() {
-            srv_opts.h2_idle_timeout = Some(keepalive_idle);
-        }
-        http_proxy.server_options = Some(srv_opts);
-
-        let mut h2_opts = default_h2_options();
-        h2_opts.max_concurrent_streams(max_h2_streams);
-        h2_opts.max_header_list_size(max_header_bytes);
-        http_proxy.h2_options = Some(h2_opts);
+    let mut srv_opts = HttpServerOptions::default();
+    srv_opts.keepalive_request_limit = Some(DEFAULT_KEEPALIVE_REQUEST_LIMIT);
+    if !keepalive_idle.is_zero() {
+        srv_opts.h2_idle_timeout = Some(keepalive_idle);
     }
+    http_proxy.server_options = Some(srv_opts);
+
+    let mut h2_opts = default_h2_options();
+    h2_opts.max_concurrent_streams(max_h2_streams);
+    h2_opts.max_header_list_size(max_header_bytes);
+    http_proxy.h2_options = Some(h2_opts);
+
+    pingora_core::services::listening::Service::new(
+        "Pingora HTTP Proxy Service".to_owned(),
+        ProxyProtocolApp::new(http_proxy, plaintext_proxy_protocol),
+    )
 }
 
 /// Shared Data Plane & Control Plane runtime bundle coordinating `RuntimeSnapshot`, `CertStore`,
@@ -4254,9 +4263,10 @@ impl ProxyRuntimeEngine {
                     ));
                 }
                 let app = self.proxy_for_listener(addr.clone(), spec.is_ssl, spec.proxy_proto);
-                let mut svc = http_proxy_service(&server.configuration, app);
-                configure_http_proxy_options(
-                    &mut svc,
+                let mut svc = listener_service(
+                    &server.configuration,
+                    app,
+                    spec.proxy_proto,
                     keepalive_idle,
                     spec.max_h2_streams,
                     spec.max_header_bytes,
@@ -4285,19 +4295,23 @@ impl ProxyRuntimeEngine {
                 group_key.proxy_proto,
             );
             app.multi_listener = endpoints.len() > 1;
-            let mut svc = http_proxy_service(&server.configuration, app);
-            configure_http_proxy_options(
-                &mut svc,
+            // PROXY protocol: plaintext groups consume the header in `ProxyProtocolApp`; TLS groups
+            // in the pre-TLS hook, which then fingerprints (JA3/JA4) the `ClientHello` after it.
+            // Pingora runs pre-TLS hooks on TLS stacks only. `group_key` splits on both flags.
+            let mut svc = listener_service(
+                &server.configuration,
+                app,
+                group_key.proxy_proto && !group_key.is_ssl,
                 keepalive_idle,
                 group_key.max_h2_streams,
                 group_key.max_header_bytes,
             );
-
-            // JA3/JA4: Pingora only runs pre-TLS hooks on TLS stacks, so plaintext listeners in
-            // the same service are unaffected.
             if group_key.is_ssl {
-                svc.endpoints()
-                    .set_pre_tls_callback(Arc::new(crate::tls::ClientHelloFingerprinter));
+                svc.endpoints().set_pre_tls_callback(Arc::new(
+                    crate::tls::ClientHelloFingerprinter {
+                        proxy_protocol: group_key.proxy_proto,
+                    },
+                ));
             }
             for (addr, spec) in endpoints {
                 let sock_opts = build_tcp_socket_options(&addr, spec.reuseport, &ipv4_ports);
@@ -4556,9 +4570,7 @@ fn extract_tls_meta(digest: Option<&Digest>) -> Option<TlsConnectionMeta> {
 }
 
 fn extract_proxy_protocol_meta(digest: Option<&Digest>) -> Option<ProxyProtocolClientMeta> {
-    let proxy_digest = digest?.proxy_digest.as_ref()?;
-    let user_data = proxy_digest.user_data.as_ref()?;
-    user_data.downcast_ref::<ProxyProtocolClientMeta>().copied()
+    crate::proxy_protocol::ConnectionUserData::from_digest(digest)?.proxy_protocol
 }
 
 fn extract_raw_host(req: &RequestHeader) -> &str {

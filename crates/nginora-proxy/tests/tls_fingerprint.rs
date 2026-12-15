@@ -34,7 +34,7 @@ async fn accept_and_fingerprint(
     let mut stream = L4Stream::from(tcp);
     tokio::time::timeout(
         Duration::from_secs(10),
-        ClientHelloFingerprinter.process(&mut stream),
+        ClientHelloFingerprinter::default().process(&mut stream),
     )
     .await??;
     let digest = pingora_core::protocols::Digest {
@@ -224,7 +224,9 @@ async fn concurrent_connections_are_fingerprinted_independently() -> TestResult 
             let (tcp, _) = listener.accept().await?;
             tasks.push(tokio::spawn(async move {
                 let mut stream = L4Stream::from(tcp);
-                ClientHelloFingerprinter.process(&mut stream).await?;
+                ClientHelloFingerprinter::default()
+                    .process(&mut stream)
+                    .await?;
                 let digest = pingora_core::protocols::Digest {
                     proxy_digest: stream.get_proxy_digest(),
                     ..Default::default()

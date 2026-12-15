@@ -40,9 +40,9 @@ use nginora_config::{
 };
 use nginora_proxy::{
     AsyncDnsResolver, CacheManager, CacheStatus, CertSource, CertStore, CompiledCert,
-    CompiledDownstreamSslPolicy, MAX_DNS_CACHE_ENTRIES, NginoraTlsAccept, ProxyProtocolClientMeta,
-    ProxyRuntimeEngine, TlsCertError, TlsConnectionMeta, check_ssrf_cidrs, compute_vary_hash,
-    configure_tls_acceptor_builder, is_rfc9111_response_cacheable,
+    CompiledDownstreamSslPolicy, ConnectionUserData, MAX_DNS_CACHE_ENTRIES, NginoraTlsAccept,
+    ProxyProtocolClientMeta, ProxyRuntimeEngine, TlsCertError, TlsConnectionMeta, check_ssrf_cidrs,
+    compute_vary_hash, configure_tls_acceptor_builder, is_rfc9111_response_cacheable,
 };
 use nginora_telemetry::TelemetryHandle;
 use nginora_waf::{AsnAcl, AsnRangeEntry, CHALLENGE_VERIFY_PATH};
@@ -1944,8 +1944,11 @@ async fn sec_011_019_020_021_023_024_030_034_056_061_067_routing_headers_and_lif
         let pp_digest = Digest {
             proxy_digest: Some(Arc::new(ProxyDigest {
                 response: Box::new(ResponseHeader::build(200, None)?),
-                user_data: Some(Box::new(ProxyProtocolClientMeta {
-                    client_addr: "198.51.100.77:54321".parse::<InetSocketAddr>()?,
+                user_data: Some(Box::new(ConnectionUserData {
+                    proxy_protocol: Some(ProxyProtocolClientMeta {
+                        client_addr: "198.51.100.77:54321".parse::<InetSocketAddr>()?,
+                    }),
+                    tls_fingerprint: None,
                 })),
             })),
             ..Digest::default()

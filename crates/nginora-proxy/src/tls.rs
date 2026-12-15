@@ -1637,15 +1637,22 @@ pub fn build_tls_settings(
 /// ([`nginora_waf::TlsFingerprint`]) and rewinds every byte it read, so the TLS backend sees
 /// the untouched stream. Works for both `tls-openssl` and `tls-rustls`.
 ///
-/// The fingerprint travels to the HTTP layer as `Arc<TlsFingerprint>` in the L4 stream's
-/// `ProxyDigest::user_data` (Pingora forwards it through `SslStream`/`TlsStream` into the
-/// session `Digest` for H1 and H2). Read it back with [`extract_tls_fingerprint`].
+/// With `proxy_protocol`, it first consumes the PROXY v1/v2 header
+/// ([`crate::proxy_protocol::read_proxy_header`]) and fingerprints the `ClientHello` after it; a
+/// missing or malformed header fails the hook, so Pingora closes the connection.
 ///
-/// It never rejects a connection: non-TLS prefixes (plaintext, PROXY protocol), malformed or
-/// oversized hellos and read errors simply yield no fingerprint. Slow clients are bounded by
-/// Pingora's 60 s handshake timeout, which also covers this hook.
+/// Both results travel to the HTTP layer as one [`crate::ConnectionUserData`] in the L4 stream's
+/// `ProxyDigest::user_data` (Pingora forwards it through `SslStream`/`TlsStream` into the
+/// session `Digest` for H1 and H2). Read them back with [`extract_tls_fingerprint`].
+///
+/// Fingerprinting never rejects a connection: non-TLS bytes, malformed or oversized hellos and
+/// read errors simply yield no fingerprint. Slow clients are bounded by Pingora's 60 s handshake
+/// timeout, which also covers this hook.
 #[derive(Debug, Default, Clone, Copy)]
-pub struct ClientHelloFingerprinter;
+pub struct ClientHelloFingerprinter {
+    /// The listener's `proxy_protocol` flag.
+    pub proxy_protocol: bool,
+}
 
 #[async_trait::async_trait]
 impl pingora_core::listeners::PreTlsProcess for ClientHelloFingerprinter {
@@ -1657,8 +1664,22 @@ impl pingora_core::listeners::PreTlsProcess for ClientHelloFingerprinter {
             ClientHelloScan, MAX_CLIENT_HELLO_BYTES, TlsFingerprint, parse_client_hello,
             scan_client_hello,
         };
-        use pingora_core::protocols::GetProxyDigest as _;
         use tokio::io::AsyncReadExt as _;
+
+        let proxy_protocol = if self.proxy_protocol {
+            let addr = crate::proxy_protocol::read_proxy_header(stream)
+                .await
+                .map_err(|e| {
+                    pingora_error::Error::because(
+                        pingora_error::ErrorType::HandshakeError,
+                        "bad PROXY protocol header",
+                        e,
+                    )
+                })?;
+            addr.map(|client_addr| crate::ProxyProtocolClientMeta { client_addr })
+        } else {
+            None
+        };
 
         let mut buf = Vec::with_capacity(2048);
         let mut chunk = vec![0_u8; 4096];
@@ -1682,15 +1703,12 @@ impl pingora_core::listeners::PreTlsProcess for ClientHelloFingerprinter {
         };
         stream.rewind(&buf);
 
-        if let Some(fp) = fingerprint {
-            // ponytail: `ProxyDigest` is the only per-connection slot Pingora forwards from L4 to
-            // the HTTP `Digest`; `response` is a required dummy. `user_data` holds one value, so a
-            // future pre-TLS PROXY-protocol hook must share it (one struct with both fields).
-            let placeholder = pingora_http::ResponseHeader::build(200, Some(0))?;
-            stream.set_proxy_digest(pingora_core::protocols::raw_connect::ProxyDigest::new(
-                Box::new(placeholder),
-                Some(Box::new(Arc::new(fp))),
-            ));
+        if self.proxy_protocol || fingerprint.is_some() {
+            crate::ConnectionUserData {
+                proxy_protocol,
+                tls_fingerprint: fingerprint.map(Arc::new),
+            }
+            .attach(stream)?;
         }
         Ok(())
     }
@@ -1701,13 +1719,9 @@ impl pingora_core::listeners::PreTlsProcess for ClientHelloFingerprinter {
 pub fn extract_tls_fingerprint(
     digest: Option<&pingora_core::protocols::Digest>,
 ) -> Option<Arc<nginora_waf::TlsFingerprint>> {
-    digest?
-        .proxy_digest
-        .as_ref()?
-        .user_data
-        .as_ref()?
-        .downcast_ref::<Arc<nginora_waf::TlsFingerprint>>()
-        .cloned()
+    crate::ConnectionUserData::from_digest(digest)?
+        .tls_fingerprint
+        .clone()
 }
 
 /// Safely scans an RFC 7301 length-prefixed ALPN wire buffer for `wanted` without unchecked indexing.
