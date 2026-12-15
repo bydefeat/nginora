@@ -1,5 +1,5 @@
 # Stage 1: Build (statically vendored OpenSSL for distroless compatibility)
-FROM rust:1.85-bookworm AS builder
+FROM rust:1-bookworm AS builder
 WORKDIR /src
 RUN apt-get update && apt-get install -y --no-install-recommends \
     pkg-config perl cmake clang \
