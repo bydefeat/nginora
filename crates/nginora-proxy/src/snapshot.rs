@@ -451,7 +451,7 @@ impl CompiledValidReferers {
             authority.split(':').next().unwrap_or(authority)
         };
 
-        if self.exact_hosts.iter().any(|h| h == host)
+        self.exact_hosts.iter().any(|h| h == host)
             || self.leading_wildcards.iter().any(|suf| host.ends_with(suf))
             || self
                 .trailing_wildcards
@@ -459,10 +459,6 @@ impl CompiledValidReferers {
                 .any(|pfx| host.starts_with(pfx))
             || self.url_prefixes.iter().any(|p| after_lower.starts_with(p))
             || self.regexes.iter().any(|re| re.is_match(raw))
-        {
-            return true;
-        }
-        false
     }
 }
 
