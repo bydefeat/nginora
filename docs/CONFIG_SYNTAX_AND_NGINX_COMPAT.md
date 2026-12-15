@@ -193,11 +193,11 @@ Nginx's `if` directive inside `location` creates an implicit pseudo-location tha
 
 ## 5. Built-in Nginx Variables Reference
 
-All variables are resolved via a zero-allocation `VarId` enum (`63` built-in variants) and `VarRef` enum (`10` variants: static `Builtin(VarId)` plus `9` dynamic families) compiled at config load time (`VarRef::Builtin(VarId)` or `VarRef::HttpHeader` / `SentHttpHeader` / `UpstreamHttpHeader` / `Arg` / `Cookie` / `Capture` / `RouteParam` / `JwtClaim` / `Custom`):
+All variables are resolved via a zero-allocation `VarId` enum (`64` built-in variants) and `VarRef` enum (`10` variants: static `Builtin(VarId)` plus `9` dynamic families) compiled at config load time (`VarRef::Builtin(VarId)` or `VarRef::HttpHeader` / `SentHttpHeader` / `UpstreamHttpHeader` / `Arg` / `Cookie` / `Capture` / `RouteParam` / `JwtClaim` / `Custom`):
 
 | Category | Variables |
 | :--- | :--- |
-| **Request** | `$request`, `$request_method`, `$scheme`, `$https`, `$host`, `$http_host`, `$uri`, `$request_uri`, `$args`, `$query_string`, `$is_args`, `$arg_<name>`, `$server_protocol`, `$content_type`, `$content_length`, `$request_length`, `$request_time`, `$time_local`, `$time_iso8601`, `$msec`, `$remote_user`, `$request_id` |
+| **Request** | `$request`, `$request_method`, `$scheme`, `$https`, `$host`, `$http_host`, `$uri`, `$request_uri`, `$args`, `$query_string`, `$is_args`, `$arg_<name>`, `$server_protocol`, `$content_type`, `$content_length`, `$request_length`, `$request_time`, `$time_local`, `$time_iso8601`, `$msec`, `$remote_user`, `$request_id`, `$invalid_referer` |
 | **Headers & Cookies** | `$http_<name>` (lowercase, `-` → `_`), `$cookie_<name>`, `$sent_http_<name>` |
 | **Network, Real IP & Geo** | `$remote_addr`, `$binary_remote_addr`, `$remote_port`, `$realip_remote_addr`, `$server_addr`, `$server_port`, `$server_name`, `$proxy_add_x_forwarded_for`, `$proxy_protocol_addr`, `$proxy_protocol_port`, `$geoip_country_code`, `$geoip_country_name`, `$geoip_asn`, `$geoip_org` |
 | **TLS / mTLS** | `$ssl_protocol`, `$ssl_cipher`, `$ssl_server_name`, `$ssl_preread_server_name`, `$ssl_session_reused`, `$ssl_client_verify`, `$ssl_client_s_dn`, `$ssl_client_i_dn`, `$ssl_client_serial`, plus Nginora TLS client fingerprints `$ssl_ja3`, `$ssl_ja3_string`, `$ssl_ja4`, `$ssl_ja4_r` (see `docs/WAF_ACME_AND_ADMIN_API.md` §1.6) |
@@ -210,15 +210,15 @@ All variables are resolved via a zero-allocation `VarId` enum (`63` built-in var
 
 ## 6. Nginx Directive Compatibility Matrix
 
-> For the detailed code-verified `v0.2.0` audit (including all 35 `NGN-*` codes, 17 Prometheus metrics, and 33+ Admin API / Dashboard routes), see [COMPATIBILITY_REPORT.md](COMPATIBILITY_REPORT.md).
+> For the detailed code-verified `v1.1.2` audit (including all 35 `NGN-*` codes, 17 Prometheus metrics, and 33+ Admin API / Dashboard routes), see [COMPATIBILITY_REPORT.md](COMPATIBILITY_REPORT.md).
 
 - **Tier 1 (Full Parity)**: Parsed, validated, compiled, and verified by conformance + differential tests against `nginx:stable`.
 - **Tier 2 (Extended)**: Full Nginx behavior PLUS Nginora enhancements (backward compatible).
 - **Tier 3 (Compat No-Op)**: Accepted cleanly without breaking drop-in `nginx.conf` files; emits info diagnostic (`NGN-I0301`) explaining Pingora handles it automatically.
 - **Unsupported**: Rejected cleanly with `NGN-E0199` + exact migration hint.
-- **`v0.2.0` Status Badges**: `Supported` (implemented & tested), `Partial` (core implemented; listed buffer/legacy sub-directives currently Tier-3 compat no-ops), `Compat No-Op` (`NGN-I0301`), `Unsupported` (`NGN-E0199`).
+- **`v1.1.2` Status Badges**: `Supported` (implemented & tested), `Partial` (core implemented; listed buffer/legacy sub-directives currently Tier-3 compat no-ops), `Compat No-Op` (`NGN-I0301`), `Unsupported` (`NGN-E0199`).
 
-| Context | Directive | Tier | `v0.2.0` Status | Notes / Nginora Behavior |
+| Context | Directive | Tier | `v1.1.2` Status | Notes / Nginora Behavior |
 | :--- | :--- | :-: | :-: | :--- |
 | `main` | `worker_processes` | Tier 1 | **Supported** | Integer or `auto` → sets Pingora `threads` |
 | `main` | `user` | Tier 1 | **Supported** | Drops privileges after binding ports |
@@ -263,7 +263,10 @@ All variables are resolved via a zero-allocation `VarId` enum (`63` built-in var
 | `server` / `location` | `rewrite`, `return`, `set`, `if`, `error_page`, `try_files`, `internal`, `expires` | Tier 2 | **Supported** | Safe `if` execution (including RHS variable interpolation); 10-hop internal redirect guard; `internal;` enforcement; `Cache-Control`/`Expires` helper |
 | `server` / `location` | `add_header` | Tier 2 | **Supported** | Compatible default + optional `inherit` keyword + `NGN-W0201` lint |
 | `server` / `location` | `root`, `alias`, `index`, `autoindex`, `autoindex_format`, `autoindex_exact_size`, `autoindex_localtime`, `etag`, `disable_symlinks` | Tier 1 | **Supported** | Path-traversal-hardened static file server (`html`/`json`/`xml` autoindex, `If-Range`, multi-range `206`, trailing-slash `301`, `gzip_static`/`brotli_static`/`zstd_static`); `disable_symlinks` enforced with unconditional `NGN-SEC-035` canonical root containment |
-| `server` / `location` | `allow`, `deny`, `limit_except`, `server_tokens` | Tier 1 | **Supported** | CIDR ACLs, `limit_except` method gating (with nested `allow`/`deny`), and `server_tokens` enforced in Data Plane |
+| `server` / `location` | `allow`, `deny`, `limit_except`, `satisfy`, `server_tokens` | Tier 1 | **Supported** | CIDR ACLs, `limit_except` method gating (with nested `allow`/`deny`), `satisfy any \| all` ACL+auth coordination, and `server_tokens` enforced in Data Plane |
+| `http` / `server` / `location` | `limit_rate`, `limit_rate_after`, `add_trailer` | Tier 1 | **Supported** | Async bandwidth pacing (`limit_rate`/`limit_rate_after`) for static & proxied responses; `add_trailer` validates RFC 9110 §6.5.1 names and emits `Trailer:` declaration + HTTP/2 wire trailing `HEADERS` frames (Pingora `0.9.1` does not emit H1 chunk footers) |
+| `server` / `location` | `valid_referers`, `ssi`, `ssi_types`, `ssi_silent_errors` | Tier 1 | **Supported** | Hotlink/referer matching (`none`/`blocked`/`server_names`/exact/wildcard/`~`/`~*`, sets `$invalid_referer`) and pure-Rust SSI (`echo`/`set`/`include`/`if`/`config`) |
+| `location` | `dav_methods`, `create_full_put_path`, `dav_access` | Tier 1 | **Supported** | Hardened WebDAV core (`PUT`/`DELETE`/`MKCOL`/`COPY`/`MOVE`) with canonical root containment and octal Unix permissions |
 | `server` / `location` | `uwsgi_pass`, `scgi_pass` | Unsupported (v1) | **Unsupported** | `NGN-E0199`: Deferred post-v1.0 (use HTTP/1.1 or HTTP/2 `proxy_pass`) |
 
 ---
@@ -398,6 +401,10 @@ waf {
 # auth_hmac_alg sha256;
 #
 # wasm_filter /etc/nginora/filters/edge_policy.wasm config="{\"strict\":true}";
+#
+# 8. Opt-in Apache .htaccess Compatibility (http / server / location context, default off)
+# htaccess on;                    # on | off (also unconditionally blocks direct requests to .ht* with 403)
+# allow_override AuthConfig FileInfo Limit Indexes Options; # None | All | AuthConfig | FileInfo | Limit | Indexes | Options
 ```
 
 ---
