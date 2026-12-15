@@ -1699,30 +1699,29 @@ impl StaticFileHandler {
                     &cfg.disable_symlinks,
                 )
                 .await
+                    && let Ok(meta) = tokio::fs::metadata(&resolved).await
                 {
-                    if let Ok(meta) = tokio::fs::metadata(&resolved).await {
-                        if check_dir && meta.is_dir() {
-                            return Self::serve_resolved_path(
-                                session,
-                                base_dir_str,
-                                &resolved,
-                                is_head,
-                                params,
-                                ext,
-                                resolve_var,
-                            )
-                            .await;
-                        } else if !check_dir && meta.is_file() {
-                            return Self::serve_file(
-                                session,
-                                &resolved,
-                                &meta,
-                                None,
-                                (is_head, params, ext),
-                                resolve_var,
-                            )
-                            .await;
-                        }
+                    if check_dir && meta.is_dir() {
+                        return Self::serve_resolved_path(
+                            session,
+                            base_dir_str,
+                            &resolved,
+                            is_head,
+                            params,
+                            ext,
+                            resolve_var,
+                        )
+                        .await;
+                    } else if !check_dir && meta.is_file() {
+                        return Self::serve_file(
+                            session,
+                            &resolved,
+                            &meta,
+                            None,
+                            (is_head, params, ext),
+                            resolve_var,
+                        )
+                        .await;
                     }
                 }
             }
