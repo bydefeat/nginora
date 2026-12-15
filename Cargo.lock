@@ -1893,7 +1893,7 @@ dependencies = [
 
 [[package]]
 name = "nginora-acme"
-version = "1.1.2"
+version = "0.1.2"
 dependencies = [
  "arc-swap",
  "base64 0.22.1",
@@ -1915,7 +1915,7 @@ dependencies = [
 
 [[package]]
 name = "nginora-admin"
-version = "1.1.2"
+version = "0.1.2"
 dependencies = [
  "arc-swap",
  "axum",
@@ -1946,7 +1946,7 @@ dependencies = [
 
 [[package]]
 name = "nginora-ast"
-version = "1.1.2"
+version = "0.1.2"
 dependencies = [
  "insta",
  "miette",
@@ -1957,7 +1957,7 @@ dependencies = [
 
 [[package]]
 name = "nginora-cli"
-version = "1.1.2"
+version = "0.1.2"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -1988,7 +1988,7 @@ dependencies = [
 
 [[package]]
 name = "nginora-config"
-version = "1.1.2"
+version = "0.1.2"
 dependencies = [
  "getrandom 0.3.4",
  "glob",
@@ -2009,7 +2009,7 @@ dependencies = [
 
 [[package]]
 name = "nginora-conformance"
-version = "1.1.2"
+version = "0.1.2"
 dependencies = [
  "axum",
  "http",
@@ -2032,7 +2032,7 @@ dependencies = [
 
 [[package]]
 name = "nginora-fastcgi"
-version = "1.1.2"
+version = "0.1.2"
 dependencies = [
  "bytes",
  "nginora-config",
@@ -2045,7 +2045,7 @@ dependencies = [
 
 [[package]]
 name = "nginora-proxy"
-version = "1.1.2"
+version = "0.1.2"
 dependencies = [
  "ahash",
  "arc-swap",
@@ -2101,7 +2101,7 @@ dependencies = [
 
 [[package]]
 name = "nginora-router"
-version = "1.1.2"
+version = "0.1.2"
 dependencies = [
  "ahash",
  "bytes",
@@ -2117,7 +2117,7 @@ dependencies = [
 
 [[package]]
 name = "nginora-telemetry"
-version = "1.1.2"
+version = "0.1.2"
 dependencies = [
  "arc-swap",
  "nginora-config",
@@ -2135,7 +2135,7 @@ dependencies = [
 
 [[package]]
 name = "nginora-waf"
-version = "1.1.2"
+version = "0.1.2"
 dependencies = [
  "ahash",
  "aho-corasick",
@@ -2163,7 +2163,7 @@ dependencies = [
 
 [[package]]
 name = "nginora-workspace"
-version = "1.1.2"
+version = "0.1.2"
 dependencies = [
  "arc-swap",
  "axum",
