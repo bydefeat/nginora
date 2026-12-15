@@ -6,8 +6,8 @@
     clippy::indexing_slicing
 )]
 
-//! End-to-end wire verification suite for Nginora v1.1.2 Nginx & Apache HTTP Server features
-//! (`tests/v112_nginx_apache_compat.rs`).
+//! End-to-end wire verification suite for Nginora v0.1.2 Nginx & Apache HTTP Server features
+//! (`tests/v012_nginx_apache_compat.rs`).
 //!
 //! Covers:
 //! 1. `satisfy any | all;` combining `allow`/`deny` CIDR ACLs and `auth_basic`.
@@ -162,7 +162,7 @@ impl hyper::body::Body for EmptyH2Body {
 }
 
 #[tokio::test]
-async fn v112_satisfy_any_and_all_with_acl_and_auth_basic() -> TestResult {
+async fn v012_satisfy_any_and_all_with_acl_and_auth_basic() -> TestResult {
     let bin = ensure_nginora_binary()?;
     let tmp = TempDir::new()?;
     let htpasswd = tmp.path().join("htpasswd");
@@ -212,7 +212,7 @@ http {{
     );
 
     let _proc =
-        RunningNginoraProcess::start(&bin, "v112-satisfy", &conf, addr, &BTreeMap::new()).await?;
+        RunningNginoraProcess::start(&bin, "v012-satisfy", &conf, addr, &BTreeMap::new()).await?;
 
     // 1. satisfy any + allow 127.0.0.1 -> 200 WITHOUT Authorization
     let r1 = send_req(addr, "GET", "satisfy.test", "/any-ip-allow", vec![], None).await?;
@@ -253,7 +253,7 @@ http {{
 }
 
 #[tokio::test]
-async fn v112_limit_rate_and_limit_rate_after_throttling() -> TestResult {
+async fn v012_limit_rate_and_limit_rate_after_throttling() -> TestResult {
     let bin = ensure_nginora_binary()?;
     let tmp = TempDir::new()?;
     let root = tmp.path();
@@ -288,7 +288,7 @@ http {{
     );
 
     let _proc =
-        RunningNginoraProcess::start(&bin, "v112-limit-rate", &conf, addr, &BTreeMap::new())
+        RunningNginoraProcess::start(&bin, "v012-limit-rate", &conf, addr, &BTreeMap::new())
             .await?;
 
     let t_fast = Instant::now();
@@ -322,7 +322,7 @@ http {{
 }
 
 #[tokio::test]
-async fn v112_valid_referers_and_invalid_referer_var() -> TestResult {
+async fn v012_valid_referers_and_invalid_referer_var() -> TestResult {
     let bin = ensure_nginora_binary()?;
     let addr = allocate_ephemeral_loopback_addr()?;
     let conf = format!(
@@ -347,7 +347,7 @@ http {{
     );
 
     let _proc =
-        RunningNginoraProcess::start(&bin, "v112-valid-referers", &conf, addr, &BTreeMap::new())
+        RunningNginoraProcess::start(&bin, "v012-valid-referers", &conf, addr, &BTreeMap::new())
             .await?;
 
     let cases: [(&str, Option<&str>, u16); 6] = [
@@ -374,7 +374,7 @@ http {{
 }
 
 #[tokio::test]
-async fn v112_ssi_includes_vars_conditionals_and_traversal_block() -> TestResult {
+async fn v012_ssi_includes_vars_conditionals_and_traversal_block() -> TestResult {
     let bin = ensure_nginora_binary()?;
     let tmp = TempDir::new()?;
     let root = tmp.path();
@@ -424,7 +424,7 @@ http {{
     );
 
     let _proc =
-        RunningNginoraProcess::start(&bin, "v112-ssi", &conf, addr, &BTreeMap::new()).await?;
+        RunningNginoraProcess::start(&bin, "v012-ssi", &conf, addr, &BTreeMap::new()).await?;
 
     let r1 = send_req(addr, "GET", "ssi.test", "/page.html", vec![], None).await?;
     assert_eq!(r1.status, 200);
@@ -440,7 +440,7 @@ http {{
 }
 
 #[tokio::test]
-async fn v112_htaccess_rules_allow_override_and_hidden_403() -> TestResult {
+async fn v012_htaccess_rules_allow_override_and_hidden_403() -> TestResult {
     let bin = ensure_nginora_binary()?;
     let tmp = TempDir::new()?;
     let root = tmp.path();
@@ -490,7 +490,7 @@ http {{
     );
 
     let _proc =
-        RunningNginoraProcess::start(&bin, "v112-htaccess", &conf, addr, &BTreeMap::new()).await?;
+        RunningNginoraProcess::start(&bin, "v012-htaccess", &conf, addr, &BTreeMap::new()).await?;
 
     // 1. Direct `.htaccess` fetch -> 403 Forbidden
     let ht_secret = send_req(addr, "GET", "apache.test", "/.htaccess", vec![], None).await?;
@@ -544,7 +544,7 @@ http {{
 }
 
 #[tokio::test]
-async fn v112_webdav_put_mkcol_copy_move_delete_and_access_mode() -> TestResult {
+async fn v012_webdav_put_mkcol_copy_move_delete_and_access_mode() -> TestResult {
     let bin = ensure_nginora_binary()?;
     let tmp = TempDir::new()?;
     let dav_root = tmp.path().join("dav");
@@ -573,7 +573,7 @@ http {{
     );
 
     let _proc =
-        RunningNginoraProcess::start(&bin, "v112-webdav", &conf, addr, &BTreeMap::new()).await?;
+        RunningNginoraProcess::start(&bin, "v012-webdav", &conf, addr, &BTreeMap::new()).await?;
 
     // MKCOL /webdav/col -> 201, duplicate -> 405
     let mk1 = send_req(addr, "MKCOL", "dav.test", "/webdav/col", vec![], None).await?;
@@ -680,7 +680,7 @@ http {{
 }
 
 #[tokio::test]
-async fn v112_add_trailer_h1_declaration_and_h2_wire_trailers() -> TestResult {
+async fn v012_add_trailer_h1_declaration_and_h2_wire_trailers() -> TestResult {
     let bin = ensure_nginora_binary()?;
     let h1_addr = allocate_ephemeral_loopback_addr()?;
     let h2c_addr = allocate_ephemeral_loopback_addr()?;
@@ -706,7 +706,7 @@ http {{
     );
 
     let _proc =
-        RunningNginoraProcess::start(&bin, "v112-add-trailer", &conf, h1_addr, &BTreeMap::new())
+        RunningNginoraProcess::start(&bin, "v012-add-trailer", &conf, h1_addr, &BTreeMap::new())
             .await?;
 
     // Wait briefly for secondary listener (`h2c_addr`) to bind.
