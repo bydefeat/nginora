@@ -5647,15 +5647,15 @@ impl ProxyHttp for NginoraProxy {
         {
             let mut hdrs = collect_response_headers(upstream_response);
             for plugin in wasm_list {
-                if let Ok(exec) = plugin.run_response_headers(&mut hdrs) {
-                    if let crate::wasm::WasmFilterOutcome::LocalResponse(local) = exec.outcome {
-                        if let Ok(sc) = http::StatusCode::from_u16(local.status_code) {
-                            let _ = upstream_response.set_status(sc);
-                        }
-                        ctx.intercepted_error_active = true;
-                        ctx.intercepted_error_body = Some(Bytes::from(local.body));
-                        break;
+                if let Ok(exec) = plugin.run_response_headers(&mut hdrs)
+                    && let crate::wasm::WasmFilterOutcome::LocalResponse(local) = exec.outcome
+                {
+                    if let Ok(sc) = http::StatusCode::from_u16(local.status_code) {
+                        let _ = upstream_response.set_status(sc);
                     }
+                    ctx.intercepted_error_active = true;
+                    ctx.intercepted_error_body = Some(Bytes::from(local.body));
+                    break;
                 }
             }
             apply_mutated_response_headers(upstream_response, &hdrs);
