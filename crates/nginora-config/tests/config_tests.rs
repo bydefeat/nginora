@@ -2173,7 +2173,7 @@ fn p1_stream_block_and_p3_gateway_auth_wasm_cluster() -> TestResult {
 }
 
 #[test]
-fn parses_v112_nginx_apache_compat_directives() -> Result<(), String> {
+fn parses_v012_nginx_apache_compat_directives() -> Result<(), String> {
     let out = compile_from_str(
         r#"
         http {
