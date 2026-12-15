@@ -6,9 +6,9 @@ set -euo pipefail
 # Usage:
 #   ./scripts/release.sh <version_tag> [--arch all|x86_64|aarch64] [--build-host <ssh-host>] [--publish]
 # Examples:
-#   ./scripts/release.sh v0.2.0
-#   ./scripts/release.sh v0.2.0 --arch all --build-host zylno
-#   ./scripts/release.sh v0.2.0 --arch aarch64 --publish
+#   ./scripts/release.sh v1.1.2
+#   ./scripts/release.sh v1.1.2 --arch all --build-host zylno
+#   ./scripts/release.sh v1.1.2 --arch aarch64 --publish
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -106,7 +106,7 @@ parse_args() {
         esac
     done
 
-    [ -n "$VERSION_TAG" ] || die "Missing <version_tag> (e.g. v0.2.0)"
+    [ -n "$VERSION_TAG" ] || die "Missing <version_tag> (e.g. v1.1.2)"
     case "$VERSION_TAG" in
         v[0-9]*) ;;
         *) die "Version tag must start with 'v' (got: ${VERSION_TAG})" ;;
