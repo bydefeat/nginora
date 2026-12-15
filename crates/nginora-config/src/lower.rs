@@ -12,21 +12,23 @@ use crate::units::{
     parse_on_off, validate_grpc_pass_target, validate_so_keepalive, validate_upstream_peer_addr,
 };
 use crate::{
-    AccessLogConfig, AccessRule, AcmeChallenge, AcmeConfig, AdminApiConfig, AuthApiKeyConfig,
-    AuthBasicConfig, AuthHmacConfig, AuthJwtConfig, AuthRequestConfig, AutoindexFormat,
-    AutoindexOptions, CacheZoneConfig, ClusterConfig, CompressionConfig, CompressionExtConfig,
-    Diagnostic, DiagnosticCode, DisableSymlinks, DnsResolverConfig, DurationSpec, ErrorLogConfig,
-    ErrorPageDirective, EventsConfig, FastCgiConfig, FastCgiExtConfig, GeoConfig, GrpcConfig,
-    HeaderDirective, HealthCheckConfig, HealthCheckType, HttpConfig, IfBlockConfig, IfCondition,
-    JsChallengeConfig, LargeClientHeaderBuffers, LbAlgorithm, LimitConnDirective,
-    LimitConnZoneConfig, LimitExceptConfig, LimitReqDirective, LimitReqZoneConfig, ListenConfig,
-    LocationConfig, LocationModifier, MapConfig, MetricsConfig, MirrorConfig, NginoraConfig,
-    OnBodyLimit, ProxyCookieFlagRule, ProxyCookieRewriteRule, ProxyRedirectRule, ProxySslConfig,
-    RateLimitBackendConfig, RateSpec, ReturnDirective, RewriteFlag, RewriteRule, SecretString,
-    ServerConfig, ShutdownSignalMode, SizeBytes, SplitClientsConfig, SslConfig,
-    StaticCompressionMode, StreamConfig, StreamListenConfig, StreamServerConfig, SubFilterRule,
-    TracingConfig, UpstreamConfig, UpstreamServerConfig, WafConfig, WafLocationConfig, WafMode,
-    WafRuleset, WasmFilterConfig, WorkerProcesses,
+    AccessLogConfig, AccessRule, AcmeChallenge, AcmeConfig, AddTrailerDirective, AdminApiConfig,
+    AuthApiKeyConfig, AuthBasicConfig, AuthHmacConfig, AuthJwtConfig, AuthRequestConfig,
+    AutoindexFormat, AutoindexOptions, CacheZoneConfig, ClusterConfig, CompressionConfig,
+    CompressionExtConfig, DavConfig, DavMethod, Diagnostic, DiagnosticCode, DisableSymlinks,
+    DnsResolverConfig, DurationSpec, ErrorLogConfig, ErrorPageDirective, EventsConfig,
+    FastCgiConfig, FastCgiExtConfig, GeoConfig, GrpcConfig, HeaderDirective, HealthCheckConfig,
+    HealthCheckType, HtaccessConfig, HttpConfig, IfBlockConfig, IfCondition, JsChallengeConfig,
+    LargeClientHeaderBuffers, LbAlgorithm, LimitConnDirective, LimitConnZoneConfig,
+    LimitExceptConfig, LimitReqDirective, LimitReqZoneConfig, ListenConfig, LocationConfig,
+    LocationModifier, MapConfig, MetricsConfig, MirrorConfig, NginoraConfig, OnBodyLimit,
+    ProxyCookieFlagRule, ProxyCookieRewriteRule, ProxyRedirectRule, ProxySslConfig,
+    RateLimitBackendConfig, RateSpec, ReturnDirective, RewriteFlag, RewriteRule, SatisfyMode,
+    SecretString, ServerConfig, ShutdownSignalMode, SizeBytes, SplitClientsConfig, SsiConfig,
+    SslConfig, StaticCompressionMode, StreamConfig, StreamListenConfig, StreamServerConfig,
+    SubFilterRule, TracingConfig, UpstreamConfig, UpstreamServerConfig, ValidRefererRegex,
+    ValidReferersConfig, WafConfig, WafLocationConfig, WafMode, WafRuleset, WasmFilterConfig,
+    WorkerProcesses,
 };
 
 /// Options controlling configuration compilation, strictness, and CLI overrides.
@@ -104,6 +106,7 @@ struct InheritedProps {
     client_max_body_size: Option<SizeBytes>,
     underscores_in_headers: bool,
     add_headers: Vec<HeaderDirective>,
+    add_trailers: Vec<AddTrailerDirective>,
     proxy_set_headers: Vec<HeaderDirective>,
     waf: Option<WafConfig>,
     waf_allow_compressed_explicit: bool,
@@ -174,6 +177,13 @@ struct InheritedProps {
     auth_apikey: Option<AuthApiKeyConfig>,
     auth_hmac: Option<AuthHmacConfig>,
     wasm_filters: Vec<WasmFilterConfig>,
+    satisfy: SatisfyMode,
+    limit_rate: Option<SizeBytes>,
+    limit_rate_after: Option<SizeBytes>,
+    valid_referers: Option<ValidReferersConfig>,
+    ssi: SsiConfig,
+    htaccess: HtaccessConfig,
+    dav: DavConfig,
 }
 
 impl Default for InheritedProps {
@@ -182,6 +192,7 @@ impl Default for InheritedProps {
             client_max_body_size: None,
             underscores_in_headers: false,
             add_headers: Vec::new(),
+            add_trailers: Vec::new(),
             proxy_set_headers: Vec::new(),
             waf: None,
             waf_allow_compressed_explicit: false,
@@ -252,6 +263,13 @@ impl Default for InheritedProps {
             auth_apikey: None,
             auth_hmac: None,
             wasm_filters: Vec::new(),
+            satisfy: SatisfyMode::All,
+            limit_rate: None,
+            limit_rate_after: None,
+            valid_referers: None,
+            ssi: SsiConfig::default(),
+            htaccess: HtaccessConfig::default(),
+            dav: DavConfig::default(),
         }
     }
 }
@@ -271,6 +289,7 @@ struct ScopeOverrideFlags {
     proxy_cookie_flags: bool,
     sub_filters: bool,
     sub_filter_types: bool,
+    ssi_types: bool,
     grpc_set_headers: bool,
     fastcgi_cache_valid: bool,
     wasm_filters: bool,
@@ -314,6 +333,13 @@ impl InheritedProps {
         http.auth_apikey = self.auth_apikey.clone();
         http.auth_hmac = self.auth_hmac.clone();
         http.wasm_filters = self.wasm_filters.clone();
+        http.satisfy = self.satisfy;
+        http.limit_rate = self.limit_rate;
+        http.limit_rate_after = self.limit_rate_after;
+        http.valid_referers = self.valid_referers.clone();
+        http.ssi = self.ssi.clone();
+        http.htaccess = self.htaccess.clone();
+        http.dav = self.dav.clone();
     }
 
     fn sync_to_server(&self, srv: &mut ServerConfig) {
@@ -348,6 +374,13 @@ impl InheritedProps {
         srv.auth_apikey = self.auth_apikey.clone();
         srv.auth_hmac = self.auth_hmac.clone();
         srv.wasm_filters = self.wasm_filters.clone();
+        srv.satisfy = self.satisfy;
+        srv.limit_rate = self.limit_rate;
+        srv.limit_rate_after = self.limit_rate_after;
+        srv.valid_referers = self.valid_referers.clone();
+        srv.ssi = self.ssi.clone();
+        srv.htaccess = self.htaccess.clone();
+        srv.dav = self.dav.clone();
     }
 
     fn sync_to_location(&self, loc: &mut LocationConfig) {
@@ -400,6 +433,13 @@ impl InheritedProps {
         loc.auth_apikey = self.auth_apikey.clone();
         loc.auth_hmac = self.auth_hmac.clone();
         loc.wasm_filters = self.wasm_filters.clone();
+        loc.satisfy = self.satisfy;
+        loc.limit_rate = self.limit_rate;
+        loc.limit_rate_after = self.limit_rate_after;
+        loc.valid_referers = self.valid_referers.clone();
+        loc.ssi = self.ssi.clone();
+        loc.htaccess = self.htaccess.clone();
+        loc.dav = self.dav.clone();
     }
 }
 
@@ -1987,6 +2027,11 @@ impl<'a> LoweringEngine<'a> {
                         http.add_headers.push(h);
                     }
                 }
+                "add_trailer" => {
+                    if let Some(h) = self.parse_header_with_always(stmt, "add_trailer") {
+                        http.add_trailers.push(h);
+                    }
+                }
                 "proxy_set_header" => {
                     if let Some(h) = self.parse_proxy_set_header(stmt) {
                         http.proxy_set_headers.push(h);
@@ -2065,6 +2110,7 @@ impl<'a> LoweringEngine<'a> {
         inherited.client_max_body_size = Some(http.client_max_body_size);
         inherited.underscores_in_headers = http.underscores_in_headers;
         inherited.add_headers.clone_from(&http.add_headers);
+        inherited.add_trailers.clone_from(&http.add_trailers);
         inherited
             .proxy_set_headers
             .clone_from(&http.proxy_set_headers);
@@ -2107,6 +2153,7 @@ impl<'a> LoweringEngine<'a> {
 
         let mut own_flags = ScopeOverrideFlags::default();
         let mut own_add_headers: Vec<(HeaderDirective, SourceSpan)> = Vec::new();
+        let mut own_add_trailers: Vec<(AddTrailerDirective, SourceSpan)> = Vec::new();
         let mut own_proxy_set_headers: Vec<(HeaderDirective, SourceSpan)> = Vec::new();
         let mut own_waf: Option<WafConfig> = parent.waf.clone().map(|mut w| {
             w.mode_explicit = false;
@@ -2190,6 +2237,11 @@ impl<'a> LoweringEngine<'a> {
                 "add_header" => {
                     if let Some(h) = self.parse_add_header(stmt) {
                         own_add_headers.push((h, stmt.span));
+                    }
+                }
+                "add_trailer" => {
+                    if let Some(h) = self.parse_header_with_always(stmt, "add_trailer") {
+                        own_add_trailers.push((h, stmt.span));
                     }
                 }
                 "proxy_set_header" => {
@@ -2410,6 +2462,13 @@ impl<'a> LoweringEngine<'a> {
             "add_header",
             true,
         );
+        srv.add_trailers = self.resolve_inherited_headers(
+            &parent.add_trailers,
+            own_add_trailers,
+            DiagnosticCode::W0201,
+            "add_trailer",
+            false,
+        );
         srv.proxy_set_headers = self.resolve_inherited_headers(
             &parent.proxy_set_headers,
             own_proxy_set_headers,
@@ -2421,6 +2480,7 @@ impl<'a> LoweringEngine<'a> {
         local_inherited.sync_to_server(&mut srv);
 
         local_inherited.add_headers.clone_from(&srv.add_headers);
+        local_inherited.add_trailers.clone_from(&srv.add_trailers);
         local_inherited
             .proxy_set_headers
             .clone_from(&srv.proxy_set_headers);
@@ -2489,6 +2549,7 @@ impl<'a> LoweringEngine<'a> {
         let mut local_inherited = parent.clone();
         let mut own_flags = ScopeOverrideFlags::default();
         let mut own_add_headers: Vec<(HeaderDirective, SourceSpan)> = Vec::new();
+        let mut own_add_trailers: Vec<(AddTrailerDirective, SourceSpan)> = Vec::new();
         let mut own_proxy_set_headers: Vec<(HeaderDirective, SourceSpan)> = Vec::new();
         let mut own_waf: Option<WafConfig> = parent.waf.clone().map(|mut w| {
             w.mode_explicit = false;
@@ -2626,6 +2687,11 @@ impl<'a> LoweringEngine<'a> {
                 "add_header" => {
                     if let Some(h) = self.parse_add_header(stmt) {
                         own_add_headers.push((h, stmt.span));
+                    }
+                }
+                "add_trailer" => {
+                    if let Some(h) = self.parse_header_with_always(stmt, "add_trailer") {
+                        own_add_trailers.push((h, stmt.span));
                     }
                 }
                 "client_max_body_size" => {
@@ -2848,6 +2914,13 @@ impl<'a> LoweringEngine<'a> {
             "add_header",
             true,
         );
+        loc.add_trailers = self.resolve_inherited_headers(
+            &parent.add_trailers,
+            own_add_trailers,
+            DiagnosticCode::W0201,
+            "add_trailer",
+            false,
+        );
         loc.proxy_set_headers = self.resolve_inherited_headers(
             &parent.proxy_set_headers,
             own_proxy_set_headers,
@@ -2870,6 +2943,7 @@ impl<'a> LoweringEngine<'a> {
 
         // Prepare inherited properties for any nested child `location` blocks
         local_inherited.add_headers.clone_from(&loc.add_headers);
+        local_inherited.add_trailers.clone_from(&loc.add_trailers);
         local_inherited
             .proxy_set_headers
             .clone_from(&loc.proxy_set_headers);
@@ -3113,10 +3187,10 @@ impl<'a> LoweringEngine<'a> {
 
         if !parent_headers.is_empty() {
             let first_span = own_headers.first().map(|(_, sp)| *sp);
-            let example = if directive_name == "add_header" {
-                "add_header X-Example value always inherit;"
+            let example = if directive_name == "add_header" || directive_name == "add_trailer" {
+                format!("{directive_name} X-Example value always inherit;")
             } else {
-                "proxy_set_header X-Example value inherit;"
+                "proxy_set_header X-Example value inherit;".to_owned()
             };
             self.diagnostics.push(Diagnostic::warning(
                 warn_code,
@@ -4891,6 +4965,91 @@ impl<'a> LoweringEngine<'a> {
                         .mirror_request_body = v;
                 }
             }
+            "satisfy" => {
+                if self.require_simple(stmt, 1, Some(1))
+                    && let Some(arg) = stmt.args.first()
+                {
+                    match arg.as_str() {
+                        "all" => props.satisfy = SatisfyMode::All,
+                        "any" => props.satisfy = SatisfyMode::Any,
+                        other => {
+                            self.diagnostics.push(Diagnostic::error(
+                                DiagnosticCode::E0103,
+                                format!("invalid satisfy mode '{other}': expected 'all' or 'any'"),
+                                Some(arg.span),
+                                None,
+                            ));
+                        }
+                    }
+                }
+            }
+            "limit_rate" => {
+                if let Some(sz) = self.parse_size_directive(stmt) {
+                    props.limit_rate = Some(sz);
+                }
+            }
+            "limit_rate_after" => {
+                if let Some(sz) = self.parse_size_directive(stmt) {
+                    props.limit_rate_after = Some(sz);
+                }
+            }
+            "valid_referers" => {
+                if let Some(vr) = self.parse_valid_referers(stmt) {
+                    props.valid_referers = Some(vr);
+                }
+            }
+            "ssi" => {
+                if let Some(v) = self.parse_bool_directive(stmt) {
+                    props.ssi.enabled = v;
+                }
+            }
+            "ssi_silent_errors" => {
+                if let Some(v) = self.parse_bool_directive(stmt) {
+                    props.ssi.silent_errors = v;
+                }
+            }
+            "ssi_types" => {
+                if self.require_simple(stmt, 1, None) {
+                    if !flags.ssi_types {
+                        props.ssi.types.clear();
+                        flags.ssi_types = true;
+                    }
+                    for arg in &stmt.args {
+                        props.ssi.types.push(arg.as_str().to_owned());
+                    }
+                }
+            }
+            "htaccess" => {
+                if let Some(v) = self.parse_bool_directive(stmt) {
+                    props.htaccess.enabled = v;
+                }
+            }
+            "allow_override" => {
+                if let Some((auth, file_info, limit, indexes, options)) =
+                    self.parse_allow_override(stmt)
+                {
+                    props.htaccess.allow_auth_config = auth;
+                    props.htaccess.allow_file_info = file_info;
+                    props.htaccess.allow_limit = limit;
+                    props.htaccess.allow_indexes = indexes;
+                    props.htaccess.allow_options = options;
+                }
+            }
+            "dav_methods" => {
+                if let Some(methods) = self.parse_dav_methods(stmt) {
+                    props.dav.methods = methods;
+                }
+            }
+            "create_full_put_path" => {
+                if let Some(v) = self.parse_bool_directive(stmt) {
+                    props.dav.create_full_put_path = v;
+                }
+            }
+            "dav_access" => {
+                if let Some(mode) = self.parse_dav_access(stmt) {
+                    props.dav.access_mode = mode;
+                }
+            }
             _ => {}
         }
     }
@@ -5352,6 +5511,14 @@ impl<'a> LoweringEngine<'a> {
     }
 
     fn parse_add_header(&mut self, stmt: &Statement) -> Option<HeaderDirective> {
+        self.parse_header_with_always(stmt, "add_header")
+    }
+
+    fn parse_header_with_always(
+        &mut self,
+        stmt: &Statement,
+        directive_name: &str,
+    ) -> Option<HeaderDirective> {
         if !self.require_simple(stmt, 2, Some(4)) {
             return None;
         }
@@ -5367,7 +5534,7 @@ impl<'a> LoweringEngine<'a> {
                     self.diagnostics.push(Diagnostic::error(
                         DiagnosticCode::E0103,
                         format!(
-                            "unknown add_header modifier '{other}': expected 'always' or 'inherit'"
+                            "unknown {directive_name} modifier '{other}': expected 'always' or 'inherit'"
                         ),
                         Some(flag.span),
                         None,
@@ -5376,12 +5543,201 @@ impl<'a> LoweringEngine<'a> {
                 }
             }
         }
+        if directive_name == "add_trailer"
+            && let Err(msg) = crate::validate::validate_trailer_field_name(&name)
+        {
+            let span = stmt.args.first().map(|a| a.span);
+            self.diagnostics
+                .push(Diagnostic::error(DiagnosticCode::E0103, msg, span, None));
+            return None;
+        }
         Some(HeaderDirective {
             name,
             value,
             always,
             inherit,
         })
+    }
+
+    fn parse_valid_referers(&mut self, stmt: &Statement) -> Option<ValidReferersConfig> {
+        if !self.require_simple(stmt, 1, None) {
+            return None;
+        }
+        let mut cfg = ValidReferersConfig::default();
+        for arg in &stmt.args {
+            let s = arg.as_str();
+            if s == "none" {
+                cfg.allow_none = true;
+            } else if s == "blocked" {
+                cfg.allow_blocked = true;
+            } else if s == "server_names" {
+                cfg.allow_server_names = true;
+            } else if let Some(pat) = s.strip_prefix("~*") {
+                self.validate_regex_syntax(pat, true, arg.span, "valid_referers");
+                cfg.regexes.push(ValidRefererRegex {
+                    pattern: pat.to_owned(),
+                    case_insensitive: true,
+                });
+            } else if let Some(pat) = s.strip_prefix('~') {
+                self.validate_regex_syntax(pat, false, arg.span, "valid_referers");
+                cfg.regexes.push(ValidRefererRegex {
+                    pattern: pat.to_owned(),
+                    case_insensitive: false,
+                });
+            } else {
+                cfg.domains.push(s.to_owned());
+            }
+        }
+        Some(cfg)
+    }
+
+    fn parse_allow_override(&mut self, stmt: &Statement) -> Option<(bool, bool, bool, bool, bool)> {
+        if !self.require_simple(stmt, 1, None) {
+            return None;
+        }
+        let mut auth = false;
+        let mut file_info = false;
+        let mut limit = false;
+        let mut indexes = false;
+        let mut options = false;
+        for arg in &stmt.args {
+            match arg.as_str().to_ascii_lowercase().as_str() {
+                "all" => {
+                    auth = true;
+                    file_info = true;
+                    limit = true;
+                    indexes = true;
+                    options = true;
+                }
+                "none" => {
+                    auth = false;
+                    file_info = false;
+                    limit = false;
+                    indexes = false;
+                    options = false;
+                }
+                "authconfig" => auth = true,
+                "fileinfo" => file_info = true,
+                "limit" => limit = true,
+                "indexes" => indexes = true,
+                "options" => options = true,
+                other => {
+                    self.diagnostics.push(Diagnostic::error(
+                        DiagnosticCode::E0103,
+                        format!(
+                            "unknown allow_override class '{other}': expected All, None, AuthConfig, FileInfo, Limit, Indexes, or Options"
+                        ),
+                        Some(arg.span),
+                        None,
+                    ));
+                    return None;
+                }
+            }
+        }
+        Some((auth, file_info, limit, indexes, options))
+    }
+
+    fn parse_dav_methods(&mut self, stmt: &Statement) -> Option<Vec<DavMethod>> {
+        if !self.require_simple(stmt, 1, None) {
+            return None;
+        }
+        if stmt.args.len() == 1
+            && stmt
+                .args
+                .first()
+                .is_some_and(|a| a.as_str().eq_ignore_ascii_case("off"))
+        {
+            return Some(Vec::new());
+        }
+        let mut methods = Vec::new();
+        for arg in &stmt.args {
+            let m = match arg.as_str().to_ascii_uppercase().as_str() {
+                "PUT" => DavMethod::Put,
+                "DELETE" => DavMethod::Delete,
+                "MKCOL" => DavMethod::Mkcol,
+                "COPY" => DavMethod::Copy,
+                "MOVE" => DavMethod::Move,
+                other => {
+                    self.diagnostics.push(Diagnostic::error(
+                        DiagnosticCode::E0103,
+                        format!(
+                            "unknown dav_methods value '{other}': expected off, PUT, DELETE, MKCOL, COPY, or MOVE"
+                        ),
+                        Some(arg.span),
+                        None,
+                    ));
+                    return None;
+                }
+            };
+            if !methods.contains(&m) {
+                methods.push(m);
+            }
+        }
+        Some(methods)
+    }
+
+    fn parse_dav_access(&mut self, stmt: &Statement) -> Option<u32> {
+        if !self.require_simple(stmt, 1, Some(3)) {
+            return None;
+        }
+        let mut mode: u32 = 0;
+        for arg in &stmt.args {
+            let s = arg.as_str();
+            let Some((who, perms)) = s.split_once(':') else {
+                self.diagnostics.push(Diagnostic::error(
+                    DiagnosticCode::E0103,
+                    format!(
+                        "invalid dav_access specification '{s}': expected user|group|all:r|w|rw"
+                    ),
+                    Some(arg.span),
+                    None,
+                ));
+                return None;
+            };
+            let shift = match who {
+                "user" => 6,
+                "group" => 3,
+                "all" => 0,
+                other => {
+                    self.diagnostics.push(Diagnostic::error(
+                        DiagnosticCode::E0103,
+                        format!(
+                            "invalid dav_access subject '{other}': expected user, group, or all"
+                        ),
+                        Some(arg.span),
+                        None,
+                    ));
+                    return None;
+                }
+            };
+            let mut bits = 0u32;
+            if perms.is_empty() {
+                self.diagnostics.push(Diagnostic::error(
+                    DiagnosticCode::E0103,
+                    format!("empty permissions in dav_access '{s}'"),
+                    Some(arg.span),
+                    None,
+                ));
+                return None;
+            }
+            for ch in perms.chars() {
+                match ch {
+                    'r' => bits |= 0o4,
+                    'w' => bits |= 0o2,
+                    other => {
+                        self.diagnostics.push(Diagnostic::error(
+                            DiagnosticCode::E0103,
+                            format!("invalid dav_access permission '{other}' in '{s}': expected 'r' or 'w'"),
+                            Some(arg.span),
+                            None,
+                        ));
+                        return None;
+                    }
+                }
+            }
+            mode |= bits << shift;
+        }
+        Some(mode)
     }
 
     fn parse_proxy_set_header(&mut self, stmt: &Statement) -> Option<HeaderDirective> {
@@ -7064,6 +7420,18 @@ fn is_inheritable_location_directive(name: &str) -> bool {
                 | "auth_request_set"
                 | "mirror"
                 | "mirror_request_body"
+                | "satisfy"
+                | "limit_rate"
+                | "limit_rate_after"
+                | "valid_referers"
+                | "ssi"
+                | "ssi_silent_errors"
+                | "ssi_types"
+                | "htaccess"
+                | "allow_override"
+                | "dav_methods"
+                | "create_full_put_path"
+                | "dav_access"
         )
 }
 
@@ -7237,6 +7605,7 @@ fn known_directive_contexts(name: &str) -> Option<&'static str> {
         "access_log"
         | "client_max_body_size"
         | "add_header"
+        | "add_trailer"
         | "proxy_set_header"
         | "allow"
         | "deny"
