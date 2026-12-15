@@ -385,10 +385,10 @@ impl VirtualHostRouter {
     pub fn match_host_fast<'a>(&'a self, raw_host: &str) -> FastHostMatch<'a> {
         let stripped = strip_host_port_and_trailing_dot(raw_host);
         let mut stack_buf = [0u8; 256];
-        if stripped.len() <= stack_buf.len() {
-            if let Some(norm) = ascii_lowercase_into(stripped, &mut stack_buf) {
-                return self.match_normalized_fast(norm);
-            }
+        if stripped.len() <= stack_buf.len()
+            && let Some(norm) = ascii_lowercase_into(stripped, &mut stack_buf)
+        {
+            return self.match_normalized_fast(norm);
         }
         // Rare fallback for oversized (> 256 bytes) hostnames.
         let owned = stripped.to_ascii_lowercase();
@@ -418,18 +418,17 @@ impl VirtualHostRouter {
         let mut captures = SmallVec::new();
         let mut named_captures = SmallVec::new();
 
-        if let Some(regex_idx) = fast.capturing_regex_index {
-            if let Some(compiled) = self.regex_hosts.get(regex_idx) {
-                if let Some(caps) = compiled.regex.captures(norm) {
-                    for i in 1..caps.len() {
-                        let text = caps.get(i).map_or("", |m| m.as_str());
-                        captures.push(text.into());
-                    }
-                    for (group_idx, name) in &compiled.named_groups {
-                        if let Some(m) = caps.get(*group_idx) {
-                            named_captures.push((name.clone(), m.as_str().into()));
-                        }
-                    }
+        if let Some(regex_idx) = fast.capturing_regex_index
+            && let Some(compiled) = self.regex_hosts.get(regex_idx)
+            && let Some(caps) = compiled.regex.captures(norm)
+        {
+            for i in 1..caps.len() {
+                let text = caps.get(i).map_or("", |m| m.as_str());
+                captures.push(text.into());
+            }
+            for (group_idx, name) in &compiled.named_groups {
+                if let Some(m) = caps.get(*group_idx) {
+                    named_captures.push((name.clone(), m.as_str().into()));
                 }
             }
         }
@@ -461,45 +460,44 @@ impl VirtualHostRouter {
         }
 
         // Tier 2: Longest leading wildcard (`*.example.com`)
-        if !self.leading_wildcards.is_empty() {
-            if let Some((id, pat)) = self.leading_wildcards.longest_match(host) {
-                return FastHostMatch {
-                    server_id: id,
-                    tier: HostMatchTier::LeadingWildcard,
-                    matched_pattern: pat,
-                    capturing_regex_index: None,
-                };
-            }
+        if !self.leading_wildcards.is_empty()
+            && let Some((id, pat)) = self.leading_wildcards.longest_match(host)
+        {
+            return FastHostMatch {
+                server_id: id,
+                tier: HostMatchTier::LeadingWildcard,
+                matched_pattern: pat,
+                capturing_regex_index: None,
+            };
         }
 
         // Tier 3: Longest trailing wildcard (`www.example.*`)
-        if !self.trailing_wildcards.is_empty() {
-            if let Some((id, pat)) = self.trailing_wildcards.longest_match(host) {
-                return FastHostMatch {
-                    server_id: id,
-                    tier: HostMatchTier::TrailingWildcard,
-                    matched_pattern: pat,
-                    capturing_regex_index: None,
-                };
-            }
+        if !self.trailing_wildcards.is_empty()
+            && let Some((id, pat)) = self.trailing_wildcards.longest_match(host)
+        {
+            return FastHostMatch {
+                server_id: id,
+                tier: HostMatchTier::TrailingWildcard,
+                matched_pattern: pat,
+                capturing_regex_index: None,
+            };
         }
 
         // Tier 4: Linear-time RegexSet in strict declaration order
-        if let Some(ref set) = self.regex_set {
-            if let Some(idx) = set.matches(host).iter().next() {
-                if let Some(compiled) = self.regex_hosts.get(idx) {
-                    return FastHostMatch {
-                        server_id: compiled.server_id,
-                        tier: HostMatchTier::Regex,
-                        matched_pattern: &compiled.pattern,
-                        capturing_regex_index: if compiled.has_captures {
-                            Some(idx)
-                        } else {
-                            None
-                        },
-                    };
-                }
-            }
+        if let Some(ref set) = self.regex_set
+            && let Some(idx) = set.matches(host).iter().next()
+            && let Some(compiled) = self.regex_hosts.get(idx)
+        {
+            return FastHostMatch {
+                server_id: compiled.server_id,
+                tier: HostMatchTier::Regex,
+                matched_pattern: &compiled.pattern,
+                capturing_regex_index: if compiled.has_captures {
+                    Some(idx)
+                } else {
+                    None
+                },
+            };
         }
 
         // Tier 5: Default server fallback
