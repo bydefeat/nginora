@@ -487,22 +487,20 @@ impl AccessLogFormatter {
                         }
                         end += 1;
                     }
-                    if bytes.get(end).copied() == Some(b'}') && end > start {
-                        if let Some(var_slice) = bytes.get(start..end) {
-                            if var_slice.iter().all(|&b| is_var_ident_char(b)) {
-                                if !literal_acc.is_empty() {
-                                    segments.push(CompiledLogSegment::Literal(std::mem::take(
-                                        &mut literal_acc,
-                                    )));
-                                }
-                                let var_name = std::str::from_utf8(var_slice).unwrap_or("");
-                                segments.push(CompiledLogSegment::Var(CompiledLogVar::from_name(
-                                    var_name,
-                                )));
-                                idx = end + 1;
-                                continue;
-                            }
+                    if bytes.get(end).copied() == Some(b'}')
+                        && end > start
+                        && let Some(var_slice) = bytes.get(start..end)
+                        && var_slice.iter().all(|&b| is_var_ident_char(b))
+                    {
+                        if !literal_acc.is_empty() {
+                            segments.push(CompiledLogSegment::Literal(std::mem::take(
+                                &mut literal_acc,
+                            )));
                         }
+                        let var_name = std::str::from_utf8(var_slice).unwrap_or("");
+                        segments.push(CompiledLogSegment::Var(CompiledLogVar::from_name(var_name)));
+                        idx = end + 1;
+                        continue;
                     }
                 }
 
@@ -515,18 +513,18 @@ impl AccessLogFormatter {
                     }
                     end += 1;
                 }
-                if end > start {
-                    if let Some(var_slice) = bytes.get(start..end) {
-                        if !literal_acc.is_empty() {
-                            segments.push(CompiledLogSegment::Literal(std::mem::take(
-                                &mut literal_acc,
-                            )));
-                        }
-                        let var_name = std::str::from_utf8(var_slice).unwrap_or("");
-                        segments.push(CompiledLogSegment::Var(CompiledLogVar::from_name(var_name)));
-                        idx = end;
-                        continue;
+                if end > start
+                    && let Some(var_slice) = bytes.get(start..end)
+                {
+                    if !literal_acc.is_empty() {
+                        segments.push(CompiledLogSegment::Literal(std::mem::take(
+                            &mut literal_acc,
+                        )));
                     }
+                    let var_name = std::str::from_utf8(var_slice).unwrap_or("");
+                    segments.push(CompiledLogSegment::Var(CompiledLogVar::from_name(var_name)));
+                    idx = end;
+                    continue;
                 }
             }
 
