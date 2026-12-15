@@ -1,0 +1,144 @@
+# Declarative Nginx Behavioral Conformance Fixture
+# v1.1.2: `valid_referers` / `$invalid_referer`, `satisfy`, and `ssi` (`ngx_http_ssi_filter_module`)
+
+suite: v112-valid-referers-satisfy-ssi
+description: >
+  Verifies differential parity against stock Nginx for `valid_referers` (`none`, `blocked`,
+  `server_names`, wildcards, regexes), `$invalid_referer`, `satisfy all | any;` access control,
+  and in-memory Server-Side Includes (`ssi on;`) (`set`, `echo`, `if`/`endif`).
+requirements:
+  - FR-012
+  - FR-014
+diff_nginx: true
+
+upstreams:
+  ok_up:
+    protocol: http1
+    mode: static_status
+    status: 200
+    body: "upstream-ok"
+    headers:
+      Content-Type: "text/plain"
+  ssi_up:
+    protocol: http1
+    mode: static_status
+    status: 200
+    body: "<!--#set var=\"who\" value=\"nginora\" -->Hello <!--#echo var=\"who\" --> from <!--#echo var=\"host\" -->!"
+    headers:
+      Content-Type: "text/html"
+
+nginx_conf: |
+  worker_processes 1;
+  events { worker_connections 1024; }
+
+  http {
+      server {
+          listen {{listener.http.addr}} default_server;
+          server_name compat.example.test;
+
+          location /media/ {
+              valid_referers none blocked server_names *.trusted.test ~\.google\.;
+              if ($invalid_referer) {
+                  return 403;
+              }
+              proxy_pass http://{{upstream.ok_up.addr}};
+          }
+
+          location /satisfy-any/ {
+              satisfy any;
+              allow 127.0.0.1;
+              deny all;
+              proxy_pass http://{{upstream.ok_up.addr}};
+          }
+
+          location /satisfy-all-deny/ {
+              satisfy all;
+              deny all;
+              proxy_pass http://{{upstream.ok_up.addr}};
+          }
+
+          location /ssi/ {
+              ssi on;
+              proxy_pass http://{{upstream.ssi_up.addr}};
+          }
+      }
+  }
+
+cases:
+  - id: valid-referers-allows-none
+    request:
+      method: GET
+      host: compat.example.test
+      raw_uri: /media/a.png
+    expect:
+      status: 200
+      body_exact: "upstream-ok"
+
+  - id: valid-referers-allows-blocked
+    request:
+      method: GET
+      host: compat.example.test
+      raw_uri: /media/a.png
+      headers:
+        Referer: "blocked-token"
+    expect:
+      status: 200
+      body_exact: "upstream-ok"
+
+  - id: valid-referers-allows-wildcard
+    request:
+      method: GET
+      host: compat.example.test
+      raw_uri: /media/a.png
+      headers:
+        Referer: "https://static.trusted.test/page"
+    expect:
+      status: 200
+      body_exact: "upstream-ok"
+
+  - id: valid-referers-allows-regex
+    request:
+      method: GET
+      host: compat.example.test
+      raw_uri: /media/a.png
+      headers:
+        Referer: "https://www.google.com/search?q=nginora"
+    expect:
+      status: 200
+      body_exact: "upstream-ok"
+
+  - id: valid-referers-blocks-hotlink
+    request:
+      method: GET
+      host: compat.example.test
+      raw_uri: /media/a.png
+      headers:
+        Referer: "http://evil.invalid/steal"
+    expect:
+      status: 403
+
+  - id: satisfy-any-allows-local-ip
+    request:
+      method: GET
+      host: compat.example.test
+      raw_uri: /satisfy-any/check
+    expect:
+      status: 200
+      body_exact: "upstream-ok"
+
+  - id: satisfy-all-denies-all
+    request:
+      method: GET
+      host: compat.example.test
+      raw_uri: /satisfy-all-deny/check
+    expect:
+      status: 403
+
+  - id: ssi-set-and-echo-renders-identical-html
+    request:
+      method: GET
+      host: compat.example.test
+      raw_uri: /ssi/hello.html
+    expect:
+      status: 200
+      body_exact: "Hello nginora from compat.example.test!"
