@@ -15,7 +15,7 @@ Nginx revolutionized web serving two decades ago, but its C multi-process archit
   - **Tier 1 (Soft Reload via `ArcSwap`)**: Atomically swaps routing, upstreams, WAF rules, rate limits, headers, and TLS certificates in nanoseconds—zero worker respawns, zero memory spikes, zero dropped streams.
   - **Tier 2 (Graceful Upgrade via Pingora FD Handoff)**: Transfers listening sockets over a Unix Domain Socket when bind ports change or during live binary upgrades.
 - **Enterprise Features Without the Paywall**: Active HTTP/TCP/gRPC health checks, TTL-respecting dynamic upstream DNS re-resolution, live Dynamic Control Plane Admin API & embedded SRE `/dashboard` (`cluster {}` multi-node sync), built-in zero-copy Rust WAF & Anti-DDoS (OWASP CRS, GeoIP `.mmdb`, Redis RESP2 GCRA, `950xxx` outbound leakage), automatic ACME/Let's Encrypt TLS (ECDSA + RSA-2048/4096, Route53 SigV4, EAB), HTTP/3 QUIC, L4 `stream {}` (`ssl_preread`), native JWT/API-Key/HMAC/Basic auth, sandboxed `wasm_filter`, L1+L2 disk caching, and Prometheus/OpenTelemetry (`:4317` gRPC & `:4318` HTTP)/`syslog:`/`nginora top` observability—all built in.
-- **True 1-to-1 Drop-in Nginx Replacement (`nginx` → `nginora`)**: Keep your battle-tested `/etc/nginx/nginx.conf`, `mime.types`, `sites-enabled/*`, `http {}`, `stream {}`, `server {}`, `location {}`, `upstream {}`, `proxy_pass` (static & variable), `fastcgi_pass` (PHP-FPM + caching), `auth_basic`, `auth_request`, `mirror`, `split_clients`, `sub_filter`, `proxy_cookie_*`, `stub_status`, `rewrite`, `map`, and distro tuning directives with zero rewrites—validated continuously by an automated **Nginx Behavioral Conformance & Differential Testing Suite** against official `nginx:stable`.
+- **True 1-to-1 Drop-in Nginx Replacement (`nginx` → `nginora`)**: Keep your battle-tested `/etc/nginx/nginx.conf`, `mime.types`, `sites-enabled/*`, `http {}`, `stream {}`, `server {}`, `location {}`, `upstream {}`, `proxy_pass` (static & variable), `fastcgi_pass` (PHP-FPM + caching), `auth_basic`, `auth_request`, `satisfy`, `limit_rate`, `valid_referers`, `ssi`, opt-in `.htaccess` + `allow_override`, WebDAV `dav_methods`, `add_trailer`, `mirror`, `split_clients`, `sub_filter`, `proxy_cookie_*`, `stub_status`, `rewrite`, `map`, and distro tuning directives with zero rewrites—validated continuously by an automated **Nginx Behavioral Conformance & Differential Testing Suite** against official `nginx:stable`.
 
 ---
 
@@ -79,7 +79,7 @@ Install prebuilt multi-arch Linux binaries (`x86_64`/`amd64` and `aarch64`/`arm6
 curl -fsSL https://nginora.com/install.sh | sudo sh
 
 # Pin a specific version or install binary-only without systemd
-curl -fsSL https://nginora.com/install.sh | sudo sh -s -- --version v0.2.0
+curl -fsSL https://nginora.com/install.sh | sudo sh -s -- --version v1.1.2
 curl -fsSL https://nginora.com/install.sh | sh -s -- --no-systemd
 ```
 
