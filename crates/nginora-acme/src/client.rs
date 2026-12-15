@@ -795,12 +795,8 @@ pub fn base64url_no_pad(bytes: &[u8]) -> String {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
     let mut out = String::with_capacity((bytes.len() * 4).div_ceil(3));
 
-    let mut chunks = bytes.chunks_exact(3);
-    for triple in &mut chunks {
-        let b0 = triple.first().copied().unwrap_or(0);
-        let b1 = triple.get(1).copied().unwrap_or(0);
-        let b2 = triple.get(2).copied().unwrap_or(0);
-
+    let (chunks, rem) = bytes.as_chunks::<3>();
+    for &[b0, b1, b2] in chunks {
         let i0 = usize::from(b0 >> 2);
         let i1 = usize::from(((b0 & 0x03) << 4) | (b1 >> 4));
         let i2 = usize::from(((b1 & 0x0F) << 2) | (b2 >> 6));
@@ -813,7 +809,6 @@ pub fn base64url_no_pad(bytes: &[u8]) -> String {
         }
     }
 
-    let rem = chunks.remainder();
     if rem.len() == 1 {
         let b0 = rem.first().copied().unwrap_or(0);
         let i0 = usize::from(b0 >> 2);
