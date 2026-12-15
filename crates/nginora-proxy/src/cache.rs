@@ -796,15 +796,15 @@ impl HybridCacheStorage {
             }
         }
         let mut to_unlink = Vec::new();
-        if let Some(ref root) = self.disk_root {
-            if let Ok(mut disk) = self.disk_lru.lock() {
-                for (bin, _) in combined_keys {
-                    let (sha_hex, path) = sharded_cache_path(root, bin);
-                    if let Some(removed) = disk.remove_entry(&sha_hex, None, &self.disk_bytes) {
-                        to_unlink.push(removed.path);
-                    } else {
-                        to_unlink.push(path);
-                    }
+        if let Some(ref root) = self.disk_root
+            && let Ok(mut disk) = self.disk_lru.lock()
+        {
+            for (bin, _) in combined_keys {
+                let (sha_hex, path) = sharded_cache_path(root, bin);
+                if let Some(removed) = disk.remove_entry(&sha_hex, None, &self.disk_bytes) {
+                    to_unlink.push(removed.path);
+                } else {
+                    to_unlink.push(path);
                 }
             }
         }
@@ -1492,14 +1492,14 @@ impl Storage for HybridCacheStorage {
         // `PurgeType::Invalidation`: delete from BOTH L1 and L2 disk.
         let mut disk_removed_id = None;
         let mut unlink_path = None;
-        if let Some((sha_hex, disk_path)) = self.disk_path_for_combined(&combined_bin) {
-            if let Ok(mut disk) = self.disk_lru.lock() {
-                if let Some(removed) = disk.remove_entry(&sha_hex, expected_id, &self.disk_bytes) {
-                    disk_removed_id = Some(removed.entry_id);
-                    unlink_path = Some(removed.path);
-                } else if expected_id.is_none() {
-                    unlink_path = Some(disk_path);
-                }
+        if let Some((sha_hex, disk_path)) = self.disk_path_for_combined(&combined_bin)
+            && let Ok(mut disk) = self.disk_lru.lock()
+        {
+            if let Some(removed) = disk.remove_entry(&sha_hex, expected_id, &self.disk_bytes) {
+                disk_removed_id = Some(removed.entry_id);
+                unlink_path = Some(removed.path);
+            } else if expected_id.is_none() {
+                unlink_path = Some(disk_path);
             }
         }
 
