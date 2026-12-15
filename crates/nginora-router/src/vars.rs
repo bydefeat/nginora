@@ -319,24 +319,24 @@ impl CompiledMap {
             }
         }
 
-        if let Some(ref set) = self.regex_set {
-            if let Some(idx) = set.matches(input).iter().next() {
-                if let Some(entry) = self.regex_entries.get(idx) {
-                    if entry.has_captures && entry.value.has_variables() {
-                        if let Some(caps) = entry.regex.captures(input) {
-                            let mut extracted = SmallVec::new();
-                            for group in 1..caps.len() {
-                                let text = caps.get(group).map_or(Cow::Borrowed(""), |m| {
-                                    String::from_utf8_lossy(m.as_bytes())
-                                });
-                                extracted.push(text.into_owned().into_boxed_str());
-                            }
-                            return (&entry.value, Some(extracted));
-                        }
-                    }
-                    return (&entry.value, None);
+        if let Some(ref set) = self.regex_set
+            && let Some(idx) = set.matches(input).iter().next()
+            && let Some(entry) = self.regex_entries.get(idx)
+        {
+            if entry.has_captures
+                && entry.value.has_variables()
+                && let Some(caps) = entry.regex.captures(input)
+            {
+                let mut extracted = SmallVec::new();
+                for group in 1..caps.len() {
+                    let text = caps
+                        .get(group)
+                        .map_or(Cow::Borrowed(""), |m| String::from_utf8_lossy(m.as_bytes()));
+                    extracted.push(text.into_owned().into_boxed_str());
                 }
+                return (&entry.value, Some(extracted));
             }
+            return (&entry.value, None);
         }
 
         (&self.default_value, None)
@@ -484,20 +484,20 @@ fn parse_cidr(raw: &str) -> Result<ParsedCidr, RouterError> {
                     });
                 }
                 // Canonicalize IPv4-mapped IPv6 CIDRs (`::ffff:a.b.c.d/96..=128`) into IPv4 CIDRs (`NGN-SEC-025`).
-                if prefix_len >= 96 {
-                    if let Some(v4) = v6.to_ipv4_mapped() {
-                        let v4_prefix = prefix_len - 96;
-                        let mask = if v4_prefix == 0 {
-                            0u32
-                        } else {
-                            !0u32 << (32 - v4_prefix)
-                        };
-                        return Ok(ParsedCidr::V4(Ipv4Cidr {
-                            network: u32::from(v4) & mask,
-                            mask,
-                            prefix_len: v4_prefix,
-                        }));
-                    }
+                if prefix_len >= 96
+                    && let Some(v4) = v6.to_ipv4_mapped()
+                {
+                    let v4_prefix = prefix_len - 96;
+                    let mask = if v4_prefix == 0 {
+                        0u32
+                    } else {
+                        !0u32 << (32 - v4_prefix)
+                    };
+                    return Ok(ParsedCidr::V4(Ipv4Cidr {
+                        network: u32::from(v4) & mask,
+                        mask,
+                        prefix_len: v4_prefix,
+                    }));
                 }
                 let mask = if prefix_len == 0 {
                     0u128
@@ -602,21 +602,18 @@ pub fn murmur3_x86_32(data: &[u8], seed: u32) -> u32 {
     const C2: u32 = 0x1b87_3593;
 
     let mut h1 = seed;
-    let mut chunks = data.chunks_exact(4);
-    for chunk in &mut chunks {
-        if let [b0, b1, b2, b3] = *chunk {
-            let mut k1 = u32::from_le_bytes([b0, b1, b2, b3]);
-            k1 = k1.wrapping_mul(C1);
-            k1 = k1.rotate_left(15);
-            k1 = k1.wrapping_mul(C2);
+    let (chunks, rem) = data.as_chunks::<4>();
+    for &[b0, b1, b2, b3] in chunks {
+        let mut k1 = u32::from_le_bytes([b0, b1, b2, b3]);
+        k1 = k1.wrapping_mul(C1);
+        k1 = k1.rotate_left(15);
+        k1 = k1.wrapping_mul(C2);
 
-            h1 ^= k1;
-            h1 = h1.rotate_left(13);
-            h1 = h1.wrapping_mul(5).wrapping_add(0xe654_6b64);
-        }
+        h1 ^= k1;
+        h1 = h1.rotate_left(13);
+        h1 = h1.wrapping_mul(5).wrapping_add(0xe654_6b64);
     }
 
-    let rem = chunks.remainder();
     let mut k1 = 0u32;
     if let Some(&b2) = rem.get(2) {
         k1 ^= u32::from(b2) << 16;
@@ -816,10 +813,10 @@ impl<'a> RequestVarContext<'a> {
             }
             for pair in v.split(';') {
                 let trimmed = pair.trim();
-                if let Some((ck, cv)) = trimmed.split_once('=') {
-                    if ck.trim() == name {
-                        return Some(cv.trim());
-                    }
+                if let Some((ck, cv)) = trimmed.split_once('=')
+                    && ck.trim() == name
+                {
+                    return Some(cv.trim());
                 }
             }
         }
