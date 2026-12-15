@@ -16,10 +16,10 @@ use bytes::Bytes;
 use crossbeam_utils::CachePadded;
 use flate2::Compression;
 use flate2::write::GzEncoder;
-use http::header::{self, HeaderName, HeaderValue};
+use http::header::{self, HeaderMap, HeaderName, HeaderValue};
 use nginora_config::{
     AutoindexFormat, AutoindexOptions, CompressionConfig, CompressionExtConfig, DisableSymlinks,
-    HeaderDirective, StaticCompressionMode, StaticFileConfig, SubFilterRule,
+    HeaderDirective, SsiConfig, StaticCompressionMode, StaticFileConfig, SubFilterRule,
 };
 use pingora_error::{Error, ErrorType, OrErr, Result as PingoraResult};
 use pingora_http::ResponseHeader;
@@ -354,6 +354,8 @@ fn parse_duration_secs(raw: &str) -> Option<u64> {
 pub struct CompiledResponsePolicy {
     /// Compiled `add_header` directives for this scope.
     pub add_headers: Box<[CompiledHeaderTemplate]>,
+    /// Compiled `add_trailer` directives for this scope (`Trailer:` header + HTTP/2 trailing `HEADERS`).
+    pub add_trailers: Box<[CompiledHeaderTemplate]>,
     /// Optional compiled `expires` rule.
     pub expires: Option<CompiledExpires>,
     /// Optional `charset` parameter (e.g. `"utf-8"`).
@@ -362,35 +364,178 @@ pub struct CompiledResponsePolicy {
     pub server_tokens: bool,
     /// Compression settings (`gzip`, `brotli`, `zstd`).
     pub compression: CompressionConfig,
+    /// Per-request response bandwidth limit in bytes/sec (`0` = unlimited).
+    pub limit_rate: u64,
+    /// Initial unthrottled response bytes before `limit_rate` activates.
+    pub limit_rate_after: u64,
 }
 
 impl Default for CompiledResponsePolicy {
     fn default() -> Self {
         Self {
             add_headers: Box::new([]),
+            add_trailers: Box::new([]),
             expires: None,
             charset: None,
             server_tokens: false,
             compression: CompressionConfig::default(),
+            limit_rate: 0,
+            limit_rate_after: 0,
         }
     }
 }
 
+/// Computes optional pacing sleep to throttle downstream body delivery to `limit_rate` bytes/sec
+/// after `limit_rate_after` initial bytes have been sent.
+#[must_use]
+pub fn compute_rate_limit_delay(
+    bytes_sent_total: u64,
+    limit_rate: u64,
+    limit_rate_after: u64,
+    elapsed: Duration,
+) -> Option<Duration> {
+    if limit_rate == 0 || bytes_sent_total <= limit_rate_after {
+        return None;
+    }
+    let throttled_bytes = bytes_sent_total.saturating_sub(limit_rate_after);
+    let target_secs = (throttled_bytes as f64) / (limit_rate as f64);
+    let target = Duration::from_secs_f64(target_secs.max(0.0));
+    target
+        .checked_sub(elapsed)
+        .filter(|d| !d.is_zero())
+        .map(|d| d.min(Duration::from_secs(5)))
+}
+
+async fn write_paced_body(
+    session: &mut Session,
+    body: Bytes,
+    limit_rate: u64,
+    limit_rate_after: u64,
+    end_of_stream: bool,
+) -> PingoraResult<()> {
+    if limit_rate == 0 || (body.len() as u64) <= limit_rate_after || body.is_empty() {
+        return session.write_response_body(Some(body), end_of_stream).await;
+    }
+
+    let started = Instant::now();
+    let mut offset = 0_usize;
+    let total = body.len();
+    let chunk_size = usize::try_from(limit_rate.clamp(4096, 32 * 1024)).unwrap_or(16 * 1024);
+
+    if limit_rate_after > 0 {
+        let burst = usize::try_from(limit_rate_after)
+            .unwrap_or(total)
+            .min(total);
+        if burst > 0 {
+            let eos = end_of_stream && burst == total;
+            session
+                .write_response_body(Some(body.slice(0..burst)), eos)
+                .await?;
+            offset = burst;
+        }
+    }
+
+    while offset < total {
+        let next_end = offset.saturating_add(chunk_size).min(total);
+        let is_last = next_end == total;
+        let slice = body.slice(offset..next_end);
+        let projected_total = next_end as u64;
+        if let Some(delay) = compute_rate_limit_delay(
+            projected_total,
+            limit_rate,
+            limit_rate_after,
+            started.elapsed(),
+        ) {
+            tokio::time::sleep(delay).await;
+        }
+        session
+            .write_response_body(Some(slice), end_of_stream && is_last)
+            .await?;
+        offset = next_end;
+    }
+    Ok(())
+}
+
 impl CompiledResponsePolicy {
-    /// Returns `true` if any `add_header` directive uses dynamic `$var` interpolation.
+    /// Returns `true` if any `add_header` or `add_trailer` directive uses dynamic `$var` interpolation.
     #[must_use]
     pub fn has_dynamic_headers(&self) -> bool {
         self.add_headers
             .iter()
+            .chain(self.add_trailers.iter())
             .any(|h| matches!(h, CompiledHeaderTemplate::Dynamic { .. }))
     }
 
-    /// Collects all unique `$var` names referenced by dynamic `add_header` templates.
+    /// Collects all unique `$var` names referenced by dynamic `add_header` / `add_trailer` templates.
     pub fn collect_dynamic_vars<'a>(&'a self, out: &mut Vec<&'a str>) {
-        for h in self.add_headers.iter() {
+        for h in self.add_headers.iter().chain(self.add_trailers.iter()) {
             if let CompiledHeaderTemplate::Dynamic { template, .. } = h {
                 collect_template_vars(template, out);
             }
+        }
+    }
+
+    /// Resolves all applicable `add_trailer` pairs for HTTP response `status`.
+    pub fn applicable_trailers<'a, F>(
+        &self,
+        status: u16,
+        resolve_var: &F,
+    ) -> Vec<(HeaderName, HeaderValue)>
+    where
+        F: Fn(&str) -> Option<Cow<'a, str>>,
+    {
+        if self.add_trailers.is_empty() {
+            return Vec::new();
+        }
+        let mut scratch = String::new();
+        let mut out = Vec::with_capacity(self.add_trailers.len());
+        for tmpl in self.add_trailers.iter() {
+            match tmpl {
+                CompiledHeaderTemplate::Static {
+                    name,
+                    value,
+                    always,
+                } => {
+                    if (*always || is_nginx_positive_status(status)) && !value.is_empty() {
+                        out.push((name.clone(), value.clone()));
+                    }
+                }
+                CompiledHeaderTemplate::Dynamic {
+                    name,
+                    template,
+                    always,
+                } => {
+                    if *always || is_nginx_positive_status(status) {
+                        expand_template_into(template, &mut scratch, resolve_var);
+                        if !scratch.is_empty()
+                            && let Ok(hv) = HeaderValue::from_str(&scratch)
+                        {
+                            out.push((name.clone(), hv));
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Declares compiled `add_trailer` names in the `Trailer` response header.
+    pub fn insert_trailer_declaration_header(
+        resp: &mut ResponseHeader,
+        trailers: &[(HeaderName, HeaderValue)],
+    ) {
+        if trailers.is_empty() {
+            return;
+        }
+        let mut names = String::new();
+        for (idx, (hn, _)) in trailers.iter().enumerate() {
+            if idx > 0 {
+                names.push_str(", ");
+            }
+            names.push_str(hn.as_str());
+        }
+        if let Ok(hv) = HeaderValue::from_str(&names) {
+            let _ = resp.insert_header(header::TRAILER, hv);
         }
     }
 
@@ -872,7 +1017,37 @@ impl LocalResponseWriter {
     where
         F: Fn(&str) -> Option<Cow<'a, str>>,
     {
-        let (policy, comp_ext) = policy_ext;
+        Self::write_buffered_with_htaccess(
+            session,
+            status,
+            content_type,
+            extra_headers,
+            body,
+            (policy_ext.0, policy_ext.1, &[]),
+            resolve_var,
+        )
+        .await
+    }
+
+    /// Emits a complete buffered local HTTP response honoring `CompressionExtConfig`,
+    /// `.htaccess` `Header` directives, `limit_rate`/`limit_rate_after`, and `add_trailer`.
+    pub async fn write_buffered_with_htaccess<'a, F>(
+        session: &mut Session,
+        status: u16,
+        content_type: Option<&str>,
+        extra_headers: &[(HeaderName, HeaderValue)],
+        body: Bytes,
+        policy_ext: (
+            &CompiledResponsePolicy,
+            &CompressionExtConfig,
+            &[crate::htaccess::HtaccessHeaderOp],
+        ),
+        resolve_var: &F,
+    ) -> PingoraResult<usize>
+    where
+        F: Fn(&str) -> Option<Cow<'a, str>>,
+    {
+        let (policy, comp_ext, htaccess_headers) = policy_ext;
         let is_head_request = session.req_header().method == http::Method::HEAD;
         // Nginx special code `444`: close downstream connection immediately without sending headers.
         if status == 444 {
@@ -895,6 +1070,9 @@ impl LocalResponseWriter {
 
         let mut scratch = String::new();
         policy.apply_headers(&mut resp, None, &mut scratch, resolve_var);
+        if !htaccess_headers.is_empty() {
+            crate::htaccess::apply_htaccess_header_ops(&mut resp, status, htaccess_headers);
+        }
 
         let mut final_body = body;
         let compression_possible = !final_body.is_empty()
@@ -918,15 +1096,27 @@ impl LocalResponseWriter {
         }
 
         let send_no_body = is_head_request || status == 204 || status == 304 || status < 200;
+        let trailers = if send_no_body {
+            Vec::new()
+        } else {
+            policy.applicable_trailers(status, resolve_var)
+        };
+        if !trailers.is_empty() {
+            CompiledResponsePolicy::insert_trailer_declaration_header(&mut resp, &trailers);
+        }
+
         if status != 204 && status != 304 && status >= 200 {
             let _ = resp.set_content_length(final_body.len());
         }
 
+        let is_h2_with_trailers = session.is_http2() && !trailers.is_empty() && !send_no_body;
+        let header_eos = send_no_body || (final_body.is_empty() && !is_h2_with_trailers);
+
         session
-            .write_response_header(Box::new(resp), send_no_body || final_body.is_empty())
+            .write_response_header(Box::new(resp), header_eos)
             .await?;
 
-        if send_no_body || final_body.is_empty() {
+        if send_no_body || (final_body.is_empty() && !is_h2_with_trailers) {
             if !send_no_body {
                 session
                     .write_response_body(Some(Bytes::new()), true)
@@ -936,7 +1126,26 @@ impl LocalResponseWriter {
         }
 
         let len = final_body.len();
-        session.write_response_body(Some(final_body), true).await?;
+        if !final_body.is_empty() {
+            write_paced_body(
+                session,
+                final_body,
+                policy.limit_rate,
+                policy.limit_rate_after,
+                !is_h2_with_trailers,
+            )
+            .await?;
+        }
+        if is_h2_with_trailers {
+            let mut trailer_map = HeaderMap::with_capacity(trailers.len());
+            for (k, v) in trailers {
+                trailer_map.append(k, v);
+            }
+            session
+                .as_downstream_mut()
+                .write_response_trailers(trailer_map)
+                .await?;
+        }
         Ok(len)
     }
 
@@ -1030,7 +1239,7 @@ impl LocalResponseWriter {
     /// Begins a streaming local response honoring per-codec `CompressionExtConfig` compression levels.
     pub async fn begin_streaming_with_ext<'a, F>(
         session: &mut Session,
-        mut resp: ResponseHeader,
+        resp: ResponseHeader,
         known_body_len: Option<usize>,
         is_head_request: bool,
         policy: &CompiledResponsePolicy,
@@ -1040,8 +1249,48 @@ impl LocalResponseWriter {
     where
         F: Fn(&str) -> Option<Cow<'a, str>>,
     {
+        Self::begin_streaming_with_htaccess(
+            session,
+            resp,
+            known_body_len,
+            is_head_request,
+            (policy, comp_ext, &[]),
+            resolve_var,
+        )
+        .await
+    }
+
+    async fn begin_streaming_with_htaccess<'a, F>(
+        session: &mut Session,
+        mut resp: ResponseHeader,
+        known_body_len: Option<usize>,
+        is_head_request: bool,
+        policy_ext: (
+            &CompiledResponsePolicy,
+            &CompressionExtConfig,
+            &[crate::htaccess::HtaccessHeaderOp],
+        ),
+        resolve_var: &F,
+    ) -> PingoraResult<Option<StreamCompressor>>
+    where
+        F: Fn(&str) -> Option<Cow<'a, str>>,
+    {
+        let (policy, comp_ext, htaccess_headers) = policy_ext;
+        let status = resp.status.as_u16();
         let mut scratch = String::new();
         policy.apply_headers(&mut resp, None, &mut scratch, resolve_var);
+        if !htaccess_headers.is_empty() {
+            crate::htaccess::apply_htaccess_header_ops(&mut resp, status, htaccess_headers);
+        }
+
+        let trailers = if is_head_request || status == 204 || status == 304 || status < 200 {
+            Vec::new()
+        } else {
+            policy.applicable_trailers(status, resolve_var)
+        };
+        if !trailers.is_empty() {
+            CompiledResponsePolicy::insert_trailer_declaration_header(&mut resp, &trailers);
+        }
 
         let accept_enc = session
             .req_header()
@@ -1305,6 +1554,10 @@ pub struct StaticServeExtOptions<'a> {
     pub redirect: RedirectUrlOptions<'a>,
     /// Optional raw query string preserved on directory trailing-slash `301` redirects.
     pub query_args: Option<&'a str>,
+    /// Optional Server-Side Includes configuration (`ssi`, `ssi_types`, `ssi_silent_errors`).
+    pub ssi: Option<&'a SsiConfig>,
+    /// Optional merged `.htaccess` response `Header` mutations.
+    pub htaccess_headers: &'a [crate::htaccess::HtaccessHeaderOp],
 }
 
 /// Path-traversal-hardened async static file server.
@@ -1387,6 +1640,7 @@ impl StaticFileHandler {
 
         let has_range = session.req_header().headers.contains_key(header::RANGE);
         let static_comp_active = has_any_static_compression(&ext.compression_ext);
+        let ssi_active = ext.ssi.is_some_and(|s| s.enabled) && !is_head;
         let accept_encoding_hdr = session
             .req_header()
             .headers
@@ -1398,6 +1652,7 @@ impl StaticFileHandler {
         let cache_key = if cfg.try_files.is_empty()
             && !has_range
             && !static_comp_active
+            && !ssi_active
             && params.static_cache.is_some()
         {
             let key = StaticCacheKey {
@@ -1494,7 +1749,7 @@ impl StaticFileHandler {
         // Fast single-hop `spawn_blocking` miss path: resolves canonical path containment,
         // `disable_symlinks`, directory trailing-slash redirect, `index`, `*_static` siblings,
         // metadata, and small file read (`<= 256 KiB`) in 1 hop.
-        let static_comp_candidates = if !has_range && static_comp_active {
+        let static_comp_candidates = if !has_range && static_comp_active && !ssi_active {
             select_static_compression_candidates(
                 &ext.compression_ext,
                 accept_encoding_hdr.as_deref(),
@@ -1628,6 +1883,23 @@ impl StaticFileHandler {
                 meta,
                 small_bytes: Some(raw_vec),
             } => {
+                let content_type =
+                    detect_mime_type(&path, params.mime_types, params.default_type).to_owned();
+                if ssi_active
+                    && ext.ssi.is_some_and(|s| {
+                        crate::ssi::ssi_matches_content_type(&content_type, &s.types)
+                    })
+                {
+                    return Self::serve_file(
+                        session,
+                        &path,
+                        &meta,
+                        None,
+                        (is_head, params, ext),
+                        resolve_var,
+                    )
+                    .await;
+                }
                 let file_len = meta.len();
                 let mtime = meta.modified().unwrap_or(UNIX_EPOCH);
                 let mtime_secs = mtime
@@ -1638,8 +1910,6 @@ impl StaticFileHandler {
                 let etag_hv = HeaderValue::from_str(&etag_str).ok();
                 let last_modified_hv =
                     format_http_date(mtime).and_then(|s| HeaderValue::from_str(&s).ok());
-                let content_type =
-                    detect_mime_type(&path, params.mime_types, params.default_type).to_owned();
                 let raw_bytes = Bytes::from(raw_vec);
 
                 let comp_cfg = &params.policy.compression;
@@ -1753,6 +2023,9 @@ impl StaticFileHandler {
 
         let mut scratch = String::new();
         policy.apply_headers(&mut resp, None, &mut scratch, resolve_var);
+        if !ext.htaccess_headers.is_empty() {
+            crate::htaccess::apply_htaccess_header_ops(&mut resp, 200, ext.htaccess_headers);
+        }
 
         let mut final_body = asset.body.clone();
         let comp_cfg = &policy.compression;
@@ -1784,8 +2057,18 @@ impl StaticFileHandler {
             }
         }
 
+        let trailers = if is_head {
+            Vec::new()
+        } else {
+            policy.applicable_trailers(200, resolve_var)
+        };
+        if !trailers.is_empty() {
+            CompiledResponsePolicy::insert_trailer_declaration_header(&mut resp, &trailers);
+        }
+
         let _ = resp.set_content_length(final_body.len());
-        let no_body = is_head || final_body.is_empty();
+        let is_h2_with_trailers = session.is_http2() && !trailers.is_empty() && !is_head;
+        let no_body = is_head || (final_body.is_empty() && !is_h2_with_trailers);
         session
             .write_response_header(Box::new(resp), no_body)
             .await?;
@@ -1803,7 +2086,26 @@ impl StaticFileHandler {
         }
 
         let len = final_body.len();
-        session.write_response_body(Some(final_body), true).await?;
+        if !final_body.is_empty() {
+            write_paced_body(
+                session,
+                final_body,
+                policy.limit_rate,
+                policy.limit_rate_after,
+                !is_h2_with_trailers,
+            )
+            .await?;
+        }
+        if is_h2_with_trailers {
+            let mut trailer_map = HeaderMap::with_capacity(trailers.len());
+            for (k, v) in trailers {
+                trailer_map.append(k, v);
+            }
+            session
+                .as_downstream_mut()
+                .write_response_trailers(trailer_map)
+                .await?;
+        }
         Ok(StaticOutcome::Served {
             status: 200,
             bytes_sent: len,
@@ -1949,6 +2251,64 @@ impl StaticFileHandler {
             None => detect_mime_type(file_path, mime_types, default_type),
         };
 
+        if precompressed.is_none()
+            && !is_head
+            && let Some(ssi_cfg) = ext.ssi
+            && ssi_cfg.enabled
+            && crate::ssi::ssi_matches_content_type(content_type, &ssi_cfg.types)
+            && file_len <= crate::ssi::MAX_SSI_OUTPUT_BYTES as u64
+            && let Ok(raw_bytes) = tokio::fs::read(file_path).await
+        {
+            let doc_root_str = params
+                .cfg
+                .alias
+                .as_deref()
+                .or(params.cfg.root.as_deref())
+                .unwrap_or(".");
+            let doc_root = Path::new(doc_root_str);
+            let cur_dir = file_path.parent().unwrap_or(doc_root);
+            let raw_text = String::from_utf8_lossy(&raw_bytes);
+            let mut ssi_vars = BTreeMap::new();
+            for key in [
+                "uri",
+                "args",
+                "query_string",
+                "is_args",
+                "request_id",
+                "host",
+                "scheme",
+                "remote_addr",
+                "server_name",
+                "request_uri",
+            ] {
+                if let Some(val) = resolve_var(key) {
+                    ssi_vars.insert(key, val.into_owned());
+                }
+            }
+            let rendered = crate::ssi::process_ssi_async(
+                &raw_text,
+                doc_root,
+                cur_dir,
+                ssi_cfg.silent_errors,
+                &|k| ssi_vars.get(k).cloned(),
+            )
+            .await;
+            let sent = LocalResponseWriter::write_buffered_with_htaccess(
+                session,
+                200,
+                Some(content_type),
+                &[],
+                Bytes::from(rendered),
+                (policy, &ext.compression_ext, ext.htaccess_headers),
+                resolve_var,
+            )
+            .await?;
+            return Ok(StaticOutcome::Served {
+                status: 200,
+                bytes_sent: sent,
+            });
+        }
+
         // Conditional `If-None-Match` / `If-Modified-Since` (`304 Not Modified`)
         if evaluate_not_modified(
             &session.req_header().headers,
@@ -2091,13 +2451,18 @@ impl StaticFileHandler {
         }
 
         let known_usize = usize::try_from(send_len).ok();
-        let mut compressor = LocalResponseWriter::begin_streaming_with_ext(
+        let stream_trailers = if is_head {
+            Vec::new()
+        } else {
+            policy.applicable_trailers(status, resolve_var)
+        };
+        let emit_h2_trailers = session.is_http2() && !stream_trailers.is_empty() && !is_head;
+        let mut compressor = LocalResponseWriter::begin_streaming_with_htaccess(
             session,
             resp,
             known_usize,
             is_head,
-            policy,
-            &ext.compression_ext,
+            (policy, &ext.compression_ext, ext.htaccess_headers),
             resolve_var,
         )
         .await?;
@@ -2108,9 +2473,19 @@ impl StaticFileHandler {
                     session,
                     &mut compressor,
                     Bytes::new(),
-                    true,
+                    !emit_h2_trailers,
                 )
                 .await?;
+                if emit_h2_trailers {
+                    let mut trailer_map = HeaderMap::with_capacity(stream_trailers.len());
+                    for (k, v) in stream_trailers {
+                        trailer_map.append(k, v);
+                    }
+                    session
+                        .as_downstream_mut()
+                        .write_response_trailers(trailer_map)
+                        .await?;
+                }
             }
             return Ok(StaticOutcome::Served {
                 status,
@@ -2132,9 +2507,16 @@ impl StaticFileHandler {
 
         let mut remaining = send_len;
         let mut total_sent = 0_usize;
+        let rate_start = Instant::now();
+        let stream_chunk_cap = if policy.limit_rate > 0 {
+            usize::try_from(policy.limit_rate.clamp(4096, 32 * 1024)).unwrap_or(16 * 1024)
+        } else {
+            64 * 1024
+        };
 
         while remaining > 0 {
-            let to_read = usize::try_from(remaining.min(64 * 1024)).unwrap_or(64 * 1024);
+            let to_read =
+                usize::try_from(remaining.min(stream_chunk_cap as u64)).unwrap_or(stream_chunk_cap);
             let mut chunk = vec![0_u8; to_read];
             let n = file
                 .read(&mut chunk)
@@ -2145,7 +2527,7 @@ impl StaticFileHandler {
             }
             chunk.truncate(n);
             remaining = remaining.saturating_sub(n as u64);
-            let eos = remaining == 0;
+            let eos = remaining == 0 && !emit_h2_trailers;
             total_sent += LocalResponseWriter::write_stream_chunk(
                 session,
                 &mut compressor,
@@ -2153,16 +2535,34 @@ impl StaticFileHandler {
                 eos,
             )
             .await?;
+            if let Some(delay) = compute_rate_limit_delay(
+                total_sent as u64,
+                policy.limit_rate,
+                policy.limit_rate_after,
+                rate_start.elapsed(),
+            ) {
+                tokio::time::sleep(delay).await;
+            }
         }
 
-        if remaining > 0 {
+        if remaining > 0 || emit_h2_trailers {
             total_sent += LocalResponseWriter::write_stream_chunk(
                 session,
                 &mut compressor,
                 Bytes::new(),
-                true,
+                !emit_h2_trailers,
             )
             .await?;
+            if emit_h2_trailers {
+                let mut trailer_map = HeaderMap::with_capacity(stream_trailers.len());
+                for (k, v) in stream_trailers {
+                    trailer_map.append(k, v);
+                }
+                session
+                    .as_downstream_mut()
+                    .write_response_trailers(trailer_map)
+                    .await?;
+            }
         }
 
         Ok(StaticOutcome::Served {
@@ -2349,13 +2749,13 @@ impl StaticFileHandler {
         };
 
         let (ct, body) = render_autoindex_listing(normalized_uri, &entries, opts, tz_offset);
-        let sent = LocalResponseWriter::write_buffered_with_ext(
+        let sent = LocalResponseWriter::write_buffered_with_htaccess(
             session,
             200,
             Some(ct),
             &[],
             Bytes::from(body),
-            (policy, comp_ext),
+            (policy, comp_ext, ext.htaccess_headers),
             resolve_var,
         )
         .await?;
