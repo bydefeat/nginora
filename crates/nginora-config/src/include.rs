@@ -450,12 +450,13 @@ impl<'a> IncludeResolver<'a> {
             return p.to_path_buf();
         }
         let primary = current_dir.join(p);
-        if !contains_glob_meta(raw_pattern) && !primary.exists() {
-            if let Some(prefix) = self.prefix_dir {
-                let fallback = prefix.join(p);
-                if fallback.exists() {
-                    return fallback;
-                }
+        if !contains_glob_meta(raw_pattern)
+            && !primary.exists()
+            && let Some(prefix) = self.prefix_dir
+        {
+            let fallback = prefix.join(p);
+            if fallback.exists() {
+                return fallback;
             }
         }
         primary
