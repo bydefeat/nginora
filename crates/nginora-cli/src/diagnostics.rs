@@ -269,11 +269,11 @@ pub fn collect_audit_diagnostics(output: &CompileOutput) -> Vec<Diagnostic> {
             if matches!(
                 loc.modifier,
                 LocationModifier::RegexCaseSensitive | LocationModifier::RegexCaseInsensitive
-            ) {
-                if let Some(lit_prefix) = literal_regex_prefix(&loc.pattern) {
-                    for pref in &preferential_prefixes {
-                        if lit_prefix.starts_with(pref) {
-                            push_unique(
+            ) && let Some(lit_prefix) = literal_regex_prefix(&loc.pattern)
+            {
+                for pref in &preferential_prefixes {
+                    if lit_prefix.starts_with(pref) {
+                        push_unique(
                                 &mut all,
                                 &mut seen,
                                 Diagnostic::warning(
@@ -286,7 +286,6 @@ pub fn collect_audit_diagnostics(output: &CompileOutput) -> Vec<Diagnostic> {
                                     Some("remove '^~' on the prefix location or move logic into a nested location".to_owned()),
                                 ),
                             );
-                        }
                     }
                 }
             }
