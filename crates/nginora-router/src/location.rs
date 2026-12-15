@@ -372,35 +372,34 @@ impl LocationRouter {
         }
 
         // Step 3.5: Optional Nginora parameterized API Gateway route (`~matchit`).
-        if let Some(ref router) = scope.matchit_router {
-            if let Ok(matched) = router.at(uri) {
-                let id = *matched.value;
-                let has_params = matched.params.iter().next().is_some();
-                let candidate = FastLocationMatch {
-                    location_id: id,
-                    tier: LocationMatchTier::Matchit,
-                    needs_param_extraction: has_params,
-                };
-                return Some(ScopeResolutionFast::Final(
-                    self.descend_nested_fast(scope, candidate, uri),
-                ));
-            }
+        if let Some(ref router) = scope.matchit_router
+            && let Ok(matched) = router.at(uri)
+        {
+            let id = *matched.value;
+            let has_params = matched.params.iter().next().is_some();
+            let candidate = FastLocationMatch {
+                location_id: id,
+                tier: LocationMatchTier::Matchit,
+                needs_param_extraction: has_params,
+            };
+            return Some(ScopeResolutionFast::Final(
+                self.descend_nested_fast(scope, candidate, uri),
+            ));
         }
 
         // Step 4: Declaration-ordered regular expressions (`~` and `~*`).
-        if let Some(ref set) = scope.regex_set {
-            if let Some(idx) = set.matches(uri).iter().next() {
-                if let Some(compiled) = scope.regex_locations.get(idx) {
-                    let candidate = FastLocationMatch {
-                        location_id: compiled.location_id,
-                        tier: LocationMatchTier::Regex,
-                        needs_param_extraction: compiled.has_captures,
-                    };
-                    return Some(ScopeResolutionFast::Final(
-                        self.descend_nested_fast(scope, candidate, uri),
-                    ));
-                }
-            }
+        if let Some(ref set) = scope.regex_set
+            && let Some(idx) = set.matches(uri).iter().next()
+            && let Some(compiled) = scope.regex_locations.get(idx)
+        {
+            let candidate = FastLocationMatch {
+                location_id: compiled.location_id,
+                tier: LocationMatchTier::Regex,
+                needs_param_extraction: compiled.has_captures,
+            };
+            return Some(ScopeResolutionFast::Final(
+                self.descend_nested_fast(scope, candidate, uri),
+            ));
         }
 
         // Step 5: Fallback to deepest matched standard prefix.
@@ -413,12 +412,12 @@ impl LocationRouter {
         parent_match: FastLocationMatch,
         uri: &str,
     ) -> FastLocationMatch {
-        if let Some(child_scope) = scope.nested.get(&parent_match.location_id) {
-            if let Some(res) = self.resolve_scope_fast(child_scope, uri) {
-                return match res {
-                    ScopeResolutionFast::Final(m) | ScopeResolutionFast::PrefixFallback(m) => m,
-                };
-            }
+        if let Some(child_scope) = scope.nested.get(&parent_match.location_id)
+            && let Some(res) = self.resolve_scope_fast(child_scope, uri)
+        {
+            return match res {
+                ScopeResolutionFast::Final(m) | ScopeResolutionFast::PrefixFallback(m) => m,
+            };
         }
         parent_match
     }
@@ -467,63 +466,62 @@ impl LocationRouter {
         }
 
         // Step 3.5: Parameterized `~matchit` route.
-        if let Some(ref router) = scope.matchit_router {
-            if let Ok(matched) = router.at(uri) {
-                let id = *matched.value;
-                let meta = self.meta(id)?;
-                let mut route_params = SmallVec::new();
-                for (k, v) in matched.params.iter() {
-                    route_params.push((k.into(), v.into()));
-                }
-                let candidate = LocationMatch {
-                    location_id: id,
-                    tier: LocationMatchTier::Matchit,
-                    modifier: meta.modifier,
-                    pattern: meta.pattern.clone(),
-                    captures: SmallVec::new(),
-                    named_captures: SmallVec::new(),
-                    route_params,
-                };
-                return Some(ScopeResolutionFull::Final(
-                    self.descend_nested_full(scope, candidate, uri),
-                ));
+        if let Some(ref router) = scope.matchit_router
+            && let Ok(matched) = router.at(uri)
+        {
+            let id = *matched.value;
+            let meta = self.meta(id)?;
+            let mut route_params = SmallVec::new();
+            for (k, v) in matched.params.iter() {
+                route_params.push((k.into(), v.into()));
             }
+            let candidate = LocationMatch {
+                location_id: id,
+                tier: LocationMatchTier::Matchit,
+                modifier: meta.modifier,
+                pattern: meta.pattern.clone(),
+                captures: SmallVec::new(),
+                named_captures: SmallVec::new(),
+                route_params,
+            };
+            return Some(ScopeResolutionFull::Final(
+                self.descend_nested_full(scope, candidate, uri),
+            ));
         }
 
         // Step 4: Declaration-ordered regular expressions (`~` / `~*`).
-        if let Some(ref set) = scope.regex_set {
-            if let Some(idx) = set.matches(uri).iter().next() {
-                if let Some(compiled) = scope.regex_locations.get(idx) {
-                    let meta = self.meta(compiled.location_id)?;
-                    let mut captures = SmallVec::new();
-                    let mut named_captures = SmallVec::new();
-                    if compiled.has_captures {
-                        if let Some(caps) = compiled.regex.captures(uri) {
-                            for group in 1..caps.len() {
-                                let val = caps.get(group).map_or("", |m| m.as_str());
-                                captures.push(val.into());
-                            }
-                            for (group_idx, name) in &compiled.named_groups {
-                                if let Some(m) = caps.get(*group_idx) {
-                                    named_captures.push((name.clone(), m.as_str().into()));
-                                }
-                            }
-                        }
+        if let Some(ref set) = scope.regex_set
+            && let Some(idx) = set.matches(uri).iter().next()
+            && let Some(compiled) = scope.regex_locations.get(idx)
+        {
+            let meta = self.meta(compiled.location_id)?;
+            let mut captures = SmallVec::new();
+            let mut named_captures = SmallVec::new();
+            if compiled.has_captures
+                && let Some(caps) = compiled.regex.captures(uri)
+            {
+                for group in 1..caps.len() {
+                    let val = caps.get(group).map_or("", |m| m.as_str());
+                    captures.push(val.into());
+                }
+                for (group_idx, name) in &compiled.named_groups {
+                    if let Some(m) = caps.get(*group_idx) {
+                        named_captures.push((name.clone(), m.as_str().into()));
                     }
-                    let candidate = LocationMatch {
-                        location_id: compiled.location_id,
-                        tier: LocationMatchTier::Regex,
-                        modifier: meta.modifier,
-                        pattern: meta.pattern.clone(),
-                        captures,
-                        named_captures,
-                        route_params: SmallVec::new(),
-                    };
-                    return Some(ScopeResolutionFull::Final(
-                        self.descend_nested_full(scope, candidate, uri),
-                    ));
                 }
             }
+            let candidate = LocationMatch {
+                location_id: compiled.location_id,
+                tier: LocationMatchTier::Regex,
+                modifier: meta.modifier,
+                pattern: meta.pattern.clone(),
+                captures,
+                named_captures,
+                route_params: SmallVec::new(),
+            };
+            return Some(ScopeResolutionFull::Final(
+                self.descend_nested_full(scope, candidate, uri),
+            ));
         }
 
         // Step 5: Prefix fallback.
@@ -536,12 +534,12 @@ impl LocationRouter {
         parent_match: LocationMatch,
         uri: &str,
     ) -> LocationMatch {
-        if let Some(child_scope) = scope.nested.get(&parent_match.location_id) {
-            if let Some(res) = self.resolve_scope_full(child_scope, uri) {
-                return match res {
-                    ScopeResolutionFull::Final(m) | ScopeResolutionFull::PrefixFallback(m) => m,
-                };
-            }
+        if let Some(child_scope) = scope.nested.get(&parent_match.location_id)
+            && let Some(res) = self.resolve_scope_full(child_scope, uri)
+        {
+            return match res {
+                ScopeResolutionFull::Final(m) | ScopeResolutionFull::PrefixFallback(m) => m,
+            };
         }
         parent_match
     }
