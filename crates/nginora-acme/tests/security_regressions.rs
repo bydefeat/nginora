@@ -329,7 +329,7 @@ async fn sec_064_account_json_preserved_on_ca_failure_and_renew_allowlist_cooldo
     .with_http01_map(http01)
     .with_alpn01_map(alpn01)
     .with_order_client(Arc::clone(&mock_ca) as Arc<dyn nginora_acme::AcmeOrderClient>)
-    .with_manual_renew_cooldown(Duration::from_millis(500))
+    .with_manual_renew_cooldown(Duration::from_secs(3))
     .build();
 
     // Unconfigured domain is rejected before hitting CA.
@@ -341,6 +341,7 @@ async fn sec_064_account_json_preserved_on_ca_failure_and_renew_allowlist_cooldo
     assert_eq!(mock_ca.issued_count(), 0);
 
     // First manual renewal succeeds; immediate second call hits cooldown; after cooldown expires, succeeds.
+    let started = std::time::Instant::now();
     let _first = mgr.renew_domain_now("managed.example.com").await?;
     assert_eq!(mock_ca.issued_count(), 1);
 
@@ -351,7 +352,10 @@ async fn sec_064_account_json_preserved_on_ca_failure_and_renew_allowlist_cooldo
     ));
     assert_eq!(mock_ca.issued_count(), 1);
 
-    tokio::time::sleep(Duration::from_millis(550)).await;
+    let remaining = Duration::from_secs(3)
+        .saturating_sub(started.elapsed())
+        .saturating_add(Duration::from_millis(150));
+    tokio::time::sleep(remaining).await;
     let _second = mgr.renew_domain_now("managed.example.com").await?;
     assert_eq!(mock_ca.issued_count(), 2);
 
