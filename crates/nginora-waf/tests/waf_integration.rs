@@ -827,10 +827,10 @@ fn two_stage_waf_engine_pipeline_and_tier1_reload_zone_preservation() -> TestRes
 
     // Mutate an unrelated location pattern to simulate a Tier-1 vhost edit and recompile with `prev: Some(&engine1)`.
     loc.pattern = "/login-v2".to_owned();
-    if let Some(srv) = cfg.http.servers.first_mut() {
-        if let Some(first_loc) = srv.locations.first_mut() {
-            *first_loc = loc;
-        }
+    if let Some(srv) = cfg.http.servers.first_mut()
+        && let Some(first_loc) = srv.locations.first_mut()
+    {
+        *first_loc = loc;
     }
     let engine2 = WafEngine::compile(&cfg, &overlay, Some(&engine1))?;
     let login_pol2 = engine2.policy_for(0, Some(0));
