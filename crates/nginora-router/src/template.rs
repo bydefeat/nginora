@@ -271,12 +271,12 @@ impl VarRef {
         } else {
             raw_name.strip_prefix('$').unwrap_or(raw_name)
         };
-        if name.len() == 1 {
-            if let Some(&b) = name.as_bytes().first() {
-                if b.is_ascii_digit() && b != b'0' {
-                    return Self::Capture(b - b'0');
-                }
-            }
+        if name.len() == 1
+            && let Some(&b) = name.as_bytes().first()
+            && b.is_ascii_digit()
+            && b != b'0'
+        {
+            return Self::Capture(b - b'0');
         }
         if let Some(id) = VarId::from_name(name) {
             return Self::Builtin(id);
@@ -356,18 +356,18 @@ impl TemplateString {
 
             if b == b'$' {
                 // Braced form: `${ident}`
-                if bytes.get(i + 1) == Some(&b'{') {
-                    if let Some((var_name, end_idx)) = parse_braced_var(raw, i + 2) {
-                        if !lit.is_empty() {
-                            parts.push(TemplatePart::Literal(
-                                std::mem::take(&mut lit).into_boxed_str(),
-                            ));
-                        }
-                        parts.push(TemplatePart::Var(VarRef::parse(var_name)));
-                        has_vars = true;
-                        i = end_idx;
-                        continue;
+                if bytes.get(i + 1) == Some(&b'{')
+                    && let Some((var_name, end_idx)) = parse_braced_var(raw, i + 2)
+                {
+                    if !lit.is_empty() {
+                        parts.push(TemplatePart::Literal(
+                            std::mem::take(&mut lit).into_boxed_str(),
+                        ));
                     }
+                    parts.push(TemplatePart::Var(VarRef::parse(var_name)));
+                    has_vars = true;
+                    i = end_idx;
+                    continue;
                 }
 
                 // Single-digit capture: `$1`..`$9`
