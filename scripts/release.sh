@@ -727,6 +727,7 @@ curl -fsSL https://nginora.com/install.sh | sh -s -- --no-systemd
 
 ## Highlights in {version_tag}
 
+- **Drop-In Nginx & Apache HTTP Compatibility (`{version_tag}`)**: Full support for `satisfy any | all;`, async response bandwidth pacing (`limit_rate`, `limit_rate_after`), hotlink/referer filtering (`valid_referers`, `$invalid_referer`), pure-Rust Server Side Includes (`ssi`, `ssi_types`, `ssi_silent_errors`), opt-in `.htaccess` + `allow_override` (with unconditional `403` protection for `.ht*` files), hardened WebDAV core (`dav_methods PUT DELETE MKCOL COPY MOVE`, `create_full_put_path`, `dav_access`), and response trailers (`add_trailer` via HTTP/2 `HEADERS` frames & `Trailer:` declarations).
 - **100% `#![forbid(unsafe_code)]` Rust Workspace**: 11 acyclic crates with zero-panic hot-path lints (`unwrap_used`, `expect_used`, `panic`, `indexing_slicing` denied).
 - **Drop-In Nginx `.conf` Shell**: 5-tier `server_name`, 5-tier hybrid `location` + `matchit` parameterized routes, all 16 `proxy_pass` URI rewrite rules, and `miette` caret diagnostics (`nginora -t --strict`, `nginora audit`).
 - **Dual-Tier Zero-Downtime Reload**: Sub-millisecond lock-free `ArcSwap` Tier-1 soft reloads (`0` dropped requests across rapid reloads, flat RSS) + Pingora `SCM_RIGHTS` FD-handoff Tier-2 binary upgrades (`nginora -s upgrade`, strictly ordered via `BootstrapService` -> `ReadyAwareListeningService` for standard non-`reuseport` listeners, with inode-safe Admin UDS handoff and upgrade bind retry).
