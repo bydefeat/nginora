@@ -124,12 +124,12 @@ fn check_proxy_pass_rules(meta: &ValidationMeta, diagnostics: &mut Vec<Diagnosti
             loc.modifier,
             LocationModifier::Prefix | LocationModifier::PreferentialPrefix
         ) && !parsed.has_variables
+            && let Some(uri) = parsed.uri
         {
-            if let Some(uri) = parsed.uri {
-                let loc_trailing = loc.pattern.ends_with('/');
-                let uri_trailing = uri.ends_with('/');
-                if loc.pattern != "/" && loc_trailing && !uri_trailing {
-                    diagnostics.push(Diagnostic::warning(
+            let loc_trailing = loc.pattern.ends_with('/');
+            let uri_trailing = uri.ends_with('/');
+            if loc.pattern != "/" && loc_trailing && !uri_trailing {
+                diagnostics.push(Diagnostic::warning(
                         DiagnosticCode::W0205,
                         format!(
                             "trailing-slash mismatch between 'location {}' and 'proxy_pass {target}' will concatenate paths without '/'",
@@ -140,8 +140,8 @@ fn check_proxy_pass_rules(meta: &ValidationMeta, diagnostics: &mut Vec<Diagnosti
                             "add a trailing slash to proxy_pass ('{target}/') or remove it from location"
                         )),
                     ));
-                } else if !loc_trailing && uri_trailing && uri != "/" {
-                    diagnostics.push(Diagnostic::warning(
+            } else if !loc_trailing && uri_trailing && uri != "/" {
+                diagnostics.push(Diagnostic::warning(
                         DiagnosticCode::W0205,
                         format!(
                             "trailing-slash mismatch between 'location {}' and 'proxy_pass {target}' may produce double slashes '//'",
@@ -153,7 +153,6 @@ fn check_proxy_pass_rules(meta: &ValidationMeta, diagnostics: &mut Vec<Diagnosti
                             loc.pattern
                         )),
                     ));
-                }
             }
         }
     }
@@ -611,13 +610,13 @@ fn check_shadowed_regex_locations(meta: &ValidationMeta, diagnostics: &mut Vec<D
             }
 
             // Check if anchored literal prefix `^/foo/...` is completely shadowed by `location ^~ /foo/`
-            if !ci {
-                if let Some(anchored_lit) = extract_anchored_literal_prefix(pattern) {
-                    if let Some(shadowing) = pref_prefixes
-                        .iter()
-                        .find(|&&pref| anchored_lit.starts_with(pref))
-                    {
-                        diagnostics.push(Diagnostic::warning(
+            if !ci
+                && let Some(anchored_lit) = extract_anchored_literal_prefix(pattern)
+                && let Some(shadowing) = pref_prefixes
+                    .iter()
+                    .find(|&&pref| anchored_lit.starts_with(pref))
+            {
+                diagnostics.push(Diagnostic::warning(
                             DiagnosticCode::W0215,
                             format!(
                                 "regex location '{pattern}' is shadowed by preferential prefix 'location ^~ {shadowing}'"
@@ -628,8 +627,6 @@ fn check_shadowed_regex_locations(meta: &ValidationMeta, diagnostics: &mut Vec<D
                                     .to_owned(),
                             ),
                         ));
-                    }
-                }
             }
         }
     }
