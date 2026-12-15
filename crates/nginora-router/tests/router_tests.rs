@@ -1954,6 +1954,25 @@ fn explain_route_reports_grpc_pass_and_fastcgi_pass() -> TestResult {
     Ok(())
 }
 
+#[test]
+fn invalid_referer_var_evaluates_correctly() {
+    let tpl = TemplateString::compile("ref=$invalid_referer");
+    let tables = VarTables::default();
+
+    let ctx_valid = RequestVarContext::default();
+    let mut bag_valid = LazyVarBag::new();
+    let mut eng_valid = VarEngine::new(&tables, &ctx_valid, &mut bag_valid);
+    assert_eq!(eng_valid.render_string(&tpl), "ref=");
+
+    let ctx_invalid = RequestVarContext {
+        invalid_referer: "1",
+        ..RequestVarContext::default()
+    };
+    let mut bag_invalid = LazyVarBag::new();
+    let mut eng_invalid = VarEngine::new(&tables, &ctx_invalid, &mut bag_invalid);
+    assert_eq!(eng_invalid.render_string(&tpl), "ref=1");
+}
+
 proptest! {
     #[test]
     fn prop_fast_and_full_location_match_agree_with_nested_regexes(

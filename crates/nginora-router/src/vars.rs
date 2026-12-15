@@ -766,6 +766,8 @@ pub struct RequestVarContext<'a> {
     pub waf_action: &'a str,
     /// `$nginora_waf_score`.
     pub waf_score: &'a str,
+    /// `$invalid_referer` (`"1"` when rejected by `valid_referers`, `""` otherwise).
+    pub invalid_referer: &'a str,
     /// Request headers (lowercase name -> value) for `$http_*` and `$cookie_*`.
     pub request_headers: &'a [(String, String)],
     /// Sent response headers (lowercase name -> value) for `$sent_http_*`.
@@ -878,6 +880,12 @@ impl<'a> RequestVarContext<'a> {
     #[must_use]
     pub const fn get_ssl_preread_server_name(&self) -> &'a str {
         self.ssl_preread_server_name
+    }
+
+    /// Returns `$invalid_referer` (`"1"` or `""`).
+    #[must_use]
+    pub const fn get_invalid_referer(&self) -> &'a str {
+        self.invalid_referer
     }
 
     fn write_headers_bounded(
@@ -1361,6 +1369,7 @@ impl<'a> VarEngine<'a> {
             VarId::FastcgiPathInfo => state.push_bytes(out, self.ctx.fastcgi_path_info.as_bytes()),
             VarId::NginoraWafAction => state.push_bytes(out, self.ctx.waf_action.as_bytes()),
             VarId::NginoraWafScore => state.push_bytes(out, self.ctx.waf_score.as_bytes()),
+            VarId::InvalidReferer => state.push_bytes(out, self.ctx.invalid_referer.as_bytes()),
         }
     }
 

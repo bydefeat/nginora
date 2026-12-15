@@ -143,6 +143,8 @@ pub enum VarId {
     NginoraWafAction,
     /// `$nginora_waf_score`
     NginoraWafScore,
+    /// `$invalid_referer` (`"1"` if referer rejected by `valid_referers`, `""` otherwise)
+    InvalidReferer,
 }
 
 impl VarId {
@@ -213,6 +215,7 @@ impl VarId {
             "fastcgi_path_info" => Some(Self::FastcgiPathInfo),
             "nginora_waf_action" => Some(Self::NginoraWafAction),
             "nginora_waf_score" => Some(Self::NginoraWafScore),
+            "invalid_referer" => Some(Self::InvalidReferer),
             _ => None,
         }
     }
