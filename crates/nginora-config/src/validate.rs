@@ -13,10 +13,11 @@ use crate::units::{
     validate_upstream_peer_addr,
 };
 use crate::{
-    AccessRule, AcmeChallenge, AuthHmacConfig, AuthJwtConfig, ClusterConfig, CompressionExtConfig,
-    Diagnostic, DiagnosticCode, IfBlockConfig, IfCondition, LocationConfig, LocationModifier,
-    NginoraConfig, ProxyCookieFlagRule, ProxyCookieRewriteRule, ProxyRedirectRule, RewriteRule,
-    StreamConfig, UpstreamConfig, WafConfig, WafLocationConfig, WasmFilterConfig, WorkerProcesses,
+    AccessRule, AcmeChallenge, AddTrailerDirective, AuthHmacConfig, AuthJwtConfig, ClusterConfig,
+    CompressionExtConfig, DavConfig, Diagnostic, DiagnosticCode, IfBlockConfig, IfCondition,
+    LocationConfig, LocationModifier, NginoraConfig, ProxyCookieFlagRule, ProxyCookieRewriteRule,
+    ProxyRedirectRule, RewriteRule, StreamConfig, UpstreamConfig, ValidReferersConfig, WafConfig,
+    WafLocationConfig, WasmFilterConfig, WorkerProcesses,
 };
 
 /// Runs all cross-cutting semantic validations and lint checks over a lowered [`NginoraConfig`].
@@ -975,6 +976,12 @@ pub(crate) fn validate_ir_full(config: &NginoraConfig) -> Vec<Diagnostic> {
     }
 
     validate_upstream_map(&http.upstreams, &mut diagnostics);
+    validate_compat_features_ir(
+        http.valid_referers.as_ref(),
+        &http.dav,
+        &http.add_trailers,
+        &mut diagnostics,
+    );
 
     if let Some(stream) = &config.stream {
         validate_stream_ir(stream, &mut diagnostics);
@@ -1121,6 +1128,12 @@ pub(crate) fn validate_ir_full(config: &NginoraConfig) -> Vec<Diagnostic> {
             srv.auth_jwt.as_ref(),
             srv.auth_hmac.as_ref(),
             &srv.wasm_filters,
+            &mut diagnostics,
+        );
+        validate_compat_features_ir(
+            srv.valid_referers.as_ref(),
+            &srv.dav,
+            &srv.add_trailers,
             &mut diagnostics,
         );
 
@@ -1385,6 +1398,12 @@ fn validate_single_location_ir(
         loc.auth_jwt.as_ref(),
         loc.auth_hmac.as_ref(),
         &loc.wasm_filters,
+        diagnostics,
+    );
+    validate_compat_features_ir(
+        loc.valid_referers.as_ref(),
+        &loc.dav,
+        &loc.add_trailers,
         diagnostics,
     );
 }
@@ -1802,5 +1821,72 @@ fn validate_cluster_ir(cluster: &ClusterConfig, diagnostics: &mut Vec<Diagnostic
             None,
             None,
         ));
+    }
+}
+
+pub(crate) fn validate_trailer_field_name(name: &str) -> Result<(), String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty()
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return Err(format!("invalid add_trailer header name '{name}'"));
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "host"
+            | "content-length"
+            | "transfer-encoding"
+            | "trailer"
+            | "connection"
+            | "keep-alive"
+            | "upgrade"
+            | "te"
+            | "authorization"
+            | "www-authenticate"
+            | "content-encoding"
+            | "content-type"
+            | "content-range"
+    ) {
+        return Err(format!(
+            "add_trailer cannot set HTTP framing/control field '{trimmed}' (RFC 9110 §6.5.1)"
+        ));
+    }
+    Ok(())
+}
+
+fn validate_compat_features_ir(
+    valid_referers: Option<&ValidReferersConfig>,
+    dav: &DavConfig,
+    add_trailers: &[AddTrailerDirective],
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    if let Some(vr) = valid_referers {
+        for r in &vr.regexes {
+            validate_regex_ir(
+                &r.pattern,
+                r.case_insensitive,
+                "valid_referers",
+                diagnostics,
+            );
+        }
+    }
+    if dav.access_mode > 0o777 {
+        diagnostics.push(Diagnostic::error(
+            DiagnosticCode::E0103,
+            format!(
+                "invalid dav_access mode '{:#o}': expected <= 0o777",
+                dav.access_mode
+            ),
+            None,
+            None,
+        ));
+    }
+    for tr in add_trailers {
+        if let Err(msg) = validate_trailer_field_name(&tr.name) {
+            diagnostics.push(Diagnostic::error(DiagnosticCode::E0103, msg, None, None));
+        }
     }
 }
