@@ -1,5 +1,5 @@
 Name:           nginora
-Version:        1.1.2
+Version:        0.1.2
 Release:        1%{?dist}
 Summary:        High-performance Pingora reverse proxy, API gateway, and WAF
 
@@ -106,7 +106,7 @@ fi
 %dir %attr(0750,nginora,adm) %{_localstatedir}/log/nginora
 
 %changelog
-* Tue Dec 15 2026 Nginora Maintainers <maintainers@nginora.io> - 1.1.2-1
+* Tue Dec 15 2026 Nginora Maintainers <maintainers@nginora.io> - 0.1.2-1
 - Add classic Nginx/Apache HTTP compatibility directives: satisfy (any/all), limit_rate & limit_rate_after, valid_referers & $invalid_referer, ssi/ssi_types/ssi_silent_errors, opt-in .htaccess parsing with .ht* 403 hardening, WebDAV core (dav_methods/create_full_put_path/dav_access), and add_trailer
 - Bump workspace MSRV to Rust 1.88 (Edition 2024)
 
