@@ -290,27 +290,26 @@ async fn serve_http1_conn(
         counters.requests_in.fetch_add(1, Ordering::Relaxed);
 
         // Check for RFC 6455 WebSocket upgrade handshake (`Upgrade: websocket`)
-        if spec.mode == UpstreamMode::WsEcho
+        if (spec.mode == UpstreamMode::WsEcho
             || headers
                 .get("upgrade")
-                .is_some_and(|u| u.eq_ignore_ascii_case("websocket"))
+                .is_some_and(|u| u.eq_ignore_ascii_case("websocket")))
+            && let Some(ws_key) = headers.get("sec-websocket-key")
         {
-            if let Some(ws_key) = headers.get("sec-websocket-key") {
-                let accept_val =
-                    tokio_tungstenite::tungstenite::handshake::derive_accept_key(ws_key.as_bytes());
-                let resp = format!(
-                    "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept_val}\r\n\r\n"
-                );
-                stream.write_all(resp.as_bytes()).await?;
-                stream.flush().await?;
-                return run_raw_ws_frame_echo(&mut stream).await;
-            }
+            let accept_val =
+                tokio_tungstenite::tungstenite::handshake::derive_accept_key(ws_key.as_bytes());
+            let resp = format!(
+                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept_val}\r\n\r\n"
+            );
+            stream.write_all(resp.as_bytes()).await?;
+            stream.flush().await?;
+            return run_raw_ws_frame_echo(&mut stream).await;
         }
 
-        if let Some(delay) = spec.delay_ms {
-            if delay > 0 {
-                tokio::time::sleep(Duration::from_millis(delay)).await;
-            }
+        if let Some(delay) = spec.delay_ms
+            && delay > 0
+        {
+            tokio::time::sleep(Duration::from_millis(delay)).await;
         }
 
         let payload = EchoPayload {
@@ -531,10 +530,10 @@ async fn serve_fastcgi_conn(
                 } else {
                     // End of FCGI_STDIN -> execute mock responder!
                     counters.requests_in.fetch_add(1, Ordering::Relaxed);
-                    if let Some(delay) = spec.delay_ms {
-                        if delay > 0 {
-                            tokio::time::sleep(Duration::from_millis(delay)).await;
-                        }
+                    if let Some(delay) = spec.delay_ms
+                        && delay > 0
+                    {
+                        tokio::time::sleep(Duration::from_millis(delay)).await;
                     }
 
                     let params = decode_fcgi_params(&params_buf);
