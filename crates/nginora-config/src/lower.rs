@@ -759,24 +759,24 @@ impl<'a> LoweringEngine<'a> {
                 self.config.main.group = stmt.args.get(1).map(|g| g.as_str().to_owned());
             }
             "pid" => {
-                if self.require_simple(stmt, 1, Some(1)) {
-                    if let Some(arg) = stmt.args.first() {
-                        self.config.main.pid = arg.as_str().to_owned();
-                    }
+                if self.require_simple(stmt, 1, Some(1))
+                    && let Some(arg) = stmt.args.first()
+                {
+                    self.config.main.pid = arg.as_str().to_owned();
                 }
             }
             "daemon" => {
-                if self.require_simple(stmt, 1, Some(1)) {
-                    if let Some(arg) = stmt.args.first() {
-                        match parse_on_off(arg.as_str()) {
-                            Ok(v) => self.config.main.daemon = v,
-                            Err(msg) => self.diagnostics.push(Diagnostic::error(
-                                DiagnosticCode::E0103,
-                                msg,
-                                Some(arg.span),
-                                None,
-                            )),
-                        }
+                if self.require_simple(stmt, 1, Some(1))
+                    && let Some(arg) = stmt.args.first()
+                {
+                    match parse_on_off(arg.as_str()) {
+                        Ok(v) => self.config.main.daemon = v,
+                        Err(msg) => self.diagnostics.push(Diagnostic::error(
+                            DiagnosticCode::E0103,
+                            msg,
+                            Some(arg.span),
+                            None,
+                        )),
                     }
                 }
             }
@@ -786,49 +786,48 @@ impl<'a> LoweringEngine<'a> {
                 }
             }
             "upgrade_sock" => {
-                if self.require_simple(stmt, 1, Some(1)) {
-                    if let Some(arg) = stmt.args.first() {
-                        self.config.main.upgrade_sock = arg.as_str().to_owned();
-                    }
+                if self.require_simple(stmt, 1, Some(1))
+                    && let Some(arg) = stmt.args.first()
+                {
+                    self.config.main.upgrade_sock = arg.as_str().to_owned();
                 }
             }
             "grace_period_seconds" => {
-                if self.require_simple(stmt, 1, Some(1)) {
-                    if let Some(arg) = stmt.args.first() {
-                        if let Some(secs) = self.parse_seconds_or_duration(arg) {
-                            self.config.main.grace_period_seconds = secs;
-                        }
-                    }
+                if self.require_simple(stmt, 1, Some(1))
+                    && let Some(arg) = stmt.args.first()
+                    && let Some(secs) = self.parse_seconds_or_duration(arg)
+                {
+                    self.config.main.grace_period_seconds = secs;
                 }
             }
             "graceful_shutdown_timeout_seconds" => {
-                if self.require_simple(stmt, 1, Some(1)) {
-                    if let Some(arg) = stmt.args.first() {
-                        if let Some(secs) = self.parse_seconds_or_duration(arg) {
-                            self.config.main.graceful_shutdown_timeout_seconds = secs;
-                        }
-                    }
+                if self.require_simple(stmt, 1, Some(1))
+                    && let Some(arg) = stmt.args.first()
+                    && let Some(secs) = self.parse_seconds_or_duration(arg)
+                {
+                    self.config.main.graceful_shutdown_timeout_seconds = secs;
                 }
             }
             "auto_upgrade_on_listener_change" => {
-                if self.require_simple(stmt, 1, Some(1)) {
-                    if let Some(arg) = stmt.args.first() {
-                        match parse_on_off(arg.as_str()) {
-                            Ok(v) => self.config.main.auto_upgrade_on_listener_change = v,
-                            Err(msg) => self.diagnostics.push(Diagnostic::error(
-                                DiagnosticCode::E0103,
-                                msg,
-                                Some(arg.span),
-                                None,
-                            )),
-                        }
+                if self.require_simple(stmt, 1, Some(1))
+                    && let Some(arg) = stmt.args.first()
+                {
+                    match parse_on_off(arg.as_str()) {
+                        Ok(v) => self.config.main.auto_upgrade_on_listener_change = v,
+                        Err(msg) => self.diagnostics.push(Diagnostic::error(
+                            DiagnosticCode::E0103,
+                            msg,
+                            Some(arg.span),
+                            None,
+                        )),
                     }
                 }
             }
             "shutdown_on_sigterm" => {
-                if self.require_simple(stmt, 1, Some(1)) {
-                    if let Some(arg) = stmt.args.first() {
-                        match arg.as_str() {
+                if self.require_simple(stmt, 1, Some(1))
+                    && let Some(arg) = stmt.args.first()
+                {
+                    match arg.as_str() {
                             "fast" => {
                                 self.config.main.shutdown_on_sigterm = ShutdownSignalMode::Fast;
                             }
@@ -844,7 +843,6 @@ impl<'a> LoweringEngine<'a> {
                                 None,
                             )),
                         }
-                    }
                 }
             }
             "worker_rlimit_nofile"
@@ -976,20 +974,20 @@ impl<'a> LoweringEngine<'a> {
             }
             match stmt.name() {
                 "worker_connections" => {
-                    if self.require_simple(stmt, 1, Some(1)) {
-                        if let Some(arg) = stmt.args.first() {
-                            match arg.as_str().parse::<usize>() {
-                                Ok(n) if n >= 1 => cfg.worker_connections = n,
-                                _ => self.diagnostics.push(Diagnostic::error(
-                                    DiagnosticCode::E0103,
-                                    format!(
-                                        "invalid worker_connections '{}': expected positive integer",
-                                        arg.as_str()
-                                    ),
-                                    Some(arg.span),
-                                    None,
-                                )),
-                            }
+                    if self.require_simple(stmt, 1, Some(1))
+                        && let Some(arg) = stmt.args.first()
+                    {
+                        match arg.as_str().parse::<usize>() {
+                            Ok(n) if n >= 1 => cfg.worker_connections = n,
+                            _ => self.diagnostics.push(Diagnostic::error(
+                                DiagnosticCode::E0103,
+                                format!(
+                                    "invalid worker_connections '{}': expected positive integer",
+                                    arg.as_str()
+                                ),
+                                Some(arg.span),
+                                None,
+                            )),
                         }
                     }
                 }
@@ -1086,17 +1084,17 @@ impl<'a> LoweringEngine<'a> {
                     }
                 }
                 "ssl_verify_client" => {
-                    if self.require_simple(stmt, 1, Some(1)) {
-                        if let Some(arg) = stmt.args.first() {
-                            match parse_on_off(arg.as_str()) {
-                                Ok(v) => cfg.ssl_verify_client = v,
-                                Err(msg) => self.diagnostics.push(Diagnostic::error(
-                                    DiagnosticCode::E0103,
-                                    msg,
-                                    Some(arg.span),
-                                    None,
-                                )),
-                            }
+                    if self.require_simple(stmt, 1, Some(1))
+                        && let Some(arg) = stmt.args.first()
+                    {
+                        match parse_on_off(arg.as_str()) {
+                            Ok(v) => cfg.ssl_verify_client = v,
+                            Err(msg) => self.diagnostics.push(Diagnostic::error(
+                                DiagnosticCode::E0103,
+                                msg,
+                                Some(arg.span),
+                                None,
+                            )),
                         }
                     }
                 }
@@ -1122,17 +1120,17 @@ impl<'a> LoweringEngine<'a> {
                     }
                 }
                 "allow_api_config_push" => {
-                    if self.require_simple(stmt, 1, Some(1)) {
-                        if let Some(arg) = stmt.args.first() {
-                            match parse_on_off(arg.as_str()) {
-                                Ok(v) => cfg.allow_api_config_push = v,
-                                Err(msg) => self.diagnostics.push(Diagnostic::error(
-                                    DiagnosticCode::E0103,
-                                    msg,
-                                    Some(arg.span),
-                                    None,
-                                )),
-                            }
+                    if self.require_simple(stmt, 1, Some(1))
+                        && let Some(arg) = stmt.args.first()
+                    {
+                        match parse_on_off(arg.as_str()) {
+                            Ok(v) => cfg.allow_api_config_push = v,
+                            Err(msg) => self.diagnostics.push(Diagnostic::error(
+                                DiagnosticCode::E0103,
+                                msg,
+                                Some(arg.span),
+                                None,
+                            )),
                         }
                     }
                 }
@@ -1147,20 +1145,20 @@ impl<'a> LoweringEngine<'a> {
                     }
                 }
                 "rollback_history_size" => {
-                    if self.require_simple(stmt, 1, Some(1)) {
-                        if let Some(arg) = stmt.args.first() {
-                            match arg.as_str().parse::<usize>() {
-                                Ok(n) if n >= 1 => cfg.rollback_history_size = n,
-                                _ => self.diagnostics.push(Diagnostic::error(
-                                    DiagnosticCode::E0103,
-                                    format!(
-                                        "invalid rollback_history_size '{}': expected positive integer",
-                                        arg.as_str()
-                                    ),
-                                    Some(arg.span),
-                                    None,
-                                )),
-                            }
+                    if self.require_simple(stmt, 1, Some(1))
+                        && let Some(arg) = stmt.args.first()
+                    {
+                        match arg.as_str().parse::<usize>() {
+                            Ok(n) if n >= 1 => cfg.rollback_history_size = n,
+                            _ => self.diagnostics.push(Diagnostic::error(
+                                DiagnosticCode::E0103,
+                                format!(
+                                    "invalid rollback_history_size '{}': expected positive integer",
+                                    arg.as_str()
+                                ),
+                                Some(arg.span),
+                                None,
+                            )),
                         }
                     }
                 }
@@ -1180,43 +1178,44 @@ impl<'a> LoweringEngine<'a> {
             }
             match stmt.name() {
                 "email" => {
-                    if self.require_simple(stmt, 1, Some(1)) {
-                        if let Some(arg) = stmt.args.first() {
-                            cfg.email = arg.as_str().to_owned();
-                        }
+                    if self.require_simple(stmt, 1, Some(1))
+                        && let Some(arg) = stmt.args.first()
+                    {
+                        cfg.email = arg.as_str().to_owned();
                     }
                 }
                 "directory" => {
-                    if self.require_simple(stmt, 1, Some(1)) {
-                        if let Some(arg) = stmt.args.first() {
-                            let url = arg.as_str();
-                            if !url.starts_with("https://") && !url.starts_with("http://") {
-                                self.diagnostics.push(Diagnostic::error(
-                                    DiagnosticCode::E0103,
-                                    format!("invalid ACME directory URL '{url}'"),
-                                    Some(arg.span),
-                                    Some(
-                                        "use an https:// (or local Pebble http://) directory URL"
-                                            .to_owned(),
-                                    ),
-                                ));
-                            } else {
-                                cfg.directory = url.to_owned();
-                            }
+                    if self.require_simple(stmt, 1, Some(1))
+                        && let Some(arg) = stmt.args.first()
+                    {
+                        let url = arg.as_str();
+                        if !url.starts_with("https://") && !url.starts_with("http://") {
+                            self.diagnostics.push(Diagnostic::error(
+                                DiagnosticCode::E0103,
+                                format!("invalid ACME directory URL '{url}'"),
+                                Some(arg.span),
+                                Some(
+                                    "use an https:// (or local Pebble http://) directory URL"
+                                        .to_owned(),
+                                ),
+                            ));
+                        } else {
+                            cfg.directory = url.to_owned();
                         }
                     }
                 }
                 "storage" => {
-                    if self.require_simple(stmt, 1, Some(1)) {
-                        if let Some(arg) = stmt.args.first() {
-                            cfg.storage = arg.as_str().to_owned();
-                        }
+                    if self.require_simple(stmt, 1, Some(1))
+                        && let Some(arg) = stmt.args.first()
+                    {
+                        cfg.storage = arg.as_str().to_owned();
                     }
                 }
                 "challenge" => {
-                    if self.require_simple(stmt, 1, Some(2)) {
-                        if let Some(arg) = stmt.args.first() {
-                            match arg.as_str() {
+                    if self.require_simple(stmt, 1, Some(2))
+                        && let Some(arg) = stmt.args.first()
+                    {
+                        match arg.as_str() {
                                 "http-01" => cfg.challenge = AcmeChallenge::Http01,
                                 "tls-alpn-01" => cfg.challenge = AcmeChallenge::TlsAlpn01,
                                 "dns-01" => {
@@ -1244,7 +1243,6 @@ impl<'a> LoweringEngine<'a> {
                                     None,
                                 )),
                             }
-                        }
                     }
                 }
                 "dns_provider" => {
@@ -1272,28 +1270,29 @@ impl<'a> LoweringEngine<'a> {
                     }
                 }
                 "renew_before" => {
-                    if self.require_simple(stmt, 1, Some(1)) {
-                        if let Some(arg) = stmt.args.first() {
-                            match DurationSpec::parse(arg.as_str()) {
-                                Ok(d) => cfg.renew_before = d,
-                                Err(msg) => self.diagnostics.push(Diagnostic::error(
-                                    DiagnosticCode::E0103,
-                                    msg,
-                                    Some(arg.span),
-                                    None,
-                                )),
-                            }
+                    if self.require_simple(stmt, 1, Some(1))
+                        && let Some(arg) = stmt.args.first()
+                    {
+                        match DurationSpec::parse(arg.as_str()) {
+                            Ok(d) => cfg.renew_before = d,
+                            Err(msg) => self.diagnostics.push(Diagnostic::error(
+                                DiagnosticCode::E0103,
+                                msg,
+                                Some(arg.span),
+                                None,
+                            )),
                         }
                     }
                 }
                 "key_type" => {
-                    if self.require_simple(stmt, 1, Some(1)) {
-                        if let Some(arg) = stmt.args.first() {
-                            let kt = arg.as_str();
-                            if matches!(kt, "ecdsa-p256" | "ecdsa-p384" | "rsa-2048" | "rsa-4096") {
-                                cfg.key_type = kt.to_owned();
-                            } else {
-                                self.diagnostics.push(Diagnostic::error(
+                    if self.require_simple(stmt, 1, Some(1))
+                        && let Some(arg) = stmt.args.first()
+                    {
+                        let kt = arg.as_str();
+                        if matches!(kt, "ecdsa-p256" | "ecdsa-p384" | "rsa-2048" | "rsa-4096") {
+                            cfg.key_type = kt.to_owned();
+                        } else {
+                            self.diagnostics.push(Diagnostic::error(
                                     DiagnosticCode::E0103,
                                     format!(
                                         "invalid ACME key_type '{kt}': expected ecdsa-p256, ecdsa-p384, rsa-2048, or rsa-4096"
@@ -1301,7 +1300,6 @@ impl<'a> LoweringEngine<'a> {
                                     Some(arg.span),
                                     None,
                                 ));
-                            }
                         }
                     }
                 }
@@ -1391,33 +1389,33 @@ impl<'a> LoweringEngine<'a> {
             }
             match stmt.name() {
                 "listen" => {
-                    if self.require_simple(stmt, 1, Some(1)) {
-                        if let Some(arg) = stmt.args.first() {
-                            match normalize_listen_addr(arg.as_str()) {
-                                Ok(norm) => cfg.listen = norm,
-                                Err(msg) => self.diagnostics.push(Diagnostic::error(
-                                    DiagnosticCode::E0103,
-                                    msg,
-                                    Some(arg.span),
-                                    None,
-                                )),
-                            }
+                    if self.require_simple(stmt, 1, Some(1))
+                        && let Some(arg) = stmt.args.first()
+                    {
+                        match normalize_listen_addr(arg.as_str()) {
+                            Ok(norm) => cfg.listen = norm,
+                            Err(msg) => self.diagnostics.push(Diagnostic::error(
+                                DiagnosticCode::E0103,
+                                msg,
+                                Some(arg.span),
+                                None,
+                            )),
                         }
                     }
                 }
                 "path" => {
-                    if self.require_simple(stmt, 1, Some(1)) {
-                        if let Some(arg) = stmt.args.first() {
-                            if arg.as_str().starts_with('/') {
-                                cfg.path = arg.as_str().to_owned();
-                            } else {
-                                self.diagnostics.push(Diagnostic::error(
-                                    DiagnosticCode::E0103,
-                                    format!("metrics path '{}' must start with '/'", arg.as_str()),
-                                    Some(arg.span),
-                                    None,
-                                ));
-                            }
+                    if self.require_simple(stmt, 1, Some(1))
+                        && let Some(arg) = stmt.args.first()
+                    {
+                        if arg.as_str().starts_with('/') {
+                            cfg.path = arg.as_str().to_owned();
+                        } else {
+                            self.diagnostics.push(Diagnostic::error(
+                                DiagnosticCode::E0103,
+                                format!("metrics path '{}' must start with '/'", arg.as_str()),
+                                Some(arg.span),
+                                None,
+                            ));
                         }
                     }
                 }
@@ -1435,46 +1433,48 @@ impl<'a> LoweringEngine<'a> {
             }
             match stmt.name() {
                 "otlp_endpoint" => {
-                    if self.require_simple(stmt, 1, Some(1)) {
-                        if let Some(arg) = stmt.args.first() {
-                            let url = arg.as_str();
-                            if url.starts_with("http://") || url.starts_with("https://") {
-                                cfg.otlp_endpoint = url.to_owned();
-                            } else {
-                                self.diagnostics.push(Diagnostic::error(
-                                    DiagnosticCode::E0103,
-                                    format!("invalid otlp_endpoint '{url}': expected http:// or https://"),
-                                    Some(arg.span),
-                                    None,
-                                ));
-                            }
+                    if self.require_simple(stmt, 1, Some(1))
+                        && let Some(arg) = stmt.args.first()
+                    {
+                        let url = arg.as_str();
+                        if url.starts_with("http://") || url.starts_with("https://") {
+                            cfg.otlp_endpoint = url.to_owned();
+                        } else {
+                            self.diagnostics.push(Diagnostic::error(
+                                DiagnosticCode::E0103,
+                                format!(
+                                    "invalid otlp_endpoint '{url}': expected http:// or https://"
+                                ),
+                                Some(arg.span),
+                                None,
+                            ));
                         }
                     }
                 }
                 "service_name" => {
-                    if self.require_simple(stmt, 1, Some(1)) {
-                        if let Some(arg) = stmt.args.first() {
-                            cfg.service_name = arg.as_str().to_owned();
-                        }
+                    if self.require_simple(stmt, 1, Some(1))
+                        && let Some(arg) = stmt.args.first()
+                    {
+                        cfg.service_name = arg.as_str().to_owned();
                     }
                 }
                 "sample_ratio" => {
-                    if self.require_simple(stmt, 1, Some(1)) {
-                        if let Some(arg) = stmt.args.first() {
-                            match arg.as_str().parse::<f64>() {
-                                Ok(r) if r.is_finite() && (0.0..=1.0).contains(&r) => {
-                                    cfg.sample_ratio = r;
-                                }
-                                _ => self.diagnostics.push(Diagnostic::error(
-                                    DiagnosticCode::E0103,
-                                    format!(
-                                        "invalid sample_ratio '{}': expected float between 0.0 and 1.0",
-                                        arg.as_str()
-                                    ),
-                                    Some(arg.span),
-                                    None,
-                                )),
+                    if self.require_simple(stmt, 1, Some(1))
+                        && let Some(arg) = stmt.args.first()
+                    {
+                        match arg.as_str().parse::<f64>() {
+                            Ok(r) if r.is_finite() && (0.0..=1.0).contains(&r) => {
+                                cfg.sample_ratio = r;
                             }
+                            _ => self.diagnostics.push(Diagnostic::error(
+                                DiagnosticCode::E0103,
+                                format!(
+                                    "invalid sample_ratio '{}': expected float between 0.0 and 1.0",
+                                    arg.as_str()
+                                ),
+                                Some(arg.span),
+                                None,
+                            )),
                         }
                     }
                 }
@@ -1496,42 +1496,41 @@ impl<'a> LoweringEngine<'a> {
             }
             match stmt.name() {
                 "mode" => {
-                    if self.require_simple(stmt, 1, Some(1)) {
-                        if let Some(arg) = stmt.args.first() {
-                            if let Some(m) = self.parse_waf_mode(arg) {
-                                partial.mode = Some(m);
-                            }
-                        }
+                    if self.require_simple(stmt, 1, Some(1))
+                        && let Some(arg) = stmt.args.first()
+                        && let Some(m) = self.parse_waf_mode(arg)
+                    {
+                        partial.mode = Some(m);
                     }
                 }
                 "ruleset" => {
-                    if self.require_simple(stmt, 1, Some(2)) {
-                        if let Some(arg) = stmt.args.first() {
-                            partial.ruleset = match arg.as_str() {
-                                "crs_core" => Some(WafRuleset::CrsCore),
-                                "crs_strict" => Some(WafRuleset::CrsStrict),
-                                "custom" => {
-                                    if let Some(path_arg) = stmt.args.get(1) {
-                                        let p = path_arg.as_str();
-                                        if p.trim().is_empty() {
-                                            self.diagnostics.push(Diagnostic::error(
-                                                DiagnosticCode::E0103,
-                                                "waf 'ruleset custom' path cannot be empty",
-                                                Some(path_arg.span),
-                                                None,
-                                            ));
-                                            None
-                                        } else {
-                                            partial.custom_ruleset_path = Some(PathBuf::from(p));
-                                            Some(WafRuleset::Custom(p.to_owned()))
-                                        }
+                    if self.require_simple(stmt, 1, Some(2))
+                        && let Some(arg) = stmt.args.first()
+                    {
+                        partial.ruleset = match arg.as_str() {
+                            "crs_core" => Some(WafRuleset::CrsCore),
+                            "crs_strict" => Some(WafRuleset::CrsStrict),
+                            "custom" => {
+                                if let Some(path_arg) = stmt.args.get(1) {
+                                    let p = path_arg.as_str();
+                                    if p.trim().is_empty() {
+                                        self.diagnostics.push(Diagnostic::error(
+                                            DiagnosticCode::E0103,
+                                            "waf 'ruleset custom' path cannot be empty",
+                                            Some(path_arg.span),
+                                            None,
+                                        ));
+                                        None
                                     } else {
-                                        Some(WafRuleset::Custom("custom".to_owned()))
+                                        partial.custom_ruleset_path = Some(PathBuf::from(p));
+                                        Some(WafRuleset::Custom(p.to_owned()))
                                     }
+                                } else {
+                                    Some(WafRuleset::Custom("custom".to_owned()))
                                 }
-                                other => Some(WafRuleset::Custom(other.to_owned())),
-                            };
-                        }
+                            }
+                            other => Some(WafRuleset::Custom(other.to_owned())),
+                        };
                     }
                 }
                 "paranoia_level" => {
@@ -1581,36 +1580,36 @@ impl<'a> LoweringEngine<'a> {
                     }
                 }
                 "anomaly_threshold" => {
-                    if self.require_simple(stmt, 1, Some(1)) {
-                        if let Some(arg) = stmt.args.first() {
-                            match arg.as_str().parse::<u32>() {
-                                Ok(n) if n >= 1 => partial.anomaly_threshold = Some(n),
-                                _ => self.diagnostics.push(Diagnostic::error(
-                                    DiagnosticCode::E0103,
-                                    format!(
-                                        "invalid anomaly_threshold '{}': expected positive integer",
-                                        arg.as_str()
-                                    ),
-                                    Some(arg.span),
-                                    None,
-                                )),
-                            }
+                    if self.require_simple(stmt, 1, Some(1))
+                        && let Some(arg) = stmt.args.first()
+                    {
+                        match arg.as_str().parse::<u32>() {
+                            Ok(n) if n >= 1 => partial.anomaly_threshold = Some(n),
+                            _ => self.diagnostics.push(Diagnostic::error(
+                                DiagnosticCode::E0103,
+                                format!(
+                                    "invalid anomaly_threshold '{}': expected positive integer",
+                                    arg.as_str()
+                                ),
+                                Some(arg.span),
+                                None,
+                            )),
                         }
                     }
                 }
                 "inspect_body_limit" => {
-                    if self.require_simple(stmt, 1, Some(1)) {
-                        if let Some(arg) = stmt.args.first() {
-                            if let Some(sz) = self.parse_size(arg) {
-                                partial.inspect_body_limit = Some(sz);
-                            }
-                        }
+                    if self.require_simple(stmt, 1, Some(1))
+                        && let Some(arg) = stmt.args.first()
+                        && let Some(sz) = self.parse_size(arg)
+                    {
+                        partial.inspect_body_limit = Some(sz);
                     }
                 }
                 "on_body_limit" => {
-                    if self.require_simple(stmt, 1, Some(1)) {
-                        if let Some(arg) = stmt.args.first() {
-                            match arg.as_str() {
+                    if self.require_simple(stmt, 1, Some(1))
+                        && let Some(arg) = stmt.args.first()
+                    {
+                        match arg.as_str() {
                                 "inspect_prefix" => {
                                     partial.on_body_limit = Some(OnBodyLimit::InspectPrefix);
                                 }
@@ -1626,21 +1625,20 @@ impl<'a> LoweringEngine<'a> {
                                     None,
                                 )),
                             }
-                        }
                     }
                 }
                 "allow_compressed_request_body" => {
-                    if self.require_simple(stmt, 1, Some(1)) {
-                        if let Some(arg) = stmt.args.first() {
-                            match parse_on_off(arg.as_str()) {
-                                Ok(v) => partial.allow_compressed_request_body = Some(v),
-                                Err(msg) => self.diagnostics.push(Diagnostic::error(
-                                    DiagnosticCode::E0103,
-                                    msg,
-                                    Some(arg.span),
-                                    None,
-                                )),
-                            }
+                    if self.require_simple(stmt, 1, Some(1))
+                        && let Some(arg) = stmt.args.first()
+                    {
+                        match parse_on_off(arg.as_str()) {
+                            Ok(v) => partial.allow_compressed_request_body = Some(v),
+                            Err(msg) => self.diagnostics.push(Diagnostic::error(
+                                DiagnosticCode::E0103,
+                                msg,
+                                Some(arg.span),
+                                None,
+                            )),
                         }
                     }
                 }
@@ -1681,30 +1679,29 @@ impl<'a> LoweringEngine<'a> {
             }
             match stmt.name() {
                 "difficulty" => {
-                    if self.require_simple(stmt, 1, Some(1)) {
-                        if let Some(arg) = stmt.args.first() {
-                            match arg.as_str().parse::<u8>() {
-                                Ok(d) if d <= 32 => cfg.difficulty = d,
-                                _ => self.diagnostics.push(Diagnostic::error(
-                                    DiagnosticCode::E0103,
-                                    format!(
-                                        "invalid js_challenge difficulty '{}': expected 0..=32",
-                                        arg.as_str()
-                                    ),
-                                    Some(arg.span),
-                                    None,
-                                )),
-                            }
+                    if self.require_simple(stmt, 1, Some(1))
+                        && let Some(arg) = stmt.args.first()
+                    {
+                        match arg.as_str().parse::<u8>() {
+                            Ok(d) if d <= 32 => cfg.difficulty = d,
+                            _ => self.diagnostics.push(Diagnostic::error(
+                                DiagnosticCode::E0103,
+                                format!(
+                                    "invalid js_challenge difficulty '{}': expected 0..=32",
+                                    arg.as_str()
+                                ),
+                                Some(arg.span),
+                                None,
+                            )),
                         }
                     }
                 }
                 "cookie_ttl" => {
-                    if self.require_simple(stmt, 1, Some(1)) {
-                        if let Some(arg) = stmt.args.first() {
-                            if let Some(d) = self.parse_duration(arg) {
-                                cfg.cookie_ttl = d;
-                            }
-                        }
+                    if self.require_simple(stmt, 1, Some(1))
+                        && let Some(arg) = stmt.args.first()
+                        && let Some(d) = self.parse_duration(arg)
+                    {
+                        cfg.cookie_ttl = d;
                     }
                 }
                 "secret_file" => {
@@ -1794,41 +1791,41 @@ impl<'a> LoweringEngine<'a> {
                     }
                 }
                 "map" => {
-                    if let Some(map_stmts) = self.require_block(stmt, 2, Some(2)) {
-                        if let Some(m) = self.lower_map_block(stmt, map_stmts) {
-                            self.meta.map_spans.push(stmt.span);
-                            http.maps.push(m);
-                        }
+                    if let Some(map_stmts) = self.require_block(stmt, 2, Some(2))
+                        && let Some(m) = self.lower_map_block(stmt, map_stmts)
+                    {
+                        self.meta.map_spans.push(stmt.span);
+                        http.maps.push(m);
                     }
                 }
                 "geo" => {
-                    if let Some(geo_stmts) = self.require_block(stmt, 1, Some(2)) {
-                        if let Some(g) = self.lower_geo_block(stmt, geo_stmts) {
-                            self.meta.geo_spans.push(stmt.span);
-                            http.geos.push(g);
-                        }
+                    if let Some(geo_stmts) = self.require_block(stmt, 1, Some(2))
+                        && let Some(g) = self.lower_geo_block(stmt, geo_stmts)
+                    {
+                        self.meta.geo_spans.push(stmt.span);
+                        http.geos.push(g);
                     }
                 }
                 "split_clients" => {
-                    if let Some(sc_stmts) = self.require_block(stmt, 2, Some(2)) {
-                        if let Some(sc) = self.lower_split_clients_block(stmt, sc_stmts) {
-                            self.meta.split_clients_spans.push(stmt.span);
-                            http.split_clients.push(sc);
-                        }
+                    if let Some(sc_stmts) = self.require_block(stmt, 2, Some(2))
+                        && let Some(sc) = self.lower_split_clients_block(stmt, sc_stmts)
+                    {
+                        self.meta.split_clients_spans.push(stmt.span);
+                        http.split_clients.push(sc);
                     }
                 }
                 "upstream" => {
-                    if let Some(up_stmts) = self.require_block(stmt, 1, Some(1)) {
-                        if let Some(up) = self.lower_upstream_block(stmt, up_stmts) {
-                            http.upstreams.insert(up.name.clone(), up);
-                        }
+                    if let Some(up_stmts) = self.require_block(stmt, 1, Some(1))
+                        && let Some(up) = self.lower_upstream_block(stmt, up_stmts)
+                    {
+                        http.upstreams.insert(up.name.clone(), up);
                     }
                 }
                 "cache_zone" => {
-                    if let Some(cz_stmts) = self.require_block(stmt, 1, Some(1)) {
-                        if let Some(cz) = self.lower_cache_zone_block(stmt, cz_stmts) {
-                            http.cache_zones.insert(cz.name.clone(), cz);
-                        }
+                    if let Some(cz_stmts) = self.require_block(stmt, 1, Some(1))
+                        && let Some(cz) = self.lower_cache_zone_block(stmt, cz_stmts)
+                    {
+                        http.cache_zones.insert(cz.name.clone(), cz);
                     }
                 }
                 "proxy_cache_path" => {
@@ -1892,21 +1889,21 @@ impl<'a> LoweringEngine<'a> {
                     }
                 }
                 "default_type" => {
-                    if self.require_simple(stmt, 1, Some(1)) {
-                        if let Some(arg) = stmt.args.first() {
-                            http.default_type = arg.as_str().to_owned();
-                        }
+                    if self.require_simple(stmt, 1, Some(1))
+                        && let Some(arg) = stmt.args.first()
+                    {
+                        http.default_type = arg.as_str().to_owned();
                     }
                 }
                 "charset" => {
-                    if self.require_simple(stmt, 1, Some(1)) {
-                        if let Some(arg) = stmt.args.first() {
-                            http.charset = if arg.as_str() == "off" {
-                                None
-                            } else {
-                                Some(arg.as_str().to_owned())
-                            };
-                        }
+                    if self.require_simple(stmt, 1, Some(1))
+                        && let Some(arg) = stmt.args.first()
+                    {
+                        http.charset = if arg.as_str() == "off" {
+                            None
+                        } else {
+                            Some(arg.as_str().to_owned())
+                        };
                     }
                 }
                 "server_tokens" => {
@@ -1915,18 +1912,18 @@ impl<'a> LoweringEngine<'a> {
                     }
                 }
                 "log_format" => {
-                    if self.require_simple(stmt, 2, None) {
-                        if let Some(name_arg) = stmt.args.first() {
-                            let mut rest = stmt.args.iter().skip(1).peekable();
-                            if let Some(second) = rest.peek() {
-                                if second.as_str().starts_with("escape=") {
-                                    let _ = rest.next();
-                                }
-                            }
-                            let template: String = rest.map(Argument::as_str).collect();
-                            http.log_formats
-                                .insert(name_arg.as_str().to_owned(), template);
+                    if self.require_simple(stmt, 2, None)
+                        && let Some(name_arg) = stmt.args.first()
+                    {
+                        let mut rest = stmt.args.iter().skip(1).peekable();
+                        if let Some(second) = rest.peek()
+                            && second.as_str().starts_with("escape=")
+                        {
+                            let _ = rest.next();
                         }
+                        let template: String = rest.map(Argument::as_str).collect();
+                        http.log_formats
+                            .insert(name_arg.as_str().to_owned(), template);
                     }
                 }
                 "access_log" => {
@@ -1941,12 +1938,11 @@ impl<'a> LoweringEngine<'a> {
                     let _ = self.parse_error_log(stmt);
                 }
                 "keepalive_timeout" => {
-                    if self.require_simple(stmt, 1, Some(2)) {
-                        if let Some(arg) = stmt.args.first() {
-                            if let Some(d) = self.parse_duration(arg) {
-                                http.keepalive_timeout = d;
-                            }
-                        }
+                    if self.require_simple(stmt, 1, Some(2))
+                        && let Some(arg) = stmt.args.first()
+                        && let Some(d) = self.parse_duration(arg)
+                    {
+                        http.keepalive_timeout = d;
                     }
                 }
                 "keepalive_requests" => {
@@ -1990,12 +1986,11 @@ impl<'a> LoweringEngine<'a> {
                     }
                 }
                 "set_real_ip_from" => {
-                    if self.require_simple(stmt, 1, Some(1)) {
-                        if let Some(arg) = stmt.args.first() {
-                            if arg.as_str() == "unix:" || self.parse_ipnet(arg).is_some() {
-                                http.set_real_ip_from.push(arg.as_str().to_owned());
-                            }
-                        }
+                    if self.require_simple(stmt, 1, Some(1))
+                        && let Some(arg) = stmt.args.first()
+                        && (arg.as_str() == "unix:" || self.parse_ipnet(arg).is_some())
+                    {
+                        http.set_real_ip_from.push(arg.as_str().to_owned());
                     }
                 }
                 "real_ip_header" => {
@@ -2303,11 +2298,11 @@ impl<'a> LoweringEngine<'a> {
                     }
                 }
                 "root" => {
-                    if self.require_simple(stmt, 1, Some(1)) {
-                        if let Some(arg) = stmt.args.first() {
-                            srv.static_files.root = Some(arg.as_str().to_owned());
-                            local_inherited.static_root = Some(arg.as_str().to_owned());
-                        }
+                    if self.require_simple(stmt, 1, Some(1))
+                        && let Some(arg) = stmt.args.first()
+                    {
+                        srv.static_files.root = Some(arg.as_str().to_owned());
+                        local_inherited.static_root = Some(arg.as_str().to_owned());
                     }
                 }
                 "index" => {
@@ -2599,41 +2594,41 @@ impl<'a> LoweringEngine<'a> {
                     }
                 }
                 "proxy_pass" => {
-                    if self.require_simple(stmt, 1, Some(1)) {
-                        if let Some(arg) = stmt.args.first() {
-                            loc.proxy_pass = Some(arg.as_str().to_owned());
-                            proxy_pass_span = Some(arg.span);
-                        }
+                    if self.require_simple(stmt, 1, Some(1))
+                        && let Some(arg) = stmt.args.first()
+                    {
+                        loc.proxy_pass = Some(arg.as_str().to_owned());
+                        proxy_pass_span = Some(arg.span);
                     }
                 }
                 "grpc_pass" => {
-                    if self.require_simple(stmt, 1, Some(1)) {
-                        if let Some(arg) = stmt.args.first() {
-                            let target = arg.as_str();
-                            match validate_grpc_pass_target(target) {
-                                Ok(()) => loc.grpc_pass = Some(target.to_owned()),
-                                Err(msg) => self.diagnostics.push(Diagnostic::error(
-                                    DiagnosticCode::E0103,
-                                    msg,
-                                    Some(arg.span),
-                                    None,
-                                )),
-                            }
+                    if self.require_simple(stmt, 1, Some(1))
+                        && let Some(arg) = stmt.args.first()
+                    {
+                        let target = arg.as_str();
+                        match validate_grpc_pass_target(target) {
+                            Ok(()) => loc.grpc_pass = Some(target.to_owned()),
+                            Err(msg) => self.diagnostics.push(Diagnostic::error(
+                                DiagnosticCode::E0103,
+                                msg,
+                                Some(arg.span),
+                                None,
+                            )),
                         }
                     }
                 }
                 "fastcgi_pass" => {
-                    if self.require_simple(stmt, 1, Some(1)) {
-                        if let Some(arg) = stmt.args.first() {
-                            fcgi_pass = Some(arg.as_str().to_owned());
-                        }
+                    if self.require_simple(stmt, 1, Some(1))
+                        && let Some(arg) = stmt.args.first()
+                    {
+                        fcgi_pass = Some(arg.as_str().to_owned());
                     }
                 }
                 "fastcgi_param" => {
-                    if self.require_simple(stmt, 2, Some(3)) {
-                        if let (Some(k), Some(v)) = (stmt.args.first(), stmt.args.get(1)) {
-                            fcgi_params.push((k.as_str().to_owned(), v.as_str().to_owned()));
-                        }
+                    if self.require_simple(stmt, 2, Some(3))
+                        && let (Some(k), Some(v)) = (stmt.args.first(), stmt.args.get(1))
+                    {
+                        fcgi_params.push((k.as_str().to_owned(), v.as_str().to_owned()));
                     }
                 }
                 "fastcgi_index" => {
@@ -2642,16 +2637,16 @@ impl<'a> LoweringEngine<'a> {
                     }
                 }
                 "fastcgi_split_path_info" => {
-                    if self.require_simple(stmt, 1, Some(1)) {
-                        if let Some(arg) = stmt.args.first() {
-                            self.validate_regex_syntax(
-                                arg.as_str(),
-                                false,
-                                arg.span,
-                                "fastcgi_split_path_info",
-                            );
-                            fcgi_split = Some(arg.as_str().to_owned());
-                        }
+                    if self.require_simple(stmt, 1, Some(1))
+                        && let Some(arg) = stmt.args.first()
+                    {
+                        self.validate_regex_syntax(
+                            arg.as_str(),
+                            false,
+                            arg.span,
+                            "fastcgi_split_path_info",
+                        );
+                        fcgi_split = Some(arg.as_str().to_owned());
                     }
                 }
                 "fastcgi_read_timeout" => {
@@ -3257,10 +3252,10 @@ impl<'a> LoweringEngine<'a> {
                     }
                 }
                 "waf_mode" => {
-                    if self.require_simple(child, 1, Some(1)) {
-                        if let Some(arg) = child.args.first() {
-                            cfg.waf_mode = self.parse_waf_mode(arg);
-                        }
+                    if self.require_simple(child, 1, Some(1))
+                        && let Some(arg) = child.args.first()
+                    {
+                        cfg.waf_mode = self.parse_waf_mode(arg);
                     }
                 }
                 other => {
@@ -3304,17 +3299,19 @@ impl<'a> LoweringEngine<'a> {
             let mut val = arg.value.as_str();
             let mut strip_open = false;
             let mut strip_close = false;
-            if idx == 0 && arg.kind == ArgKind::Unquoted {
-                if let Some(rest) = val.strip_prefix('(') {
-                    val = rest;
-                    strip_open = true;
-                }
+            if idx == 0
+                && arg.kind == ArgKind::Unquoted
+                && let Some(rest) = val.strip_prefix('(')
+            {
+                val = rest;
+                strip_open = true;
             }
-            if idx + 1 == total && arg.kind == ArgKind::Unquoted {
-                if let Some(rest) = val.strip_suffix(')') {
-                    val = rest;
-                    strip_close = true;
-                }
+            if idx + 1 == total
+                && arg.kind == ArgKind::Unquoted
+                && let Some(rest) = val.strip_suffix(')')
+            {
+                val = rest;
+                strip_close = true;
             }
             // Keep explicit empty quoted rhs like `if ($arg_x = "")` while dropping empty `(` or `)` delimiters
             if val.is_empty() && (strip_open || strip_close) && arg.kind == ArgKind::Unquoted {
@@ -3324,15 +3321,14 @@ impl<'a> LoweringEngine<'a> {
         }
 
         // Handle case where single unquoted token held inner whitespace (if ever produced)
-        if tokens.len() == 1 {
-            if let Some((only, sp)) = tokens.first() {
-                if only.contains(char::is_whitespace) {
-                    tokens = only
-                        .split_whitespace()
-                        .map(|part| (part.to_owned(), *sp))
-                        .collect();
-                }
-            }
+        if tokens.len() == 1
+            && let Some((only, sp)) = tokens.first()
+            && only.contains(char::is_whitespace)
+        {
+            tokens = only
+                .split_whitespace()
+                .map(|part| (part.to_owned(), *sp))
+                .collect();
         }
 
         if tokens.len() == 1 {
@@ -3686,29 +3682,29 @@ impl<'a> LoweringEngine<'a> {
                     }
                 }
                 "hash" => {
-                    if self.require_simple(child, 1, Some(2)) {
-                        if let Some(key_arg) = child.args.first() {
-                            let mut consistent = false;
-                            if let Some(flag_arg) = child.args.get(1) {
-                                if flag_arg.as_str() == "consistent" {
-                                    consistent = true;
-                                } else {
-                                    self.diagnostics.push(Diagnostic::error(
-                                        DiagnosticCode::E0103,
-                                        format!(
-                                            "unknown hash option '{}': expected 'consistent'",
-                                            flag_arg.as_str()
-                                        ),
-                                        Some(flag_arg.span),
-                                        None,
-                                    ));
-                                }
+                    if self.require_simple(child, 1, Some(2))
+                        && let Some(key_arg) = child.args.first()
+                    {
+                        let mut consistent = false;
+                        if let Some(flag_arg) = child.args.get(1) {
+                            if flag_arg.as_str() == "consistent" {
+                                consistent = true;
+                            } else {
+                                self.diagnostics.push(Diagnostic::error(
+                                    DiagnosticCode::E0103,
+                                    format!(
+                                        "unknown hash option '{}': expected 'consistent'",
+                                        flag_arg.as_str()
+                                    ),
+                                    Some(flag_arg.span),
+                                    None,
+                                ));
                             }
-                            up.lb = LbAlgorithm::Hash {
-                                key: key_arg.as_str().to_owned(),
-                                consistent,
-                            };
                         }
+                        up.lb = LbAlgorithm::Hash {
+                            key: key_arg.as_str().to_owned(),
+                            consistent,
+                        };
                     }
                 }
                 "random" => {
@@ -4284,16 +4280,16 @@ impl<'a> LoweringEngine<'a> {
                 self.apply_proxy_ssl_directive(stmt, &mut props.proxy_ssl);
             }
             "proxy_cache" => {
-                if self.require_simple(stmt, 1, Some(1)) {
-                    if let Some(arg) = stmt.args.first() {
-                        if arg.as_str() == "off" {
-                            props.proxy_cache = None;
-                        } else {
-                            self.meta
-                                .proxy_cache_refs
-                                .push((arg.as_str().to_owned(), arg.span));
-                            props.proxy_cache = Some(arg.as_str().to_owned());
-                        }
+                if self.require_simple(stmt, 1, Some(1))
+                    && let Some(arg) = stmt.args.first()
+                {
+                    if arg.as_str() == "off" {
+                        props.proxy_cache = None;
+                    } else {
+                        self.meta
+                            .proxy_cache_refs
+                            .push((arg.as_str().to_owned(), arg.span));
+                        props.proxy_cache = Some(arg.as_str().to_owned());
                     }
                 }
             }
@@ -4891,12 +4887,12 @@ impl<'a> LoweringEngine<'a> {
                 }
             }
             "fastcgi_param" => {
-                if self.require_simple(stmt, 2, Some(3)) {
-                    if let (Some(k), Some(v)) = (stmt.args.first(), stmt.args.get(1)) {
-                        props
-                            .fastcgi_params
-                            .push((k.as_str().to_owned(), v.as_str().to_owned()));
-                    }
+                if self.require_simple(stmt, 2, Some(3))
+                    && let (Some(k), Some(v)) = (stmt.args.first(), stmt.args.get(1))
+                {
+                    props
+                        .fastcgi_params
+                        .push((k.as_str().to_owned(), v.as_str().to_owned()));
                 }
             }
             "fastcgi_index" => {
@@ -4920,16 +4916,16 @@ impl<'a> LoweringEngine<'a> {
                 }
             }
             "auth_request" => {
-                if self.require_simple(stmt, 1, Some(1)) {
-                    if let Some(arg) = stmt.args.first() {
-                        if arg.as_str() == "off" {
-                            props.auth_request = None;
-                        } else {
-                            props
-                                .auth_request
-                                .get_or_insert_with(AuthRequestConfig::default)
-                                .uri = Some(arg.as_str().to_owned());
-                        }
+                if self.require_simple(stmt, 1, Some(1))
+                    && let Some(arg) = stmt.args.first()
+                {
+                    if arg.as_str() == "off" {
+                        props.auth_request = None;
+                    } else {
+                        props
+                            .auth_request
+                            .get_or_insert_with(AuthRequestConfig::default)
+                            .uri = Some(arg.as_str().to_owned());
                     }
                 }
             }
@@ -4943,17 +4939,17 @@ impl<'a> LoweringEngine<'a> {
                 }
             }
             "mirror" => {
-                if self.require_simple(stmt, 1, Some(1)) {
-                    if let Some(arg) = stmt.args.first() {
-                        if arg.as_str() == "off" {
-                            props.mirror = None;
-                        } else {
-                            props
-                                .mirror
-                                .get_or_insert_with(MirrorConfig::default)
-                                .uris
-                                .push(arg.as_str().to_owned());
-                        }
+                if self.require_simple(stmt, 1, Some(1))
+                    && let Some(arg) = stmt.args.first()
+                {
+                    if arg.as_str() == "off" {
+                        props.mirror = None;
+                    } else {
+                        props
+                            .mirror
+                            .get_or_insert_with(MirrorConfig::default)
+                            .uris
+                            .push(arg.as_str().to_owned());
                     }
                 }
             }
@@ -5104,13 +5100,14 @@ impl<'a> LoweringEngine<'a> {
                 }
             }
             "ssl_verify_client" => {
-                if self.require_simple(stmt, 1, Some(1)) {
-                    if let Some(arg) = stmt.args.first() {
-                        let v = arg.as_str();
-                        if matches!(v, "on" | "off" | "optional" | "optional_no_ca") {
-                            ssl.verify_client = Some(v.to_owned());
-                        } else {
-                            self.diagnostics.push(Diagnostic::error(
+                if self.require_simple(stmt, 1, Some(1))
+                    && let Some(arg) = stmt.args.first()
+                {
+                    let v = arg.as_str();
+                    if matches!(v, "on" | "off" | "optional" | "optional_no_ca") {
+                        ssl.verify_client = Some(v.to_owned());
+                    } else {
+                        self.diagnostics.push(Diagnostic::error(
                                 DiagnosticCode::E0103,
                                 format!(
                                     "invalid ssl_verify_client '{v}': expected on, off, optional, or optional_no_ca"
@@ -5118,7 +5115,6 @@ impl<'a> LoweringEngine<'a> {
                                 Some(arg.span),
                                 None,
                             ));
-                        }
                     }
                 }
             }
@@ -5222,20 +5218,17 @@ impl<'a> LoweringEngine<'a> {
                 }
             }
             "gzip_comp_level" => {
-                if self.require_simple(stmt, 1, Some(1)) {
-                    if let Some(arg) = stmt.args.first() {
-                        match arg.as_str().parse::<u32>() {
-                            Ok(lvl) if (1..=9).contains(&lvl) => comp.gzip_comp_level = lvl,
-                            _ => self.diagnostics.push(Diagnostic::error(
-                                DiagnosticCode::E0103,
-                                format!(
-                                    "invalid gzip_comp_level '{}': expected 1..=9",
-                                    arg.as_str()
-                                ),
-                                Some(arg.span),
-                                None,
-                            )),
-                        }
+                if self.require_simple(stmt, 1, Some(1))
+                    && let Some(arg) = stmt.args.first()
+                {
+                    match arg.as_str().parse::<u32>() {
+                        Ok(lvl) if (1..=9).contains(&lvl) => comp.gzip_comp_level = lvl,
+                        _ => self.diagnostics.push(Diagnostic::error(
+                            DiagnosticCode::E0103,
+                            format!("invalid gzip_comp_level '{}': expected 1..=9", arg.as_str()),
+                            Some(arg.span),
+                            None,
+                        )),
                     }
                 }
             }
@@ -5887,20 +5880,17 @@ impl<'a> LoweringEngine<'a> {
         }
         let key = stmt.args.first()?.as_str().to_owned();
         let zone_arg = stmt.args.get(1)?;
-        if let Some(("zone", v)) = extract_kv(zone_arg) {
-            if let Some((zname, zsize)) = v.split_once(':') {
-                if !zname.is_empty() {
-                    if let Ok(sz) = SizeBytes::parse(zsize) {
-                        if sz.as_u64() > 0 {
-                            return Some(LimitConnZoneConfig {
-                                name: zname.to_owned(),
-                                key,
-                                memory_size: sz,
-                            });
-                        }
-                    }
-                }
-            }
+        if let Some(("zone", v)) = extract_kv(zone_arg)
+            && let Some((zname, zsize)) = v.split_once(':')
+            && !zname.is_empty()
+            && let Ok(sz) = SizeBytes::parse(zsize)
+            && sz.as_u64() > 0
+        {
+            return Some(LimitConnZoneConfig {
+                name: zname.to_owned(),
+                key,
+                memory_size: sz,
+            });
         }
         self.diagnostics.push(Diagnostic::error(
             DiagnosticCode::E0103,
