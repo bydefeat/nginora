@@ -1142,6 +1142,142 @@ pub struct SubFilterRule {
     pub replacement: String,
 }
 
+/// Logical combination mode for `allow`/`deny` + authentication directives (`satisfy all | any;`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SatisfyMode {
+    /// Both access rules AND authentication must succeed (default).
+    #[default]
+    All,
+    /// Either access rules OR authentication succeeding grants access.
+    Any,
+}
+
+/// Regex entry in `valid_referers` (`~pattern` or `~*pattern`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ValidRefererRegex {
+    /// Linear-time regex pattern.
+    pub pattern: String,
+    /// Whether `~*` case-insensitive matching was specified.
+    pub case_insensitive: bool,
+}
+
+/// `valid_referers` referer validation policy (`none`, `blocked`, `server_names`, domains, regexes).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ValidReferersConfig {
+    /// Allow requests with no `Referer` header (`none`).
+    pub allow_none: bool,
+    /// Allow requests whose `Referer` was stripped by firewall/proxy (does not start with `http://`/`https://`).
+    pub allow_blocked: bool,
+    /// Allow requests matching the server's configured `server_name` list (`server_names`).
+    pub allow_server_names: bool,
+    /// Allowed domain names, wildcards (`*.example.com`, `example.*`), or URL prefixes.
+    pub domains: Vec<String>,
+    /// Allowed regex patterns (`~...` / `~*...`).
+    pub regexes: Vec<ValidRefererRegex>,
+}
+
+fn default_ssi_types() -> Vec<String> {
+    vec!["text/html".to_owned()]
+}
+
+/// Server-Side Includes configuration (`ssi`, `ssi_types`, `ssi_silent_errors`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SsiConfig {
+    /// Enable SSI directive evaluation in HTML/matching responses (`ssi on;`).
+    pub enabled: bool,
+    /// Suppress error output when an SSI command fails (`ssi_silent_errors on;`).
+    pub silent_errors: bool,
+    /// MIME types scanned for SSI directives (default: `["text/html"]`; `"*"` for all).
+    #[serde(default = "default_ssi_types")]
+    pub types: Vec<String>,
+}
+
+impl Default for SsiConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            silent_errors: false,
+            types: default_ssi_types(),
+        }
+    }
+}
+
+/// Apache `.htaccess` opt-in and `AllowOverride` category flags.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HtaccessConfig {
+    /// Enable per-directory `.htaccess` discovery and evaluation (`htaccess on;`).
+    pub enabled: bool,
+    /// Allow `AuthType Basic`, `AuthName`, `AuthUserFile`, `Require valid-user`.
+    pub allow_auth_config: bool,
+    /// Allow `Header`, `Redirect`, `RedirectMatch`, `RewriteEngine`/`RewriteCond`/`RewriteRule`, `ErrorDocument`.
+    pub allow_file_info: bool,
+    /// Allow `Order`, `Allow from`, `Deny from`, `Require ip`, `Require all`.
+    pub allow_limit: bool,
+    /// Allow `DirectoryIndex`.
+    pub allow_indexes: bool,
+    /// Allow `Options Indexes` / `Options -Indexes`.
+    pub allow_options: bool,
+}
+
+impl Default for HtaccessConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            allow_auth_config: true,
+            allow_file_info: true,
+            allow_limit: true,
+            allow_indexes: true,
+            allow_options: true,
+        }
+    }
+}
+
+/// HTTP WebDAV methods supported by `dav_methods`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum DavMethod {
+    Put,
+    Delete,
+    Mkcol,
+    Copy,
+    Move,
+}
+
+const fn default_dav_access_mode() -> u32 {
+    0o600
+}
+
+/// WebDAV module configuration (`dav_methods`, `create_full_put_path`, `dav_access`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DavConfig {
+    /// Enabled WebDAV methods (`PUT`, `DELETE`, `MKCOL`, `COPY`, `MOVE`).
+    pub methods: Vec<DavMethod>,
+    /// Create missing parent directories on `PUT` (`create_full_put_path on;`).
+    pub create_full_put_path: bool,
+    /// Unix file permission mode applied to newly created files (`dav_access`, default `0o600`).
+    #[serde(default = "default_dav_access_mode")]
+    pub access_mode: u32,
+}
+
+impl Default for DavConfig {
+    fn default() -> Self {
+        Self {
+            methods: Vec::new(),
+            create_full_put_path: false,
+            access_mode: default_dav_access_mode(),
+        }
+    }
+}
+
+/// `add_trailer <name> <value> [always] [inherit];` response trailer rule.
+pub type AddTrailerDirective = HeaderDirective;
+
 /// HTTP Basic authentication configuration (`auth_basic`, `auth_basic_user_file`).
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -1557,6 +1693,30 @@ pub struct HttpConfig {
     /// Wasm filter plugins (`wasm_filter`).
     #[serde(default)]
     pub wasm_filters: Vec<WasmFilterConfig>,
+    /// Access/auth combination mode (`satisfy all | any;`).
+    #[serde(default)]
+    pub satisfy: SatisfyMode,
+    /// Per-request response rate throttle (`limit_rate <size>;`).
+    #[serde(default)]
+    pub limit_rate: Option<SizeBytes>,
+    /// Initial unthrottled byte threshold (`limit_rate_after <size>;`).
+    #[serde(default)]
+    pub limit_rate_after: Option<SizeBytes>,
+    /// Allowed `Referer` validation policy (`valid_referers ...;`).
+    #[serde(default)]
+    pub valid_referers: Option<ValidReferersConfig>,
+    /// Server-Side Includes (`ssi`, `ssi_types`, `ssi_silent_errors`).
+    #[serde(default)]
+    pub ssi: SsiConfig,
+    /// Opt-in Apache `.htaccess` support (`htaccess`, `allow_override`).
+    #[serde(default)]
+    pub htaccess: HtaccessConfig,
+    /// WebDAV methods and file creation permissions (`dav_methods`, `create_full_put_path`, `dav_access`).
+    #[serde(default)]
+    pub dav: DavConfig,
+    /// HTTP trailer fields appended after chunked responses (`add_trailer`).
+    #[serde(default)]
+    pub add_trailers: Vec<AddTrailerDirective>,
 }
 
 impl Default for HttpConfig {
@@ -1629,6 +1789,14 @@ impl Default for HttpConfig {
             auth_apikey: None,
             auth_hmac: None,
             wasm_filters: Vec::new(),
+            satisfy: SatisfyMode::All,
+            limit_rate: None,
+            limit_rate_after: None,
+            valid_referers: None,
+            ssi: SsiConfig::default(),
+            htaccess: HtaccessConfig::default(),
+            dav: DavConfig::default(),
+            add_trailers: Vec::new(),
         }
     }
 }
@@ -2095,6 +2263,30 @@ pub struct ServerConfig {
     /// Wasm filter plugins (`wasm_filter`).
     #[serde(default)]
     pub wasm_filters: Vec<WasmFilterConfig>,
+    /// Access/auth combination mode (`satisfy all | any;`).
+    #[serde(default)]
+    pub satisfy: SatisfyMode,
+    /// Per-request response rate throttle (`limit_rate <size>;`).
+    #[serde(default)]
+    pub limit_rate: Option<SizeBytes>,
+    /// Initial unthrottled byte threshold (`limit_rate_after <size>;`).
+    #[serde(default)]
+    pub limit_rate_after: Option<SizeBytes>,
+    /// Allowed `Referer` validation policy (`valid_referers ...;`).
+    #[serde(default)]
+    pub valid_referers: Option<ValidReferersConfig>,
+    /// Server-Side Includes (`ssi`, `ssi_types`, `ssi_silent_errors`).
+    #[serde(default)]
+    pub ssi: SsiConfig,
+    /// Opt-in Apache `.htaccess` support (`htaccess`, `allow_override`).
+    #[serde(default)]
+    pub htaccess: HtaccessConfig,
+    /// WebDAV methods and file creation permissions (`dav_methods`, `create_full_put_path`, `dav_access`).
+    #[serde(default)]
+    pub dav: DavConfig,
+    /// HTTP trailer fields appended after chunked responses (`add_trailer`).
+    #[serde(default)]
+    pub add_trailers: Vec<AddTrailerDirective>,
 }
 
 impl Default for ServerConfig {
@@ -2157,6 +2349,14 @@ impl Default for ServerConfig {
             auth_apikey: None,
             auth_hmac: None,
             wasm_filters: Vec::new(),
+            satisfy: SatisfyMode::All,
+            limit_rate: None,
+            limit_rate_after: None,
+            valid_referers: None,
+            ssi: SsiConfig::default(),
+            htaccess: HtaccessConfig::default(),
+            dav: DavConfig::default(),
+            add_trailers: Vec::new(),
         }
     }
 }
@@ -2342,6 +2542,30 @@ pub struct LocationConfig {
     /// Wasm filter plugins (`wasm_filter`).
     #[serde(default)]
     pub wasm_filters: Vec<WasmFilterConfig>,
+    /// Access/auth combination mode (`satisfy all | any;`).
+    #[serde(default)]
+    pub satisfy: SatisfyMode,
+    /// Per-request response rate throttle (`limit_rate <size>;`).
+    #[serde(default)]
+    pub limit_rate: Option<SizeBytes>,
+    /// Initial unthrottled byte threshold (`limit_rate_after <size>;`).
+    #[serde(default)]
+    pub limit_rate_after: Option<SizeBytes>,
+    /// Allowed `Referer` validation policy (`valid_referers ...;`).
+    #[serde(default)]
+    pub valid_referers: Option<ValidReferersConfig>,
+    /// Server-Side Includes (`ssi`, `ssi_types`, `ssi_silent_errors`).
+    #[serde(default)]
+    pub ssi: SsiConfig,
+    /// Opt-in Apache `.htaccess` support (`htaccess`, `allow_override`).
+    #[serde(default)]
+    pub htaccess: HtaccessConfig,
+    /// WebDAV methods and file creation permissions (`dav_methods`, `create_full_put_path`, `dav_access`).
+    #[serde(default)]
+    pub dav: DavConfig,
+    /// HTTP trailer fields appended after chunked responses (`add_trailer`).
+    #[serde(default)]
+    pub add_trailers: Vec<AddTrailerDirective>,
 }
 
 impl Default for LocationConfig {
@@ -2419,6 +2643,14 @@ impl Default for LocationConfig {
             auth_apikey: None,
             auth_hmac: None,
             wasm_filters: Vec::new(),
+            satisfy: SatisfyMode::All,
+            limit_rate: None,
+            limit_rate_after: None,
+            valid_referers: None,
+            ssi: SsiConfig::default(),
+            htaccess: HtaccessConfig::default(),
+            dav: DavConfig::default(),
+            add_trailers: Vec::new(),
         }
     }
 }
