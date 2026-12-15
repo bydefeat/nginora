@@ -186,26 +186,25 @@ fn inject_sandbox_http_temp_paths(conf: &str, dir: &Path) -> String {
     for line in conf.lines() {
         let line_len = line.len();
         let trimmed = line.trim_start();
-        if !trimmed.starts_with('#') {
-            if let Some(rel_http) = line.find("http") {
-                let abs_http = offset.saturating_add(rel_http);
-                let after_http = conf.get(abs_http.saturating_add(4)..).unwrap_or("");
-                if let Some(brace_rel) = after_http.find('{') {
-                    let prefix_part = after_http.get(..brace_rel).unwrap_or("");
-                    if prefix_part.trim().is_empty() {
-                        let split_at = abs_http
-                            .saturating_add(4)
-                            .saturating_add(brace_rel)
-                            .saturating_add(1);
-                        let head = conf.get(..split_at).unwrap_or(conf);
-                        let tail = conf.get(split_at..).unwrap_or("");
-                        let mut out =
-                            String::with_capacity(conf.len().saturating_add(injection.len()));
-                        out.push_str(head);
-                        out.push_str(&injection);
-                        out.push_str(tail);
-                        return out;
-                    }
+        if !trimmed.starts_with('#')
+            && let Some(rel_http) = line.find("http")
+        {
+            let abs_http = offset.saturating_add(rel_http);
+            let after_http = conf.get(abs_http.saturating_add(4)..).unwrap_or("");
+            if let Some(brace_rel) = after_http.find('{') {
+                let prefix_part = after_http.get(..brace_rel).unwrap_or("");
+                if prefix_part.trim().is_empty() {
+                    let split_at = abs_http
+                        .saturating_add(4)
+                        .saturating_add(brace_rel)
+                        .saturating_add(1);
+                    let head = conf.get(..split_at).unwrap_or(conf);
+                    let tail = conf.get(split_at..).unwrap_or("");
+                    let mut out = String::with_capacity(conf.len().saturating_add(injection.len()));
+                    out.push_str(head);
+                    out.push_str(&injection);
+                    out.push_str(tail);
+                    return out;
                 }
             }
         }
