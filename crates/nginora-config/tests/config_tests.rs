@@ -763,10 +763,10 @@ fn all_benchmark_configs_validate_cleanly() -> TestResult {
     let mut failures = Vec::new();
     for rel in conf_paths {
         let p = root.join(rel);
-        if p.exists() {
-            if let Err(fail) = validate_file_with_options(&p, &CompileOptions::default()) {
-                failures.push(format!("{rel} failed:\n{}", fail.render_miette()));
-            }
+        if p.exists()
+            && let Err(fail) = validate_file_with_options(&p, &CompileOptions::default())
+        {
+            failures.push(format!("{rel} failed:\n{}", fail.render_miette()));
         }
     }
     if !failures.is_empty() {
