@@ -514,12 +514,11 @@ pub fn contains_unescaped_var(s: &str) -> bool {
             escaped = true;
             continue;
         }
-        if ch == '$' {
-            if let Some(&next) = chars.peek() {
-                if next == '{' || next.is_ascii_alphanumeric() || next == '_' {
-                    return true;
-                }
-            }
+        if ch == '$'
+            && let Some(&next) = chars.peek()
+            && (next == '{' || next.is_ascii_alphanumeric() || next == '_')
+        {
+            return true;
         }
     }
     false
