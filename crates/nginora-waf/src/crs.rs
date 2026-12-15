@@ -3235,8 +3235,8 @@ fn longest_literal_run(pat: &str) -> Option<String> {
         }
 
         if b == b'\\' {
-            if let Some(&esc) = bytes.get(i.saturating_add(1)) {
-                if matches!(
+            if let Some(&esc) = bytes.get(i.saturating_add(1))
+                && matches!(
                     esc,
                     b'.' | b'/'
                         | b'-'
@@ -3257,11 +3257,11 @@ fn longest_literal_run(pat: &str) -> Option<String> {
                         | b'='
                         | b'\''
                         | b'"'
-                ) {
-                    current.push(char::from(esc));
-                    i = i.saturating_add(2);
-                    continue;
-                }
+                )
+            {
+                current.push(char::from(esc));
+                i = i.saturating_add(2);
+                continue;
             }
             commit_run(&mut best, &mut current);
             i = i.saturating_add(2);
