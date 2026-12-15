@@ -1,7 +1,7 @@
 # SPECS.md — Nginora Master Product & Technical Specification
 
-- **Status**: Approved Baseline Specification (`v0.2.0` / `v1.0-spec`)
-- **Target Core**: Cloudflare Pingora `>= 0.9.1`, Rust `>= 1.85` (Edition 2024)
+- **Status**: Approved Baseline Specification (`v1.1.2` / `v1.0-spec`)
+- **Target Core**: Cloudflare Pingora `>= 0.9.1`, Rust `>= 1.88` (Edition 2024)
 - **Normative Language**: The key words **MUST**, **MUST NOT**, **REQUIRED**, **SHALL**, **SHOULD**, **SHOULD NOT**, and **MAY** in this document are to be interpreted as described in RFC 2119.
 
 ---
@@ -169,6 +169,13 @@ The table below defines the **10 concrete Nginx gaps** Nginora is explicitly eng
 - **FR-095**: Nginora MUST provide a pure-Rust `#![forbid(unsafe_code)]` async FastCGI client (`nginora-fastcgi`) supporting `fastcgi_pass` (TCP, Unix Domain Socket, `upstream {}` clusters, and `$var` targets), `fastcgi_param`, `fastcgi_index`, `fastcgi_split_path_info`, `fastcgi_read_timeout`, `fastcgi_send_timeout`, `fastcgi_keep_conn` (cross-thread pooled), `fastcgi_next_upstream`, `fastcgi_cache`/`fastcgi_cache_key`/`fastcgi_cache_valid`, `fastcgi_buffering`, `fastcgi_intercept_errors`, and `X-Accel-Redirect`/`X-Accel-Buffering` control headers so PHP-FPM / WordPress / Laravel hosting stacks migrate by simply replacing `nginx` with `nginora`.
 - **FR-097**: Nginora MUST support native edge authentication in `request_filter`: HTTP Basic (`auth_basic`, `auth_basic_user_file` supporting bcrypt `$2a$`/`$2b$`/`$2y$`, `$5$`, `$6$`, `$apr1$` offloaded to `spawn_blocking` with sharded memoization), JWT (`auth_jwt*` with `HS256`/`HS384`/`HS512`/`RS256`/`RS384`/`RS512`/`ES256`/`ES384`/`EdDSA`, `jwks_uri`, `iss`/`aud`, exposing `$jwt_claim_*`), API Key (`auth_apikey*`), and HMAC request signature (`auth_hmac*`).
 - **FR-098**: Nginora MUST support sandboxed WebAssembly 1.0 MVP HTTP filter plugins (`wasm_filter "<path.wasm>" [config="<json>"];`) implementing the core `proxy-wasm` ABI with deterministic instruction fuel limits (`100_000`) and capped linear memory (`16` pages = `1 MiB`).
+- **FR-099**: Nginora MUST support `satisfy any | all;` in `http`/`server`/`location` to coordinate IP CIDR ACLs (`allow`/`deny`) with edge authentication (`auth_basic`, `auth_request`, `auth_jwt`, `auth_apikey`, `auth_hmac`), deferring `http`-level access ACLs from `nginora-waf` Stage-2 to the coordinated access-control phase when `satisfy any;` is active.
+- **FR-100**: Nginora MUST support async per-response bandwidth pacing (`limit_rate <bytes/sec>;` and `limit_rate_after <size>;`) on both static and proxied response bodies without blocking Tokio worker threads.
+- **FR-101**: Nginora MUST support `valid_referers` (`none`, `blocked`, `server_names`, exact domains, wildcards, and linear-time `~`/`~*` regexes) in `server`/`location` and populate `$invalid_referer` (`"0"` or `"1"`).
+- **FR-102**: Nginora MUST support pure-Rust Server Side Includes (`ssi on|off;`, `ssi_types`, `ssi_silent_errors`) over buffered/static bodies, supporting `<!--#echo -->`, `<!--#set -->`, `<!--#include virtual|file="..." -->` (strictly root-confined via `spawn_blocking`), `<!--#if/elif/else/endif -->`, and `<!--#config errmsg="..." -->`.
+- **FR-103** *(Nginora Apache migration extension)*: Nginora MUST support opt-in per-directory `.htaccess` parsing (`htaccess on|off;`, default `off`) scoped by `allow_override` (`None`, `All`, `AuthConfig`, `FileInfo`, `Limit`, `Indexes`, `Options`) using a bounded mtime-validated cache, while unconditionally rejecting direct HTTP access to `.ht*` files with `403 Forbidden`.
+- **FR-104**: Nginora MUST support hardened WebDAV core methods (`dav_methods PUT DELETE MKCOL COPY MOVE;`, `create_full_put_path`, `dav_access`) enforced with canonical root containment and path-traversal safety (`403` / `409`).
+- **FR-105**: Nginora MUST support `add_trailer` with compile-time RFC 9110 §6.5.1 framing/control field validation, emitting `Trailer:` header declarations on HTTP/1.1 & HTTP/2 and real HTTP/2 wire trailing `HEADERS` frames via `LocalResponseWriter` and `ProxyHttp::response_trailer_filter` (note: Pingora `0.9.1` does not emit HTTP/1.1 chunked trailing footers).
 
 ---
 
