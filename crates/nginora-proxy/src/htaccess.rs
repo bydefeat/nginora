@@ -337,7 +337,8 @@ impl HtaccessCache {
             return EffectiveHtaccess::default();
         };
 
-        let mut layers: Vec<(ParsedHtaccess, String)> = Vec::with_capacity(entries.len());
+        let mut indexed_layers: Vec<(usize, ParsedHtaccess, String)> =
+            Vec::with_capacity(entries.len());
         let mut stale_dirs: Vec<(PathBuf, String, Option<SystemTime>, u64)> = Vec::new();
         {
             if let Ok(guard) = self.dirs.lock() {
@@ -348,7 +349,7 @@ impl HtaccessCache {
                         && cached.len == len
                     {
                         if cached.exists {
-                            layers.push((cached.parsed.clone(), base_url));
+                            indexed_layers.push((idx, cached.parsed.clone(), base_url));
                         }
                         continue;
                     }
@@ -377,7 +378,6 @@ impl HtaccessCache {
             .await
             .unwrap_or_default();
 
-            let mut indexed_layers: Vec<(usize, ParsedHtaccess, String)> = Vec::new();
             if let Ok(mut guard) = self.dirs.lock() {
                 for (dir, tagged_base, exists, mtime, len, parsed) in loaded {
                     if guard.len() >= MAX_HTACCESS_CACHE_ENTRIES && !guard.contains_key(&dir) {
@@ -406,11 +406,11 @@ impl HtaccessCache {
                     }
                 }
             }
-            indexed_layers.sort_by_key(|(idx, _, _)| *idx);
-            for (_, p, b) in indexed_layers {
-                layers.push((p, b));
-            }
         }
+
+        indexed_layers.sort_by_key(|(idx, _, _)| *idx);
+        let layers: Vec<(ParsedHtaccess, String)> =
+            indexed_layers.into_iter().map(|(_, p, b)| (p, b)).collect();
 
         let mut eff = EffectiveHtaccess {
             canonical_root: Some(canon_root),
