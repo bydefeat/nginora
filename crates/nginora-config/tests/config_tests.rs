@@ -6,14 +6,15 @@ use ipnet::IpNet;
 use nginora_config::units::{is_loopback_listen_addr, normalize_listen_addr};
 use nginora_config::{
     AccessRule, AcmeChallenge, AdminApiConfig, AutoindexFormat, CompileOptions, ConfigDiff,
-    DiagnosticCode, DisableSymlinks, DurationSpec, DynamicUpstreamServer, GeoConfig, IfCondition,
-    IpBanEntry, LargeClientHeaderBuffers, LbAlgorithm, LocationConfig, LocationModifier,
-    MAX_CONFIG_FILE_BYTES, MAX_GLOB_MATCHES, MapConfig, NginoraConfig, OnBodyLimit,
-    ProxyRedirectRule, RateLimitBackendConfig, RateSpec, ReloadTier, RuntimeOverlay, SecretString,
-    ServerConfig, ServerOverrideState, Severity, SizeBytes, StaticCompressionMode, StreamConfig,
-    StreamListenConfig, StreamServerConfig, UpstreamServerOverride, WafMode, WafRuleset,
-    WorkerProcesses, audit_file, audit_str, compile_from_str, compile_from_str_with_options,
-    default_upstream_deny_cidrs, validate_file, validate_file_with_options, validate_ir,
+    DavMethod, DiagnosticCode, DisableSymlinks, DurationSpec, DynamicUpstreamServer, GeoConfig,
+    IfCondition, IpBanEntry, LargeClientHeaderBuffers, LbAlgorithm, LocationConfig,
+    LocationModifier, MAX_CONFIG_FILE_BYTES, MAX_GLOB_MATCHES, MapConfig, NginoraConfig,
+    OnBodyLimit, ProxyRedirectRule, RateLimitBackendConfig, RateSpec, ReloadTier, RuntimeOverlay,
+    SatisfyMode, SecretString, ServerConfig, ServerOverrideState, Severity, SizeBytes,
+    StaticCompressionMode, StreamConfig, StreamListenConfig, StreamServerConfig,
+    UpstreamServerOverride, WafMode, WafRuleset, WorkerProcesses, audit_file, audit_str,
+    compile_from_str, compile_from_str_with_options, default_upstream_deny_cidrs, validate_file,
+    validate_file_with_options, validate_ir,
 };
 use proptest::prelude::*;
 use tempfile::TempDir;
@@ -2167,6 +2168,97 @@ fn p1_stream_block_and_p3_gateway_auth_wasm_cluster() -> TestResult {
             "http { server { listen 80; location / { wasm_filter \"/a.wasm\" config=\"{bad\"; } } }"
         )
         .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn parses_v112_nginx_apache_compat_directives() -> Result<(), String> {
+    let out = compile_from_str(
+        r#"
+        http {
+            satisfy any;
+            limit_rate 50k;
+            limit_rate_after 1m;
+            add_trailer X-Global "ok" always;
+            ssi on;
+            ssi_types text/html application/xhtml+xml;
+            htaccess on;
+            allow_override AuthConfig FileInfo Limit;
+
+            server {
+                listen 80;
+                server_name example.com www.example.com;
+
+                valid_referers none blocked server_names *.trusted.com ~\.google\.;
+
+                location / {
+                    limit_rate 0;
+                    ssi_silent_errors on;
+                    add_trailer X-Route "root" inherit;
+                    dav_methods PUT DELETE MKCOL COPY MOVE;
+                    create_full_put_path on;
+                    dav_access user:rw group:rw all:r;
+                    proxy_pass http://127.0.0.1:8080;
+                }
+
+                location /override-off {
+                    allow_override None;
+                    proxy_pass http://127.0.0.1:8080;
+                }
+            }
+        }
+        "#,
+    )
+    .map_err(|e| format!("{e:?}"))?;
+
+    assert_eq!(out.config.http.satisfy, SatisfyMode::Any);
+    let srv = out.config.http.servers.first().ok_or("missing server")?;
+    assert_eq!(srv.satisfy, SatisfyMode::Any);
+    assert_eq!(srv.limit_rate.map(|s| s.as_u64()), Some(50 * 1024));
+    assert_eq!(srv.limit_rate_after.map(|s| s.as_u64()), Some(1024 * 1024));
+    let vr = srv
+        .valid_referers
+        .as_ref()
+        .ok_or("missing valid_referers")?;
+    assert!(vr.allow_none && vr.allow_blocked && vr.allow_server_names);
+    assert_eq!(vr.domains, vec!["*.trusted.com"]);
+    assert_eq!(vr.regexes.len(), 1);
+
+    let loc = srv.locations.first().ok_or("missing /")?;
+    assert_eq!(loc.limit_rate.map(|s| s.as_u64()), Some(0));
+    assert!(loc.ssi.enabled);
+    assert!(loc.ssi.silent_errors);
+    assert_eq!(loc.ssi.types, vec!["text/html", "application/xhtml+xml"]);
+    assert!(loc.htaccess.enabled);
+    assert!(loc.htaccess.allow_auth_config);
+    assert!(loc.htaccess.allow_file_info);
+    assert!(loc.htaccess.allow_limit);
+    assert!(!loc.htaccess.allow_indexes);
+    assert_eq!(
+        loc.dav.methods,
+        vec![
+            DavMethod::Put,
+            DavMethod::Delete,
+            DavMethod::Mkcol,
+            DavMethod::Copy,
+            DavMethod::Move,
+        ]
+    );
+    assert!(loc.dav.create_full_put_path);
+    assert_eq!(loc.dav.access_mode, 0o664);
+    assert_eq!(loc.add_trailers.len(), 2);
+
+    let loc_off = srv.locations.get(1).ok_or("missing /override-off")?;
+    assert!(!loc_off.htaccess.allow_auth_config);
+    assert!(!loc_off.htaccess.allow_file_info);
+
+    // Reject invalid satisfy mode, dav_access, regex in valid_referers, and forbidden trailer name.
+    assert!(compile_from_str("http { server { listen 80; satisfy invalid; } }").is_err());
+    assert!(compile_from_str("http { server { listen 80; dav_access user:rwx; } }").is_err());
+    assert!(compile_from_str("http { server { listen 80; valid_referers ~[unclosed; } }").is_err());
+    assert!(
+        compile_from_str("http { server { listen 80; add_trailer Content-Length 10; } }").is_err()
     );
     Ok(())
 }
