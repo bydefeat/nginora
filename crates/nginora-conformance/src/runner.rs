@@ -121,18 +121,18 @@ pub fn verify_case_expectations(
 ) -> Result<(), ConformanceError> {
     let exp: &CaseExpectation = &case.expect;
 
-    if let Some(expected_status) = exp.status {
-        if resp.status != expected_status {
-            return Err(ConformanceError::AssertionFailed {
-                suite: suite_name.to_owned(),
-                case_id: case.id.clone(),
-                detail: format!(
-                    "expected HTTP status {expected_status}, got {} (body: {:?})",
-                    resp.status,
-                    resp.body_text()
-                ),
-            });
-        }
+    if let Some(expected_status) = exp.status
+        && resp.status != expected_status
+    {
+        return Err(ConformanceError::AssertionFailed {
+            suite: suite_name.to_owned(),
+            case_id: case.id.clone(),
+            detail: format!(
+                "expected HTTP status {expected_status}, got {} (body: {:?})",
+                resp.status,
+                resp.body_text()
+            ),
+        });
     }
 
     if !exp.status_one_of.is_empty() && !exp.status_one_of.contains(&resp.status) {
@@ -292,30 +292,30 @@ pub fn verify_case_expectations(
             });
         }
 
-        if let Some(ref exp_method) = up_exp.method {
-            if &matched.method != exp_method {
-                return Err(ConformanceError::AssertionFailed {
-                    suite: suite_name.to_owned(),
-                    case_id: case.id.clone(),
-                    detail: format!(
-                        "upstream method mismatch: expected {exp_method:?}, got {:?}",
-                        matched.method
-                    ),
-                });
-            }
+        if let Some(ref exp_method) = up_exp.method
+            && &matched.method != exp_method
+        {
+            return Err(ConformanceError::AssertionFailed {
+                suite: suite_name.to_owned(),
+                case_id: case.id.clone(),
+                detail: format!(
+                    "upstream method mismatch: expected {exp_method:?}, got {:?}",
+                    matched.method
+                ),
+            });
         }
 
-        if let Some(ref exp_uri) = up_exp.raw_uri {
-            if &matched.raw_uri != exp_uri {
-                return Err(ConformanceError::AssertionFailed {
-                    suite: suite_name.to_owned(),
-                    case_id: case.id.clone(),
-                    detail: format!(
-                        "upstream raw_uri mismatch: expected {exp_uri:?}, got {:?}",
-                        matched.raw_uri
-                    ),
-                });
-            }
+        if let Some(ref exp_uri) = up_exp.raw_uri
+            && &matched.raw_uri != exp_uri
+        {
+            return Err(ConformanceError::AssertionFailed {
+                suite: suite_name.to_owned(),
+                case_id: case.id.clone(),
+                detail: format!(
+                    "upstream raw_uri mismatch: expected {exp_uri:?}, got {:?}",
+                    matched.raw_uri
+                ),
+            });
         }
 
         for (k, exp_v) in up_exp.headers.iter().chain(up_exp.params.iter()) {
@@ -357,30 +357,30 @@ pub fn verify_case_expectations(
             }
         }
 
-        if let Some(ref exp_body) = up_exp.body_exact {
-            if &matched.body != exp_body {
-                return Err(ConformanceError::AssertionFailed {
-                    suite: suite_name.to_owned(),
-                    case_id: case.id.clone(),
-                    detail: format!(
-                        "upstream received body mismatch: expected {exp_body:?}, got {:?}",
-                        matched.body
-                    ),
-                });
-            }
+        if let Some(ref exp_body) = up_exp.body_exact
+            && &matched.body != exp_body
+        {
+            return Err(ConformanceError::AssertionFailed {
+                suite: suite_name.to_owned(),
+                case_id: case.id.clone(),
+                detail: format!(
+                    "upstream received body mismatch: expected {exp_body:?}, got {:?}",
+                    matched.body
+                ),
+            });
         }
 
-        if let Some(ref sub_body) = up_exp.body_contains {
-            if !matched.body.contains(sub_body) {
-                return Err(ConformanceError::AssertionFailed {
-                    suite: suite_name.to_owned(),
-                    case_id: case.id.clone(),
-                    detail: format!(
-                        "upstream body expected substring {sub_body:?}, got {:?}",
-                        matched.body
-                    ),
-                });
-            }
+        if let Some(ref sub_body) = up_exp.body_contains
+            && !matched.body.contains(sub_body)
+        {
+            return Err(ConformanceError::AssertionFailed {
+                suite: suite_name.to_owned(),
+                case_id: case.id.clone(),
+                detail: format!(
+                    "upstream body expected substring {sub_body:?}, got {:?}",
+                    matched.body
+                ),
+            });
         }
     }
 
@@ -861,15 +861,14 @@ pub async fn run_conformance_suite(
 
     for case in &suite.cases {
         let mut req = case.request.clone();
-        if let Some(ref cip) = req.client_ip {
-            if !req
+        if let Some(ref cip) = req.client_ip
+            && !req
                 .headers
                 .keys()
                 .any(|k| k.eq_ignore_ascii_case("x-forwarded-for"))
-            {
-                req.headers
-                    .insert("X-Forwarded-For".to_owned(), cip.clone());
-            }
+        {
+            req.headers
+                .insert("X-Forwarded-For".to_owned(), cip.clone());
         }
 
         let ngn_resp = send_raw_http1(ngn_proc.listen_addr, &req, DEFAULT_REQUEST_TIMEOUT).await?;
@@ -880,23 +879,20 @@ pub async fn run_conformance_suite(
         let case_wants_diff =
             case.diff_nginx.unwrap_or(true) && case.allow_nginx_divergence.is_none();
 
-        if case_wants_diff {
-            if let Some(ngx_oracle) = &maybe_nginx {
-                let ngx_resp =
-                    send_raw_http1(ngx_oracle.listen_addr, &req, DEFAULT_REQUEST_TIMEOUT).await?;
-                let ngx_calls = upstreams.drain_all_captured().await;
-                assert_differential_parity(
-                    &suite.suite,
-                    &case.id,
-                    &ngn_resp,
-                    &ngn_calls,
-                    &ngx_resp,
-                    &ngx_calls,
-                    allowlist,
-                )?;
-                report.differential_cases_passed =
-                    report.differential_cases_passed.saturating_add(1);
-            }
+        if case_wants_diff && let Some(ngx_oracle) = &maybe_nginx {
+            let ngx_resp =
+                send_raw_http1(ngx_oracle.listen_addr, &req, DEFAULT_REQUEST_TIMEOUT).await?;
+            let ngx_calls = upstreams.drain_all_captured().await;
+            assert_differential_parity(
+                &suite.suite,
+                &case.id,
+                &ngn_resp,
+                &ngn_calls,
+                &ngx_resp,
+                &ngx_calls,
+                allowlist,
+            )?;
+            report.differential_cases_passed = report.differential_cases_passed.saturating_add(1);
         }
     }
 
