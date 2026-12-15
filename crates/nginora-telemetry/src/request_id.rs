@@ -308,12 +308,11 @@ impl RequestId {
         trust_incoming: bool,
         format: RequestIdFormat,
     ) -> Self {
-        if trust_incoming {
-            if let Some(raw) = incoming_header {
-                if let Some(valid) = Self::from_trusted_header(raw) {
-                    return valid;
-                }
-            }
+        if trust_incoming
+            && let Some(raw) = incoming_header
+            && let Some(valid) = Self::from_trusted_header(raw)
+        {
+            return valid;
         }
         Self::generate_with_format(format)
     }
