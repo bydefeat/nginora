@@ -1,7 +1,7 @@
 # Declarative Nginx Behavioral Conformance Fixture
-# v1.1.2: `valid_referers` / `$invalid_referer`, `satisfy`, and `ssi` (`ngx_http_ssi_filter_module`)
+# v0.1.2: `valid_referers` / `$invalid_referer`, `satisfy`, and `ssi` (`ngx_http_ssi_filter_module`)
 
-suite: v112-valid-referers-satisfy-ssi
+suite: v012-valid-referers-satisfy-ssi
 description: >
   Verifies differential parity against stock Nginx for `valid_referers` (`none`, `blocked`,
   `server_names`, wildcards, regexes), `$invalid_referer`, `satisfy all | any;` access control,
