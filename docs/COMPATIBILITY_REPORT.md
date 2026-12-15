@@ -1,12 +1,12 @@
-# Nginora v0.2.0 Implementation & Nginx Compatibility Report
+# Nginora v1.1.2 Implementation & Nginx Compatibility Report
 
-> **Verification Baseline**: Audited directly against the security-hardened 11-crate Rust workspace (`v0.2.0` feature baseline, Rust Edition 2024, Pingora `>= 0.9.1`, **75/75 white-box security findings `NGN-SEC-001`..`075` remediated**) with full `P0`/`P1`/`P2`/`P3` implementation coverage across L4 `stream {}`, HTTP/3 QUIC, L1+L2 disk caching, native edge auth (`auth_basic*`, `auth_jwt*`, `auth_apikey*`, `auth_hmac*`), `wasm_filter`, GeoIP `.mmdb`, Redis RESP2 GCRA, AWS Route53 SigV4 ACME, `syslog:` / reopenable `error_log` / OTLP gRPC `:4317`, `nginora top`, `/dashboard`, and `cluster {}` sync.
+> **Verification Baseline**: Audited directly against the security-hardened 11-crate Rust workspace (`v1.1.2` feature baseline, Rust Edition 2024, MSRV `1.88`, Pingora `>= 0.9.1`, **75/75 white-box security findings `NGN-SEC-001`..`075` remediated**) with full `P0`/`P1`/`P2`/`P3` implementation coverage across L4 `stream {}`, HTTP/3 QUIC, L1+L2 disk caching, native edge auth (`auth_basic*`, `auth_jwt*`, `auth_apikey*`, `auth_hmac*`), `satisfy`, `limit_rate*`, `valid_referers`/`$invalid_referer`, `ssi*`, opt-in `.htaccess`/`allow_override`, WebDAV `dav_*`, `add_trailer`, `wasm_filter`, GeoIP `.mmdb`, Redis RESP2 GCRA, AWS Route53 SigV4 ACME, `syslog:` / reopenable `error_log` / OTLP gRPC `:4317`, `nginora top`, `/dashboard`, and `cluster {}` sync.
 
 ---
 
 ## 1. Executive Summary
 
-| Verification Dimension | Target / Spec | Verified `v0.2.0` Status | Source of Truth |
+| Verification Dimension | Target / Spec | Verified `v1.1.2` Status | Source of Truth |
 | :--- | :---: | :---: | :--- |
 | Workspace Crates (Acyclic Layers 0–5) | 11 crates (+ root workspace) | **11 / 11 Implemented & Verified** | `crates/nginora-*/src/**` |
 | White-Box Security Remediations (`NGN-SEC-001`..`075`) | 75 | **75 / 75 Remediated & Regression-Tested** | All 11 crates + `tests/*` |
@@ -17,7 +17,7 @@
 | `NGN-*` Diagnostic & Control Plane Codes | 28 Config + 7 Admin/CLI HTTP | **35 / 35 Implemented & Tested** | `nginora-config/src/lib.rs`, `nginora-admin/src/error.rs`, `nginora-cli/src/runtime.rs` |
 | Canonical `nginora_*` Prometheus Metrics | 17 | **17 / 17 Implemented & Wired to Grafana** | `nginora-telemetry/src/metrics.rs`, `deploy/monitoring/` |
 | OpenAPI 3.1 Admin API & Dashboard Routes | 25 OpenAPI + 8 API Ext + 3 UI | **25 / 25 OpenAPI + 8 Extensions + `/dashboard` + `/api/v1/*` Alias** | `nginora-admin/src/routes.rs`, `docs/api/openapi-admin-v1.yaml` |
-| Built-in Nginx/Nginora Variables (`VarId` / `VarRef`) | 63 static + 9 dynamic families | **63 / 63 Static + 9 / 9 Dynamic Families** | `nginora-router/src/template.rs` |
+| Built-in Nginx/Nginora Variables (`VarId` / `VarRef`) | 64 static + 9 dynamic families | **64 / 64 Static + 9 / 9 Dynamic Families** | `nginora-router/src/template.rs` |
 | Post-Remediation Microbenchmark SLO Gates (`benches/micro_benchmarks.rs`) | 4 SLO gates (26 benchmarks) | **4 / 4 SLO Gates PASS** (`208.12 ms` 1k-vhost compile P99, `500.5 ns` 100k-route P99, `11.42 µs` WAF P99, `778.98 µs` 64 KiB ReDoS P99) | `benches/micro_benchmarks.rs`, `benches/README.md` |
 | Fuzz Targets (`fuzz/Cargo.toml`) | 5+ targets | **Build, Clippy Clean & Seed Replay PASS** (`conf_parser`, `uri_proxy_pass`, `waf_engine`, `var_expansion`, `fastcgi_codec`, `tls_client_hello`) | `fuzz/fuzz_targets/*.rs` |
 
@@ -34,7 +34,7 @@ Status legend:
 
 ### 2.1 Core Nginx Directives by Context
 
-| Context | Directives | Spec Tier | `v0.2.0` Status | Implementation Notes |
+| Context | Directives | Spec Tier | `v1.1.2` Status | Implementation Notes |
 | :--- | :--- | :-: | :-: | :--- |
 | `main` | `worker_processes`, `user`, `pid`, `error_log`, `include`, `daemon` | Tier 1 | **Implemented** | Pre-Tokio `ServerConf::daemon` + Tier-2 `SIGUSR2` double-fork grandchild PID handoff, fail-closed pre-serve POSIX privilege drop, `error_log` file (`0640` `O_NOFOLLOW`) / `stderr` / `stdout` / `off` / `syslog:server=...` + `SIGUSR1` atomic FD reopen (`ArcSwap`), sorted glob `include` |
 | `main` | `worker_rlimit_nofile`, `pcre_jit`, `timer_resolution`, `working_directory`, `env`, `thread_pool`, `lock_file`, `master_process`, `worker_priority`, `worker_cpu_affinity`, `worker_shutdown_timeout`, `ssl_engine` | Tier 3 | **Compat No-Op** | Emits `NGN-I0301`; Tokio/Pingora manages OS runtime resources |
@@ -67,12 +67,15 @@ Status legend:
 | `server` / `location` | `auth_basic`, `auth_basic_user_file` | Tier 1 | **Implemented** | Native htpasswd verification (`$2a$`/`$2b$`/`$2y$` bcrypt, `$5$`, `$6$`, `$apr1$`) offloaded to `spawn_blocking` with sharded memoization cache |
 | `server` / `location` | `rewrite`, `return`, `set`, `if`, `error_page`, `try_files`, `internal`, `expires`, `add_header` (default + `always` + `inherit`) | Tier 2 | **Implemented** | Safe `if` (`NGN-E0130`, including RHS variable interpolation), 10-hop internal redirect guard, `internal;` enforcement, `add_header` wipe (`NGN-W0201`) vs `inherit;`, all local responses via `LocalResponseWriter` |
 | `server` / `location` | `root`, `alias`, `index`, `autoindex`, `autoindex_format`, `autoindex_exact_size`, `autoindex_localtime`, `etag`, `disable_symlinks` | Tier 1 | **Implemented** | `html`/`json`/`xml` autoindex, `If-Range`, multi-range `206`, trailing-slash `301`, `gzip_static`/`brotli_static`/`zstd_static`, `disable_symlinks` with unconditional `NGN-SEC-035` canonical root containment |
-| `server` / `location` | `allow`, `deny`, `limit_except`, `server_tokens` | Tier 1 | **Implemented** | First-match-wins IPv4/IPv6/IPv4-mapped CIDR ACLs, `limit_except` HTTP method gating with nested `allow`/`deny`, `Server` token control |
+| `server` / `location` | `allow`, `deny`, `limit_except`, `satisfy`, `server_tokens` | Tier 1 | **Implemented** | First-match-wins IPv4/IPv6/IPv4-mapped CIDR ACLs, `limit_except` HTTP method gating with nested `allow`/`deny`, `satisfy any \| all` coordination with edge auth, `Server` token control |
+| `http` / `server` / `location` | `limit_rate`, `limit_rate_after`, `add_trailer` | Tier 1 | **Implemented** | Async bandwidth pacing (`limit_rate`/`limit_rate_after`) for static & proxied responses; `add_trailer` enforces RFC 9110 §6.5.1 field validation, emits `Trailer:` declaration + HTTP/2 wire trailing `HEADERS` frames |
+| `server` / `location` | `valid_referers` (`$invalid_referer`), `ssi`, `ssi_types`, `ssi_silent_errors` | Tier 1 | **Implemented** | Exact/wildcard/linear-time regex `valid_referers` (`none`/`blocked`/`server_names`) + pure-Rust SSI (`echo`/`set`/`include`/`if`/`config`) |
+| `location` | `dav_methods`, `create_full_put_path`, `dav_access` | Tier 1 | **Implemented** | Core WebDAV `PUT`/`DELETE`/`MKCOL`/`COPY`/`MOVE` with canonical root containment and octal Unix permissions |
 | `server` / `location` | `uwsgi_pass`, `scgi_pass` | Unsupported | **Unsupported (`NGN-E0199`)** | Deferred post-v1.0; emits `NGN-E0199` recommending `proxy_pass` |
 
 ### 2.2 Nginora First-Class Extensions
 
-| Context | Extension Block / Directive | `v0.2.0` Status | Verified By |
+| Context | Extension Block / Directive | `v1.1.2` Status | Verified By |
 | :--- | :--- | :-: | :--- |
 | `main` | `upgrade_sock`, `grace_period_seconds`, `graceful_shutdown_timeout_seconds`, `auto_upgrade_on_listener_change`, `shutdown_on_sigterm` | **Implemented** | `nginora-cli`, `tests/reload_zero_drop.rs` |
 | `main` | `admin_api {}` (`listen`, `ssl_*`, `allow_api_config_push`, `overlay_state_file`, `audit_log`, `rollback_history_size`, `bearer_token`) | **Implemented** | `nginora-admin`, `tests/admin_api_integration.rs` |
@@ -85,6 +88,7 @@ Status legend:
 | `upstream` | `health_check` (`interval`, `timeout`, `rise`, `fall`, `type=tcp\|http\|https\|grpc`, `uri`, `expect_status`, `expect_body`) | **Implemented** | `nginora-config`, `nginora-proxy` |
 | `http` / `server` / `location` | `waf {}` (`mode`, `ruleset crs_core\|crs_strict\|custom`, `paranoia_level`, `flood_threshold_rps`, `geoip_country_db`, `geoip_asn_db`, `allow_countries`, `deny_countries`, `allow_asns`, `deny_asns`, `anomaly_threshold`, `inspect_body_limit`, `on_body_limit`, `allow_compressed_request_body`, `exclude_rule`, `js_challenge {}`), `waf_mode` | **Implemented** | `nginora-waf` (incl. `.mmdb` reader, JSON/Multipart/XML MIME parsers, `950xxx` outbound rules), `tests/waf_security_integration.rs` |
 | `http` / `server` / `location` | `auth_jwt*`, `auth_apikey*`, `auth_hmac*`, `wasm_filter` | **Implemented** | `nginora-proxy` (`auth.rs`, `wasm.rs`) |
+| `http` / `server` / `location` | `htaccess`, `allow_override` | **Implemented** | `nginora-proxy` (`htaccess.rs`), `tests/v112_nginx_apache_compat.rs` (`403` `.ht*` hardening + mtime cache) |
 | `server` / `location` | `location ~matchit /path/{param}/{*rest}`, `add_header ... inherit;` | **Implemented** | `nginora-router`, conformance `02b` & `04b` |
 
 ---
