@@ -12,11 +12,14 @@
 
 pub mod auth;
 pub mod cache;
+pub mod dav;
+pub mod htaccess;
 pub mod http3;
 pub mod proxy;
 pub mod proxy_protocol;
 pub mod response;
 pub mod snapshot;
+pub mod ssi;
 pub mod stream;
 pub mod tls;
 pub mod upstream;
