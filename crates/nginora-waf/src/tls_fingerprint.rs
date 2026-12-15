@@ -241,7 +241,7 @@ impl<'a> Reader<'a> {
         self.take(n).map(Reader)
     }
     fn u16_list(mut self) -> Result<Vec<u16>, ParseError> {
-        if self.0.len() % 2 != 0 {
+        if !self.0.len().is_multiple_of(2) {
             return Err(ParseError);
         }
         let mut out = Vec::with_capacity(self.0.len() / 2);
