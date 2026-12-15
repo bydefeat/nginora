@@ -481,12 +481,10 @@ fn decode_base64_standard(input: &str) -> Result<Vec<u8>, AcmeError> {
     }
 
     let mut out = Vec::with_capacity((clean.len() / 4) * 3);
-    let mut chunks = clean.chunks_exact(4);
-    for quad in &mut chunks {
-        let a = b64_val(quad.first().copied().unwrap_or(b'!'))?;
-        let b = b64_val(quad.get(1).copied().unwrap_or(b'!'))?;
-        let c_byte = quad.get(2).copied().unwrap_or(b'!');
-        let d_byte = quad.get(3).copied().unwrap_or(b'!');
+    let (chunks, _) = clean.as_chunks::<4>();
+    for &[a_byte, b_byte, c_byte, d_byte] in chunks {
+        let a = b64_val(a_byte)?;
+        let b = b64_val(b_byte)?;
 
         if a == 64 || b == 64 {
             return Err(AcmeError::CertParse(
