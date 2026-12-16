@@ -844,6 +844,8 @@ events {{ worker_connections 1024; }}
 http {{
     set_real_ip_from 127.0.0.1/32;
     real_ip_header proxy_protocol;
+    log_format pp 'pp=$proxy_protocol_addr:$proxy_protocol_port $status';
+    access_log {log} pp flush=50ms;
 
     server {{
         listen {tls_addr} ssl http2 proxy_protocol;
@@ -859,15 +861,18 @@ http {{
 "#,
         cert = cert_path.display(),
         key = key_path.display(),
+        log = dir.join("access.log").display(),
     );
 
     let compiled = compile_from_str(&conf).map_err(|e| format!("{e:?}"))?;
-    let telemetry = Arc::new(TelemetryHandle::minimal()?);
+    let (telemetry, activator) = TelemetryHandle::prepare_pre_runtime(&compiled.config)?;
+    let (_log_stop, log_stop_rx) = tokio::sync::watch::channel(false);
+    let _exporter = activator.activate(&telemetry, None, log_stop_rx).await?;
     let engine = ProxyRuntimeEngine::bootstrap(
         1,
         &compiled.config,
         &RuntimeOverlay::default(),
-        telemetry,
+        Arc::new(telemetry),
         nginora_acme::Http01ChallengeMap::default(),
     )?;
     engine
@@ -1007,6 +1012,20 @@ http {{
         direct_res.is_err(),
         "direct TLS connection without PROXY protocol header MUST be rejected"
     );
+
+    // 5. `log_format` renders `$proxy_protocol_addr:$proxy_protocol_port` from the PROXY header.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let logged = std::fs::read_to_string(dir.join("access.log"))?;
+    for want in [
+        "pp=203.0.113.42:54321 200",
+        "pp=203.0.113.43:54322 200",
+        "pp=198.51.100.88:60123 200",
+    ] {
+        assert!(
+            logged.contains(want),
+            "missing {want:?} in access log: {logged}"
+        );
+    }
 
     shutdown_notify.notify_one();
     let _ = srv_thread.join();
