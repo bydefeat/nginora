@@ -54,8 +54,14 @@ fn pp_proxy() -> Result<NginoraProxy, BoxError> {
 /// builds (`ProxyProtocolApp` over Pingora's `HttpProxy`, which loops on keep-alive reuse the way
 /// Pingora's `Service` does) and returns the client end.
 async fn serve_one() -> Result<(TcpStream, tokio::task::JoinHandle<()>), BoxError> {
+    serve_with(pp_proxy()?).await
+}
+
+async fn serve_with(
+    proxy: NginoraProxy,
+) -> Result<(TcpStream, tokio::task::JoinHandle<()>), BoxError> {
     let app = Arc::new(ProxyProtocolApp::new(
-        pingora_proxy::http_proxy(&Arc::new(ServerConf::default()), pp_proxy()?),
+        pingora_proxy::http_proxy(&Arc::new(ServerConf::default()), proxy),
         true,
     ));
     let listener = TcpListener::bind("127.0.0.1:0").await?;
@@ -274,5 +280,55 @@ async fn tls_listener_rejects_missing_header_and_keeps_local_without_address() -
     let data = data.ok_or("user data")?;
     assert!(data.proxy_protocol.is_none());
     assert_eq!(data.tls_fingerprint.ok_or("fingerprint")?.ja4, CHROMIUM_JA4);
+    Ok(())
+}
+
+#[tokio::test]
+async fn log_format_renders_proxy_protocol_addr_and_port() -> TestResult {
+    let dir = std::env::temp_dir().join(format!("nginora-pp-log-{}", std::process::id()));
+    tokio::fs::create_dir_all(&dir).await?;
+    let log = dir.join("pp.log");
+    let conf = format!(
+        r#"
+http {{
+    log_format pp '$remote_addr pp=$proxy_protocol_addr:$proxy_protocol_port $status';
+    access_log {log} pp flush=50ms;
+    server {{
+        listen 127.0.0.1:18096 proxy_protocol;
+        server_name pp.example.test;
+        location / {{ return 200 "ok"; }}
+    }}
+}}
+"#,
+        log = log.display()
+    );
+    let compiled = compile_from_str(&conf).map_err(|d| format!("compile failed: {d:?}"))?;
+    let (telemetry, activator) = TelemetryHandle::prepare_pre_runtime(&compiled.config)?;
+    let (_stop, stop_rx) = tokio::sync::watch::channel(false);
+    let _exporter = activator.activate(&telemetry, None, stop_rx).await?;
+    let engine = ProxyRuntimeEngine::bootstrap(
+        1,
+        &compiled.config,
+        &RuntimeOverlay::default(),
+        Arc::new(telemetry),
+        Http01ChallengeMap::new(),
+    )?;
+    let (mut client, server) =
+        serve_with(engine.proxy_for_listener("127.0.0.1:18096", false, true)).await?;
+    let mut wire = b"PROXY TCP4 198.51.100.77 10.0.0.1 54321 80\r\n".to_vec();
+    wire.extend_from_slice(REQ);
+    write_all(&mut client, &wire, false).await?;
+    let mut out = Vec::new();
+    tokio::time::timeout(Duration::from_secs(10), client.read_to_end(&mut out)).await??;
+    tokio::time::timeout(Duration::from_secs(10), server).await??;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    drop(engine);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let logged = tokio::fs::read_to_string(&log).await?;
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+    assert!(
+        logged.contains("pp=198.51.100.77:54321 200"),
+        "log={logged}"
+    );
     Ok(())
 }

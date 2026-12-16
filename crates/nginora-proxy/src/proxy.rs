@@ -4034,7 +4034,20 @@ impl ProxyHttp for NginoraProxy {
                 .get("x-forwarded-for")
                 .and_then(|v| v.to_str().ok())
                 .map(str::to_owned),
-            extra_vars: None,
+            // `$proxy_protocol_addr` / `$proxy_protocol_port` in `log_format` resolve through
+            // `extra_vars`; only connections that carried a PROXY header pay for the map.
+            extra_vars: (!ctx.proxy_protocol_addr_str.as_str().is_empty()).then(|| {
+                std::collections::BTreeMap::from([
+                    (
+                        "proxy_protocol_addr".to_owned(),
+                        ctx.proxy_protocol_addr_str.as_str().to_owned(),
+                    ),
+                    (
+                        "proxy_protocol_port".to_owned(),
+                        ctx.proxy_protocol_port_str.as_str().to_owned(),
+                    ),
+                ])
+            }),
         };
         self.telemetry.log_access(record);
     }

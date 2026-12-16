@@ -15,7 +15,7 @@ as defined in [docs/BUILD_AND_RELEASE.md](docs/BUILD_AND_RELEASE.md#9-versioning
 - `tls_client_hello` fuzz target and a Wireshark-verified regression corpus of real `ClientHello`s (`crates/nginora-waf/tests/fixtures/client_hello/`).
 
 ### Fixed
-- `listen ... proxy_protocol;` now actually parses PROXY protocol v1/v2 headers (previously the directive was accepted but nothing read the header, so requests behind HAProxy/AWS NLB failed with `400` and TLS handshakes broke). Plaintext and TLS listeners consume the header before HTTP/TLS, fill `$proxy_protocol_addr`/`$proxy_protocol_port` and feed `real_ip_header proxy_protocol;`; TLS listeners still compute JA3/JA4 from the `ClientHello` after it. A missing or malformed header closes the connection, as in nginx.
+- `listen ... proxy_protocol;` now actually parses PROXY protocol v1/v2 headers (previously the directive was accepted but nothing read the header, so requests behind HAProxy/AWS NLB failed with `400` and TLS handshakes broke). Plaintext and TLS listeners consume the header before HTTP/TLS, fill `$proxy_protocol_addr`/`$proxy_protocol_port` (headers, `map`/`if` and `log_format`) and feed `real_ip_header proxy_protocol;`; TLS listeners still compute JA3/JA4 from the `ClientHello` after it. A missing or malformed header closes the connection, as in nginx.
 - Workspace manifests no longer fail to load on recent Cargo (`default-features = false` on `nginora-proxy`/`nginora-admin` members could not override the workspace dependency's implicit defaults).
 
 ### Planned
